@@ -1,13 +1,16 @@
 // Command hub-sim connects to the bridge the way the oneZero Hub does: a Quote
-// and a Trade session with Logon passwords. Passwords come from the
-// HUBSIM_QUOTE_PASSWORD and HUBSIM_TRADE_PASSWORD environment variables.
+// and a Trade session with Logon passwords, then subscribes to market data
+// and prints every quote. Passwords come from the HUBSIM_QUOTE_PASSWORD and
+// HUBSIM_TRADE_PASSWORD environment variables.
 package main
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,10 +25,13 @@ func main() {
 	hubT := flag.String("hub-trade-compid", "API-MentoMarkets_OKX_T", "Hub CompID on the trade session")
 	brQ := flag.String("bridge-quote-compid", "OKXBridge_Q", "bridge CompID on the quote session")
 	brT := flag.String("bridge-trade-compid", "OKXBridge_T", "bridge CompID on the trade session")
+	dict := flag.String("dict", "spec/FIX44.xml", "FIX data dictionary")
+	symbols := flag.String("symbols", "BTCUSD", "comma-separated Hub symbols to subscribe (empty: none)")
+	depth := flag.Int("depth", 5, "market depth to request")
 	flag.Parse()
 
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	c, err := hubsim.Start(log, 30, []hubsim.Session{
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	c, err := hubsim.Start(log, 30, *dict, []hubsim.Session{
 		{Name: "quote", SenderCompID: *hubQ, TargetCompID: *brQ, Host: *host, Port: *qPort, Password: os.Getenv("HUBSIM_QUOTE_PASSWORD")},
 		{Name: "trade", SenderCompID: *hubT, TargetCompID: *brT, Host: *host, Port: *tPort, Password: os.Getenv("HUBSIM_TRADE_PASSWORD")},
 	})
@@ -39,6 +45,11 @@ func main() {
 		os.Exit(1)
 	}
 	log.Info("both sessions logged on; Ctrl+C to exit")
+	if *symbols != "" {
+		if err := c.SubscribeMD("quote", "hubsim-1", "1", *depth, strings.Split(*symbols, ",")...); err != nil {
+			log.Error("subscribe", "err", err)
+		}
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -46,6 +57,22 @@ func main() {
 		select {
 		case e := <-c.Events:
 			log.Info("event", "session", e.Session, "logged_on", e.LoggedOn, "text", e.Text)
+		case q := <-c.Quotes:
+			switch {
+			case q.Rejected:
+				fmt.Printf("REJECT  %s %s\n", q.MDReqID, q.Text)
+			case len(q.Bids) == 0 && len(q.Asks) == 0:
+				fmt.Printf("%-12s PULLED (no price)\n", q.Symbol)
+			default:
+				bid, ask := "-", "-"
+				if len(q.Bids) > 0 {
+					bid = q.Bids[0].Qty + " @ " + q.Bids[0].Px
+				}
+				if len(q.Asks) > 0 {
+					ask = q.Asks[0].Px + " x " + q.Asks[0].Qty
+				}
+				fmt.Printf("%-12s %24s | %-24s (%d/%d levels)\n", q.Symbol, bid, ask, len(q.Bids), len(q.Asks))
+			}
 		case <-sig:
 			return
 		}

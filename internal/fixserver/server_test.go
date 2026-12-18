@@ -78,7 +78,7 @@ func TestHubLogsOnToQuoteAndTrade(t *testing.T) {
 	c := testConfig(t)
 	srv := startServer(t, c)
 
-	hub, err := hubsim.Start(slog.New(slog.NewTextHandler(io.Discard, nil)), 5, hubSessions(c, "quote-pw", "trade-pw"))
+	hub, err := hubsim.Start(slog.New(slog.NewTextHandler(io.Discard, nil)), 5, "../../spec/FIX44.xml", hubSessions(c, "quote-pw", "trade-pw"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestBadPasswordIsRejected(t *testing.T) {
 	c := testConfig(t)
 	srv := startServer(t, c)
 
-	hub, err := hubsim.Start(slog.New(slog.NewTextHandler(io.Discard, nil)), 5, hubSessions(c, "quote-pw", "WRONG"))
+	hub, err := hubsim.Start(slog.New(slog.NewTextHandler(io.Discard, nil)), 5, "../../spec/FIX44.xml", hubSessions(c, "quote-pw", "WRONG"))
 	if err != nil {
 		t.Fatal(err)
 	}

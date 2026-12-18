@@ -59,6 +59,14 @@ func New(o Options) (*Server, error) {
 		sessions[id] = &sessionInfo{role: s.Role, password: pw}
 	}
 	a := newApp(o.Logger, sessions, router)
+	for _, h := range o.Handlers {
+		if ra, ok := h.(RoleAware); ok {
+			ra.SetRoleLookup(a.role)
+		}
+		if lo, ok := h.(LogoutObserver); ok {
+			a.observers = append(a.observers, lo)
+		}
+	}
 
 	var store quickfix.MessageStoreFactory
 	if o.MemoryStore {

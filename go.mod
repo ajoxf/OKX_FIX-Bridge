@@ -17,11 +17,15 @@ replace golang.org/x/crypto => github.com/golang/crypto v0.22.0
 replace golang.org/x/term => github.com/golang/term v0.19.0
 
 require (
+	github.com/quickfixgo/quickfix v0.9.13
+	github.com/shopspring/decimal v1.4.0
+)
+
+require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/pires/go-proxyproto v0.7.0 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/quagmt/udecimal v1.8.0 // indirect
-	github.com/quickfixgo/quickfix v0.9.13
-	github.com/shopspring/decimal v1.4.0
 	golang.org/x/net v0.24.0 // indirect
 )
 

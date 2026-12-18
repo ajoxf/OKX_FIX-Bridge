@@ -1,9 +1,10 @@
 // Command okx-fix-bridge runs the OKX liquidity bridge for the oneZero Hub.
 //
-// Milestone 1: FIX acceptor (Quote, Trade, DropCopy sessions with password
-// logon), config validation, secrets resolution and the admin status API.
-// Market data, order routing, the journal and failover land in later
-// milestones (see CLAUDE.md, "Plan of work").
+// Implemented so far: FIX acceptor (Quote, Trade, DropCopy sessions with
+// password logon), OKX instrument cache, dual OKX public feeds, market data
+// (MarketDataRequest -> MarketDataSnapshotFullRefresh with stale-price pull)
+// and the admin status API. Order routing, the journal and failover land in
+// later milestones (see CLAUDE.md, "Plan of work").
 package main
 
 import (
@@ -16,27 +17,29 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/bridge"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
-	"github.com/ajoxf/OKX_FIX-Bridge/internal/fixserver"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
 func main() {
 	cfgPath := flag.String("config", "configs/bridge.example.json", "path to the bridge config")
+	okxBase := flag.String("okx-base", "", "dev only: OKX base URL override, e.g. http://127.0.0.1:8443 for okx-fake")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if err := run(*cfgPath, log); err != nil {
+	if err := run(*cfgPath, *okxBase, log); err != nil {
 		log.Error("bridge stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(cfgPath string, log *slog.Logger) error {
+func run(cfgPath, okxBase string, log *slog.Logger) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
@@ -51,23 +54,30 @@ func run(cfgPath string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	log.Info("okx endpoints", "rest", ep.REST, "ws_public", ep.WSPublic, "ws_private", ep.WSPrivate, "demo", ep.Simulated)
+	if okxBase != "" {
+		if cfg.Environment == config.EnvProduction {
+			return errors.New("-okx-base is not allowed in production")
+		}
+		ws := "ws" + strings.TrimPrefix(okxBase, "http") // http->ws, https->wss
+		ep.REST, ep.WSPublic = okxBase, ws+"/ws/v5/public"
+	}
+	log.Info("okx endpoints", "rest", ep.REST, "ws_public", ep.WSPublic, "demo", ep.Simulated)
 
 	for _, d := range []string{cfg.FIX.StoreDir, cfg.FIX.LogDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			return fmt.Errorf("create %s: %w", d, err)
 		}
 	}
-	srv, err := fixserver.New(fixserver.Options{Config: cfg, Secrets: store, Logger: log})
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	br, err := bridge.Start(ctx, bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep})
 	if err != nil {
 		return err
 	}
-	if err := srv.Start(); err != nil {
-		return fmt.Errorf("start fix acceptor: %w", err)
-	}
-	log.Info("fix acceptor listening", "sessions", len(cfg.FIX.Sessions))
+	log.Info("bridge started", "fix_sessions", len(cfg.FIX.Sessions), "instruments", len(cfg.Instruments))
 
-	admin := &http.Server{Addr: cfg.Admin.Listen, Handler: adminMux(srv), ReadHeaderTimeout: 5 * time.Second}
+	admin := &http.Server{Addr: cfg.Admin.Listen, Handler: adminMux(br), ReadHeaderTimeout: 5 * time.Second}
 	adminErr := make(chan error, 1)
 	go func() {
 		if err := admin.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -76,8 +86,6 @@ func run(cfgPath string, log *slog.Logger) error {
 	}()
 	log.Info("admin api listening", "addr", cfg.Admin.Listen)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	select {
 	case <-ctx.Done():
 		log.Info("shutdown requested")
@@ -90,7 +98,7 @@ func run(cfgPath string, log *slog.Logger) error {
 	shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = admin.Shutdown(shCtx)
-	srv.Stop()
+	br.Stop()
 	log.Info("bridge stopped")
 	return nil
 }
@@ -109,20 +117,30 @@ func secretStore(cfg *config.Config) (secrets.Store, error) {
 	}
 }
 
-func adminMux(srv *fixserver.Server) *http.ServeMux {
+func adminMux(br *bridge.Bridge) *http.ServeMux {
 	mux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		// Ready = listening. Later: journal leader + OKX links up.
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready\n"))
+		// Ready = at least one OKX feed up. Later: journal leader + order links.
+		for _, up := range br.FeedStatus() {
+			if up {
+				_, _ = w.Write([]byte("ready\n"))
+				return
+			}
+		}
+		http.Error(w, "no okx feed connected", http.StatusServiceUnavailable)
 	})
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(srv.Status())
+		writeJSON(w, br.FIX.Status())
+	})
+	mux.HandleFunc("GET /api/marketdata", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"feeds": br.FeedStatus(), "stats": br.MarketData.Stats()})
 	})
 	return mux
 }

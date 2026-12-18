@@ -33,15 +33,33 @@ type Event struct {
 	Text     string
 }
 
+// Quote is a MarketDataSnapshotFullRefresh (W) or a reject (Y) received.
+type Quote struct {
+	Session  string
+	MDReqID  string
+	Symbol   string
+	Bids     []Level
+	Asks     []Level
+	Rejected bool
+	Text     string
+}
+
+// Level is one quote entry.
+type Level struct{ Px, Qty string }
+
 // Client is a running hub simulator.
 type Client struct {
 	init   *quickfix.Initiator
+	app    *simApp
 	Events chan Event
+	Quotes chan Quote
 }
 
 type simApp struct {
 	byID   map[quickfix.SessionID]Session
+	byName map[string]quickfix.SessionID
 	events chan Event
+	quotes chan Quote
 	log    *slog.Logger
 }
 
@@ -76,13 +94,51 @@ func (a *simApp) FromAdmin(m *quickfix.Message, id quickfix.SessionID) quickfix.
 	}
 	return nil
 }
-func (a *simApp) FromApp(*quickfix.Message, quickfix.SessionID) quickfix.MessageRejectError {
+func (a *simApp) FromApp(m *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	mt, _ := m.Header.GetString(35)
+	switch mt {
+	case "W":
+		q := Quote{Session: a.byID[id].Name}
+		q.MDReqID, _ = m.Body.GetString(262)
+		q.Symbol, _ = m.Body.GetString(55)
+		g := quickfix.NewRepeatingGroup(268, quickfix.GroupTemplate{
+			quickfix.GroupElement(269), quickfix.GroupElement(270), quickfix.GroupElement(271), quickfix.GroupElement(290)})
+		if m.Body.Has(268) {
+			if err := m.Body.GetGroup(g); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < g.Len(); i++ {
+			e := g.Get(i)
+			typ, _ := e.GetString(269)
+			px, _ := e.GetString(270)
+			sz, _ := e.GetString(271)
+			if typ == "0" {
+				q.Bids = append(q.Bids, Level{px, sz})
+			} else if typ == "1" {
+				q.Asks = append(q.Asks, Level{px, sz})
+			}
+		}
+		a.quote(q)
+	case "Y":
+		q := Quote{Session: a.byID[id].Name, Rejected: true}
+		q.MDReqID, _ = m.Body.GetString(262)
+		q.Text, _ = m.Body.GetString(58)
+		a.quote(q)
+	}
 	return nil
+}
+
+func (a *simApp) quote(q Quote) {
+	select {
+	case a.quotes <- q:
+	default: // drop when the consumer is slow; tests read promptly
+	}
 }
 
 // Start connects all sessions (plain TCP; TLS support is added with the
 // conformance milestone).
-func Start(log *slog.Logger, heartbeat int, sessions []Session) (*Client, error) {
+func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Session) (*Client, error) {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -94,7 +150,11 @@ func Start(log *slog.Logger, heartbeat int, sessions []Session) (*Client, error)
 	g.Set(qcfg.ResetOnLogon, "Y")
 	g.Set(qcfg.StartTime, "00:00:00")
 	g.Set(qcfg.EndTime, "00:00:00")
-	app := &simApp{byID: map[quickfix.SessionID]Session{}, events: make(chan Event, 64), log: log}
+	if dataDictionary != "" {
+		g.Set(qcfg.DataDictionary, dataDictionary) // needed to parse repeating groups
+	}
+	app := &simApp{byID: map[quickfix.SessionID]Session{}, byName: map[string]quickfix.SessionID{},
+		events: make(chan Event, 64), quotes: make(chan Quote, 4096), log: log}
 	for _, s := range sessions {
 		ss := quickfix.NewSessionSettings()
 		ss.Set(qcfg.SenderCompID, s.SenderCompID)
@@ -106,6 +166,7 @@ func Start(log *slog.Logger, heartbeat int, sessions []Session) (*Client, error)
 			return nil, fmt.Errorf("session %s: %w", s.Name, err)
 		}
 		app.byID[id] = s
+		app.byName[s.Name] = id
 	}
 	in, err := quickfix.NewInitiator(app, quickfix.NewMemoryStoreFactory(), st, quickfix.NewNullLogFactory())
 	if err != nil {
@@ -114,7 +175,7 @@ func Start(log *slog.Logger, heartbeat int, sessions []Session) (*Client, error)
 	if err := in.Start(); err != nil {
 		return nil, err
 	}
-	return &Client{init: in, Events: app.events}, nil
+	return &Client{init: in, app: app, Events: app.events, Quotes: app.quotes}, nil
 }
 
 // Stop disconnects all sessions.
@@ -146,4 +207,29 @@ func keys(m map[string]bool) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// SubscribeMD sends a MarketDataRequest (V) for symbols on the named session.
+// subType: "1" subscribe, "2" unsubscribe, "0" snapshot only.
+func (c *Client) SubscribeMD(session, mdReqID, subType string, depth int, symbols ...string) error {
+	id, ok := c.app.byName[session]
+	if !ok {
+		return fmt.Errorf("unknown session %q", session)
+	}
+	m := quickfix.NewMessage()
+	m.Header.SetString(35, "V")
+	m.Body.SetString(262, mdReqID)
+	m.Body.SetString(263, subType)
+	m.Body.SetInt(264, depth)
+	m.Body.SetString(265, "0") // full refresh
+	types := quickfix.NewRepeatingGroup(267, quickfix.GroupTemplate{quickfix.GroupElement(269)})
+	types.Add().SetString(269, "0")
+	types.Add().SetString(269, "1")
+	m.Body.SetGroup(types)
+	syms := quickfix.NewRepeatingGroup(146, quickfix.GroupTemplate{quickfix.GroupElement(55)})
+	for _, s := range symbols {
+		syms.Add().SetString(55, s)
+	}
+	m.Body.SetGroup(syms)
+	return quickfix.SendToTarget(m, id)
 }
