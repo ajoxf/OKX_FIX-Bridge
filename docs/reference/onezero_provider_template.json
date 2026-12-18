@@ -1,0 +1,33 @@
+{
+  "_comment": "Shape of a oneZero 'ONEZERO' dual-FIX provider export (from the ATFX_LIVE provider). Hosts, CompIDs of the counterparty and passwords removed. For OKX, point the Hub at the bridge with these fields.",
+  "key": { "id": "OKX_LIVE" },
+  "settings": {
+    "trade": {
+      "targetcompid": "OKXBridge_T",
+      "sendercompid": "API-MentoMarkets_OKX_T",
+      "socketconnecthost": "<bridge host A>",
+      "socketconnectport": 10529,
+      "password": "",
+      "sslenable": true,
+      "sslvalidatecertificates": true,
+      "logontimeout": 10,
+      "hostlist": "<bridge host A>:10529 <bridge DR host>:10529"
+    },
+    "price": {
+      "targetcompid": "OKXBridge_Q",
+      "sendercompid": "API-MentoMarkets_OKX_Q",
+      "socketconnecthost": "<bridge host A>",
+      "socketconnectport": 10528,
+      "password": "",
+      "logontimeout": 10,
+      "sslenable": true,
+      "sslvalidatecertificates": true,
+      "hostlist": "<bridge host A>:10528 <bridge DR host>:10528"
+    },
+    "enabled": false,
+    "name": "OKX_LIVE",
+    "type": "ONEZERO",
+    "behalf_override": true
+  },
+  "setting_type": "provider_dualfix"
+}

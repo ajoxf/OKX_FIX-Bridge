@@ -1,0 +1,128 @@
+// Command okx-fix-bridge runs the OKX liquidity bridge for the oneZero Hub.
+//
+// Milestone 1: FIX acceptor (Quote, Trade, DropCopy sessions with password
+// logon), config validation, secrets resolution and the admin status API.
+// Market data, order routing, the journal and failover land in later
+// milestones (see CLAUDE.md, "Plan of work").
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/fixserver"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
+)
+
+func main() {
+	cfgPath := flag.String("config", "configs/bridge.example.json", "path to the bridge config")
+	flag.Parse()
+
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(*cfgPath, log); err != nil {
+		log.Error("bridge stopped with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(cfgPath string, log *slog.Logger) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	log = log.With("node", cfg.NodeID, "env", cfg.Environment)
+
+	store, err := secretStore(cfg)
+	if err != nil {
+		return err
+	}
+	ep, err := okx.ResolveEndpoints(cfg.OKX.Domain, cfg.OKX.Demo, cfg.OKX.WSHost)
+	if err != nil {
+		return err
+	}
+	log.Info("okx endpoints", "rest", ep.REST, "ws_public", ep.WSPublic, "ws_private", ep.WSPrivate, "demo", ep.Simulated)
+
+	for _, d := range []string{cfg.FIX.StoreDir, cfg.FIX.LogDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			return fmt.Errorf("create %s: %w", d, err)
+		}
+	}
+	srv, err := fixserver.New(fixserver.Options{Config: cfg, Secrets: store, Logger: log})
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(); err != nil {
+		return fmt.Errorf("start fix acceptor: %w", err)
+	}
+	log.Info("fix acceptor listening", "sessions", len(cfg.FIX.Sessions))
+
+	admin := &http.Server{Addr: cfg.Admin.Listen, Handler: adminMux(srv), ReadHeaderTimeout: 5 * time.Second}
+	adminErr := make(chan error, 1)
+	go func() {
+		if err := admin.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			adminErr <- err
+		}
+	}()
+	log.Info("admin api listening", "addr", cfg.Admin.Listen)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	select {
+	case <-ctx.Done():
+		log.Info("shutdown requested")
+	case err := <-adminErr:
+		log.Error("admin api failed", "err", err)
+	}
+
+	// Shutdown order (to be extended): stop quoting -> reject new orders ->
+	// cancel open orders -> Cancel All After timeOut=0 -> FIX Logout.
+	shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = admin.Shutdown(shCtx)
+	srv.Stop()
+	log.Info("bridge stopped")
+	return nil
+}
+
+func secretStore(cfg *config.Config) (secrets.Store, error) {
+	switch cfg.Secrets.Provider {
+	case "env":
+		if cfg.Environment == config.EnvProduction {
+			return nil, errors.New("env secrets are not allowed in production")
+		}
+		return secrets.EnvStore{}, nil
+	case "vault":
+		return nil, errors.New("vault secrets provider is not implemented yet (milestone 6)")
+	default:
+		return nil, fmt.Errorf("unknown secrets provider %q", cfg.Secrets.Provider)
+	}
+}
+
+func adminMux(srv *fixserver.Server) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		// Ready = listening. Later: journal leader + OKX links up.
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready\n"))
+	})
+	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(srv.Status())
+	})
+	return mux
+}

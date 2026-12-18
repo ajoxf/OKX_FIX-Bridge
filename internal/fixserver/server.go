@@ -1,0 +1,98 @@
+package fixserver
+
+import (
+	"fmt"
+	"log/slog"
+	"sort"
+
+	"github.com/quickfixgo/quickfix"
+	filelog "github.com/quickfixgo/quickfix/log/file"
+	"github.com/quickfixgo/quickfix/store/file"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
+)
+
+// Server owns the FIX acceptor.
+type Server struct {
+	acceptor *quickfix.Acceptor
+	app      *app
+}
+
+// Options configure a Server.
+type Options struct {
+	Config   *config.Config
+	Secrets  secrets.Store
+	Logger   *slog.Logger
+	Handlers map[string]Handler // by role; optional
+	// MemoryStore uses an in-memory message store (tests only).
+	MemoryStore bool
+	// NullLog disables quickfix file logs (tests only).
+	NullLog bool
+}
+
+// New builds the acceptor. Session passwords are resolved from the secret
+// store here, so a missing secret fails fast at startup.
+func New(o Options) (*Server, error) {
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	settings, err := BuildSettings(o.Config)
+	if err != nil {
+		return nil, err
+	}
+
+	router := quickfix.NewMessageRouter()
+	for _, h := range o.Handlers {
+		if h != nil {
+			h.Register(router, o.Config.FIX.BeginString)
+		}
+	}
+
+	sessions := map[quickfix.SessionID]*sessionInfo{}
+	for _, s := range o.Config.FIX.Sessions {
+		pw, err := o.Secrets.Secret(s.PasswordRef)
+		if err != nil {
+			return nil, fmt.Errorf("%s session password: %w", s.Role, err)
+		}
+		id := quickfix.SessionID{BeginString: o.Config.FIX.BeginString, SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
+		sessions[id] = &sessionInfo{role: s.Role, password: pw}
+	}
+	a := newApp(o.Logger, sessions, router)
+
+	var store quickfix.MessageStoreFactory
+	if o.MemoryStore {
+		store = quickfix.NewMemoryStoreFactory()
+	} else {
+		store = file.NewStoreFactory(settings)
+	}
+	var logs quickfix.LogFactory
+	if o.NullLog {
+		logs = quickfix.NewNullLogFactory()
+	} else {
+		fl, err := filelog.NewLogFactory(settings)
+		if err != nil {
+			return nil, fmt.Errorf("fix log factory: %w", err)
+		}
+		// Message logs are kept for audit, with passwords masked.
+		logs = redactingLogFactory{inner: fl}
+	}
+	acc, err := quickfix.NewAcceptor(a, store, settings, logs)
+	if err != nil {
+		return nil, fmt.Errorf("fix acceptor: %w", err)
+	}
+	return &Server{acceptor: acc, app: a}, nil
+}
+
+// Start opens the listening ports.
+func (s *Server) Start() error { return s.acceptor.Start() }
+
+// Stop logs out all sessions and closes the ports.
+func (s *Server) Stop() { s.acceptor.Stop() }
+
+// Status returns a snapshot of every session, sorted by role.
+func (s *Server) Status() []SessionStatus {
+	st := s.app.snapshot()
+	sort.Slice(st, func(i, j int) bool { return st[i].Role < st[j].Role })
+	return st
+}

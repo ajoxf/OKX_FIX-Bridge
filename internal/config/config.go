@@ -1,0 +1,389 @@
+// Package config loads and validates the bridge configuration.
+//
+// The config file never contains secrets. FIX passwords and OKX API keys are
+// referenced by name (vault entries) and resolved at runtime by the secrets
+// package.
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// Environment names.
+const (
+	EnvProduction = "production"
+	EnvUAT        = "uat"
+	EnvDev        = "dev"
+)
+
+// Config is the root configuration document.
+type Config struct {
+	Environment string        `json:"environment"`
+	NodeID      string        `json:"node_id"`
+	FIX         FIXConfig     `json:"fix"`
+	OKX         OKXConfig     `json:"okx"`
+	Accounts    []Account     `json:"accounts"`
+	Instruments []Instrument  `json:"instruments"`
+	MarketData  MarketData    `json:"market_data"`
+	Orders      OrderSettings `json:"orders"`
+	Secrets     SecretsConfig `json:"secrets"`
+	Admin       AdminConfig   `json:"admin"`
+	Storage     StorageConfig `json:"storage"`
+}
+
+// FIXConfig describes the acceptor side facing the oneZero Hub.
+type FIXConfig struct {
+	BeginString    string       `json:"begin_string"`    // FIX.4.4
+	DataDictionary string       `json:"data_dictionary"` // path to the oneZero dictionary
+	StoreDir       string       `json:"store_dir"`       // message store (file) until the journal lands
+	LogDir         string       `json:"log_dir"`
+	HeartBtInt     int          `json:"heartbeat_int"` // seconds
+	TLS            TLSConfig    `json:"tls"`
+	Sessions       []FIXSession `json:"sessions"`
+}
+
+// TLSConfig for the FIX acceptor.
+type TLSConfig struct {
+	Enabled  bool   `json:"enabled"`
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+	CAFile   string `json:"ca_file"` // optional client CA
+}
+
+// Session roles.
+const (
+	RoleQuote    = "quote"
+	RoleTrade    = "trade"
+	RoleDropCopy = "dropcopy"
+)
+
+// FIXSession is one acceptor session (Quote, Trade or DropCopy).
+type FIXSession struct {
+	Role         string `json:"role"`
+	SenderCompID string `json:"sender_comp_id"` // the bridge's CompID (oneZero "Target Comp ID")
+	TargetCompID string `json:"target_comp_id"` // the Hub's CompID (oneZero "Sender Comp ID")
+	Port         int    `json:"port"`
+	PasswordRef  string `json:"password_ref"` // vault entry holding the Logon (554) password
+}
+
+// OKXConfig holds OKX endpoints.
+type OKXConfig struct {
+	// Domain: www.okx.com (global), eea.okx.com (EEA), us.okx.com (US/AU).
+	Domain string `json:"domain"`
+	// Demo routes to OKX demo trading (wspap.okx.com + x-simulated-trading: 1).
+	Demo bool `json:"demo"`
+	// WSHost overrides the WebSocket host. Required for eea/us domains until
+	// their WS hosts are confirmed with OKX; defaults to ws.okx.com (global).
+	WSHost string `json:"ws_host"`
+}
+
+// Account is one OKX sub-account the bridge trades through.
+type Account struct {
+	Name            string `json:"name"`
+	VaultRef        string `json:"vault_ref"` // e.g. okx/sub-01
+	OrderLinks      int    `json:"order_links"`
+	MaxOrdersPer2s  int    `json:"max_orders_per_2s"`
+	CancelAllAfterS int    `json:"cancel_all_after_s"`
+	Enabled         bool   `json:"enabled"`
+}
+
+// Instrument maps a Hub symbol to an OKX instrument plus pre-trade limits.
+type Instrument struct {
+	HubSymbol      string          `json:"hub_symbol"`
+	InstID         string          `json:"inst_id"`
+	InstType       string          `json:"inst_type"` // SPOT, SWAP, FUTURES
+	TdMode         string          `json:"td_mode"`   // cash, cross, isolated
+	Account        string          `json:"account"`
+	LotMultiplier  decimal.Decimal `json:"lot_multiplier"` // Hub qty * multiplier = base units
+	PriceCollarPct decimal.Decimal `json:"price_collar_pct"`
+	MaxOrderQty    decimal.Decimal `json:"max_order_qty"`    // base units
+	MaxNetPosition decimal.Decimal `json:"max_net_position"` // base units
+	MarketData     bool            `json:"market_data"`
+	Trading        bool            `json:"trading"`
+}
+
+// MarketData settings.
+type MarketData struct {
+	Channel       string   `json:"channel"` // books5 or bbo-tbt
+	Depth         int      `json:"depth"`
+	Throttle      Duration `json:"throttle"`
+	StaleAfter    Duration `json:"stale_after"`
+	FeedsPerShard int      `json:"feeds_per_shard"`
+}
+
+// OrderSettings for the order router.
+type OrderSettings struct {
+	ExpTime      Duration `json:"exp_time"`      // OKX expTime offset
+	AckTimeout   Duration `json:"ack_timeout"`   // wait for WS ack before lookup
+	LookupWindow Duration `json:"lookup_window"` // max time to resolve an unknown order
+}
+
+// SecretsConfig selects the secret provider.
+type SecretsConfig struct {
+	Provider string `json:"provider"` // "vault" (production) or "env" (dev/uat only)
+	Address  string `json:"address"`
+	Mount    string `json:"mount"`
+}
+
+// AdminConfig for the operations console API.
+type AdminConfig struct {
+	Listen string `json:"listen"`
+}
+
+// StorageConfig for the journal and database.
+type StorageConfig struct {
+	PostgresDSNRef string   `json:"postgres_dsn_ref"`
+	JetStreamURLs  []string `json:"jetstream_urls"`
+}
+
+// Duration is a time.Duration that unmarshals from strings like "250ms".
+type Duration struct{ time.Duration }
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("duration must be a string like \"250ms\": %w", err)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	d.Duration = v
+	return nil
+}
+
+// MarshalJSON implements json.Marshaler.
+func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.String()) }
+
+// Load reads, defaults and validates a config file.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	return Parse(b)
+}
+
+// Parse decodes and validates config bytes. Unknown fields are rejected so a
+// typo can never silently disable a safety setting.
+func Parse(b []byte) (*Config, error) {
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	var c Config
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	c.applyDefaults()
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.FIX.BeginString == "" {
+		c.FIX.BeginString = "FIX.4.4"
+	}
+	if c.FIX.HeartBtInt == 0 {
+		c.FIX.HeartBtInt = 30
+	}
+	if c.OKX.Domain == "" {
+		c.OKX.Domain = "www.okx.com"
+	}
+	if c.MarketData.Channel == "" {
+		c.MarketData.Channel = "books5"
+	}
+	if c.MarketData.Depth == 0 {
+		c.MarketData.Depth = 5
+	}
+	if c.MarketData.Throttle.Duration == 0 {
+		c.MarketData.Throttle.Duration = 100 * time.Millisecond
+	}
+	if c.MarketData.StaleAfter.Duration == 0 {
+		c.MarketData.StaleAfter.Duration = 2 * time.Second
+	}
+	if c.MarketData.FeedsPerShard == 0 {
+		c.MarketData.FeedsPerShard = 2
+	}
+	if c.Orders.ExpTime.Duration == 0 {
+		c.Orders.ExpTime.Duration = time.Second
+	}
+	if c.Orders.AckTimeout.Duration == 0 {
+		c.Orders.AckTimeout.Duration = 500 * time.Millisecond
+	}
+	if c.Orders.LookupWindow.Duration == 0 {
+		c.Orders.LookupWindow.Duration = 5 * time.Second
+	}
+	for i := range c.Accounts {
+		a := &c.Accounts[i]
+		if a.OrderLinks == 0 {
+			a.OrderLinks = 4
+		}
+		if a.CancelAllAfterS == 0 {
+			a.CancelAllAfterS = 15
+		}
+	}
+	for i := range c.Instruments {
+		in := &c.Instruments[i]
+		if in.LotMultiplier.IsZero() {
+			in.LotMultiplier = decimal.NewFromInt(1)
+		}
+	}
+}
+
+var compIDRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
+
+var validDomains = map[string]bool{"www.okx.com": true, "eea.okx.com": true, "us.okx.com": true}
+
+// Validate checks the config. It returns every problem found, joined.
+func (c *Config) Validate() error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	switch c.Environment {
+	case EnvProduction, EnvUAT, EnvDev:
+	default:
+		add("environment must be production, uat or dev, got %q", c.Environment)
+	}
+	if c.NodeID == "" {
+		add("node_id is required")
+	}
+	if c.FIX.BeginString != "FIX.4.4" {
+		add("fix.begin_string must be FIX.4.4")
+	}
+	if c.FIX.StoreDir == "" || c.FIX.LogDir == "" {
+		add("fix.store_dir and fix.log_dir are required")
+	}
+	if c.Environment == EnvProduction {
+		if !c.FIX.TLS.Enabled {
+			add("fix.tls.enabled must be true in production")
+		}
+		if c.Secrets.Provider != "vault" {
+			add("secrets.provider must be \"vault\" in production (env secrets are for dev/uat only)")
+		}
+		if c.OKX.Demo {
+			add("okx.demo must be false in production")
+		}
+	}
+	if c.FIX.TLS.Enabled && (c.FIX.TLS.CertFile == "" || c.FIX.TLS.KeyFile == "") {
+		add("fix.tls.cert_file and key_file are required when TLS is enabled")
+	}
+
+	roles := map[string]int{}
+	ports := map[int]bool{}
+	for i, s := range c.FIX.Sessions {
+		switch s.Role {
+		case RoleQuote, RoleTrade, RoleDropCopy:
+			roles[s.Role]++
+		default:
+			add("fix.sessions[%d].role must be quote, trade or dropcopy", i)
+		}
+		if !compIDRe.MatchString(s.SenderCompID) || !compIDRe.MatchString(s.TargetCompID) {
+			add("fix.sessions[%d] has an invalid CompID", i)
+		}
+		if s.Port <= 0 || s.Port > 65535 {
+			add("fix.sessions[%d].port is invalid", i)
+		} else if ports[s.Port] {
+			add("fix.sessions[%d].port %d is used twice", i, s.Port)
+		}
+		ports[s.Port] = true
+		if s.PasswordRef == "" {
+			add("fix.sessions[%d].password_ref is required", i)
+		}
+	}
+	if roles[RoleQuote] != 1 || roles[RoleTrade] != 1 {
+		add("exactly one quote and one trade session are required")
+	}
+	if roles[RoleDropCopy] > 1 {
+		add("at most one dropcopy session is allowed")
+	}
+
+	if !validDomains[c.OKX.Domain] {
+		add("okx.domain must be www.okx.com, eea.okx.com or us.okx.com")
+	}
+	if c.OKX.Domain != "www.okx.com" && c.OKX.WSHost == "" && !c.OKX.Demo {
+		add("okx.ws_host must be set explicitly for %s (confirm the regional WebSocket host with OKX)", c.OKX.Domain)
+	}
+
+	accounts := map[string]bool{}
+	for i, a := range c.Accounts {
+		if a.Name == "" || a.VaultRef == "" {
+			add("accounts[%d] needs name and vault_ref", i)
+		}
+		if accounts[a.Name] {
+			add("accounts[%d] name %q is duplicated", i, a.Name)
+		}
+		accounts[a.Name] = true
+		if a.MaxOrdersPer2s <= 0 || a.MaxOrdersPer2s > 1000 {
+			add("accounts[%d].max_orders_per_2s must be 1..1000 (OKX sub-account cap)", i)
+		}
+		if a.CancelAllAfterS != 0 && (a.CancelAllAfterS < 10 || a.CancelAllAfterS > 120) {
+			add("accounts[%d].cancel_all_after_s must be 10..120 (OKX range)", i)
+		}
+	}
+	if len(c.Accounts) == 0 {
+		add("at least one OKX account is required")
+	}
+
+	symbols := map[string]bool{}
+	for i, in := range c.Instruments {
+		if in.HubSymbol == "" || in.InstID == "" {
+			add("instruments[%d] needs hub_symbol and inst_id", i)
+		}
+		if symbols[in.HubSymbol] {
+			add("instruments[%d] hub_symbol %q is duplicated", i, in.HubSymbol)
+		}
+		symbols[in.HubSymbol] = true
+		switch in.InstType {
+		case "SPOT", "SWAP", "FUTURES":
+		default:
+			add("instruments[%d].inst_type must be SPOT, SWAP or FUTURES", i)
+		}
+		switch in.TdMode {
+		case "cash", "cross", "isolated":
+		default:
+			add("instruments[%d].td_mode must be cash, cross or isolated", i)
+		}
+		if in.InstType != "SPOT" && in.TdMode == "cash" {
+			add("instruments[%d]: derivatives cannot use td_mode cash", i)
+		}
+		if !accounts[in.Account] {
+			add("instruments[%d].account %q is not a configured account", i, in.Account)
+		}
+		if !in.LotMultiplier.IsPositive() || !in.MaxOrderQty.IsPositive() || !in.MaxNetPosition.IsPositive() {
+			add("instruments[%d]: lot_multiplier, max_order_qty and max_net_position must be > 0", i)
+		}
+		if !in.PriceCollarPct.IsPositive() {
+			add("instruments[%d].price_collar_pct must be > 0", i)
+		}
+	}
+	if c.MarketData.Channel != "books5" && c.MarketData.Channel != "bbo-tbt" {
+		add("market_data.channel must be books5 or bbo-tbt")
+	}
+	if c.MarketData.Depth < 1 || c.MarketData.Depth > 5 {
+		add("market_data.depth must be 1..5")
+	}
+	if c.MarketData.FeedsPerShard < 1 {
+		add("market_data.feeds_per_shard must be >= 1")
+	}
+	return errors.Join(errs...)
+}
+
+// Session returns the session with the given role, if configured.
+func (c *Config) Session(role string) (FIXSession, bool) {
+	for _, s := range c.FIX.Sessions {
+		if s.Role == role {
+			return s, true
+		}
+	}
+	return FIXSession{}, false
+}

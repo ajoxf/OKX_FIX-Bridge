@@ -1,0 +1,234 @@
+# CLAUDE.md — okx-fix-bridge
+
+This repository builds an institutional-grade gateway that lets a oneZero Hub
+use OKX as a FIX liquidity provider. Read `docs/DESIGN.md` before changing
+anything; it is the agreed design. The build brief below is authoritative for
+scope and rules.
+
+## Working rules for this repo
+
+- Go 1.24, module `github.com/ajoxf/OKX_FIX-Bridge`. Run `make check`
+  (gofmt, vet, `go test -race`) before every commit; all tests must pass.
+- Work milestone by milestone ("Plan of work" below). One milestone per PR.
+- Never commit secrets, real OKX keys, FIX passwords, or counterparty
+  hosts/IPs. This repository is public.
+- Money and quantities use `github.com/shopspring/decimal`, never float64.
+- The bridge never guesses a fill, never re-prices or chases an unfilled order,
+  and never rounds a client's size or price silently: it rejects with a reason.
+- The oneZero LP FIX spec (`docs/oneZero_LP_FIX_spec.pdf`, under NDA, not in
+  this public repo) wins over this brief; record every deviation in
+  `docs/DEVIATIONS.md`.
+- `golang.org/x/*` modules are pinned to their GitHub mirrors in `go.mod` so
+  restricted build environments work. Leave those `replace` lines in place.
+
+## Status
+
+Done (milestones 1–2, first part): config + validation, secrets interface
+(env provider for dev/UAT), OKX signing / endpoints / instrument parsing and
+exact size conversion / clOrdId / order-type mapping / cancel reasons, FIX
+acceptor with Quote, Trade and DropCopy sessions and password logon (passwords
+masked in logs), hub-sim, admin status API.
+
+Still open from milestones 1–2: Postgres schema and migrations; instrument
+loader calling OKX demo (needs network access to OKX); Heartbeat / TestRequest /
+ResendRequest / sequence conformance against the oneZero spec; TLS test.
+
+Decisions taken (change if you disagree):
+- Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the
+  YAML libraries were not reachable from the build environment.
+- quickfixgo v0.9.13 (v0.9.6 has a data race in session stop).
+- gorilla/websocket will be used for OKX (coder/websocket needs Go 1.26).
+
+## Build brief
+
+# Build: okx-fix-bridge — OKX as a FIX liquidity provider for oneZero Hub (Go)
+
+## Context
+We run a oneZero Hub that connects to LPs as a FIX 4.4 INITIATOR using the provider type
+"ONEZERO" (provider_dualfix): one Quote session and one Trade session, each with its own
+SenderCompID/TargetCompID, port, password (tag 554), SSL, a 10 s logon timeout, a host list
+for failover, and OnBehalfOfCompID (115) override enabled. Reference config:
+docs/reference/onezero_provider_template.json (hosts and passwords removed). Authoritative wire spec: docs/oneZero_LP_FIX_spec.pdf — when this prompt
+and the spec disagree, THE SPEC WINS; list every deviation in docs/DEVIATIONS.md.
+
+OKX has no FIX API. Build a gateway that is a FIX 4.4 ACCEPTOR to the Hub and an OKX v5
+REST + WebSocket client, so the Hub can onboard OKX like any other FIX LP.
+
+## Stack
+- Go 1.23+, single module, standard layout (cmd/, internal/), Makefile, golangci-lint
+- FIX: github.com/quickfixgo/quickfix (acceptor, TLS via SocketPrivateKeyFile/
+  SocketCertificateFile, SQL or file message store); generate a custom data
+  dictionary from the oneZero spec into spec/ONEZERO44.xml (custom tags allowed)
+- OKX: github.com/coder/websocket (or gorilla/websocket) + net/http; encoding/json
+  (or goccy/go-json); no third-party OKX SDK
+- Money and quantities: github.com/shopspring/decimal ONLY — never float64
+- Journal: NATS JetStream cluster (3 nodes, R3 streams, sync writes) as the write-ahead
+  journal for every inbound order and OKX event, plus KV leases for leader election
+- Persistence: PostgreSQL via jackc/pgx v5 (synchronous replica) for queryable state +
+  goose migrations; WORM object storage for the audit trail
+- Config: YAML (koanf or viper) + env vars; secrets ONLY from env / a secrets manager
+- Concurrency: context.Context everywhere, errgroup for component lifecycles,
+  one goroutine owns each WS connection (reader + writer loops), channels to the core
+- Rate limiting: golang.org/x/time/rate token buckets
+- Observability: log/slog JSON, Prometheus client_golang, /healthz and /readyz
+- Tests: go test with -race, testify, testcontainers-go (Postgres), httptest + a fake OKX
+  WS server, a quickfixgo INITIATOR test harness that behaves like the Hub
+
+## Packages
+1. internal/fixserver — quickfixgo acceptor + quickfix.Application implementation:
+   - QUOTE session (e.g. TargetCompID OKXBridge_Q, port 10528)
+   - TRADE session (e.g. TargetCompID OKXBridge_T, port 10529)
+   - DROPCOPY session (read-only, port 10530), optional per config
+   - FromAdmin: validate the Logon password (554) per session, reject unknown CompIDs;
+     redact 554 in all logs; real TLS cert
+2. internal/okx:
+   - Public WS (wss://ws.okx.com/ws/v5/public) for books5 / bbo-tbt; private WS
+     (/ws/v5/private) for login, orders and fills channels, and order/cancel-order/
+     amend-order ops correlated by request id
+   - REST client with HMAC-SHA256 signing (OK-ACCESS-KEY/SIGN/TIMESTAMP/PASSPHRASE)
+   - Login sign = Base64(HMAC_SHA256(ts + "GET" + "/users/self/verify", secret)), ts in seconds
+   - Clock sync with GET /api/v5/public/time; ping every 20 s, reconnect with backoff if
+     no pong (30 s rule); re-login and resubscribe on every reconnect
+   - Configurable base domain (www / eea / us) and DEMO mode (wspap.okx.com +
+     x-simulated-trading: 1)
+   - Rate limiters: per instrument 60 orders / 2 s (shared REST+WS), per sub-account
+     1000 / 2 s, subscribe/login 480 / hour / connection, 3 connects / s / IP
+   - Cancel All After heartbeat: POST /api/v5/trade/cancel-all-after timeOut=15 every 5 s
+     while the trade session is up; timeOut=0 on clean shutdown
+3. internal/instruments: load GET /api/v5/public/instruments (SPOT, SWAP), cache tickSz,
+   lotSz, minSz, ctVal, ctValCcy, state; refresh hourly; symbol map from config
+   (Hub symbol -> instId, instType, tdMode, qtyMode)
+4. internal/marketdata: 35=V subscribe/unsubscribe -> OKX subscriptions; send 35=W full
+   refresh (depth 1..5, throttle per symbol, default 100 ms, latest-value-wins, never a
+   growing queue); sizes in base units; staleness watchdog (default 2 s) -> pull quotes
+   and send 35=Y or an empty book; checksum validation when using full-depth books
+5. internal/orders (Trade session):
+   - 35=D -> OKX order. Map 40/59/18: limit+IOC->ioc, limit+FOK->fok, limit+GTC->limit,
+     ExecInst 6->post_only, market->market (spot: set tgtCcy explicitly)
+   - Generate OKX clOrdId (<=32 chars, [A-Za-z0-9]) and persist
+     ClOrdID <-> clOrdId <-> ordId BEFORE sending; always set expTime (default 1000 ms)
+   - 35=F -> cancel-order; 35=G -> amend-order; 35=H -> REST order lookup (150=I)
+   - OKX orders/fills push -> 35=8 with correct 150/39, CumQty, LeavesQty, AvgPx,
+     LastPx, LastQty, ExecID=OKX tradeId (unique), 58 text on rejects (OKX sCode/sMsg)
+   - Quantity conversion: SPOT 1:1; SWAP contracts = qty / ctVal, must be a whole
+     multiple of lotSz, else reject with a clear 58
+   - Echo 115 OnBehalfOfCompID and 1 Account into reports and the drop copy
+   - Duplicate ClOrdID -> reject; PossDupFlag handling per spec
+   - Per-order state machine in one goroutine-safe owner (no shared mutable maps
+     without a mutex); table-driven tests for every transition
+6. internal/reconcile: on every private-WS reconnect and every 5 min, pull open orders and
+   fills (last 3 days) via REST, diff against the DB, emit missed ExecutionReports
+   (PossResend=Y), alert on unexplained OKX fills (manual trades, liquidation, ADL)
+7. internal/dropcopy: mirror every 35=8 to the DROPCOPY session, plus unexplained OKX
+   fills tagged with a custom tag
+8. internal/admin (HTTP, bound to localhost/admin network only): status, sessions, open
+   orders, cancel-all, enable/disable symbol, pause market data; serves the operations
+   console (tabs: Monitor, Instruments and Limits, Connectivity, Settings).
+   Settings > Exchanges: list of exchange accounts (name, exchange, environment
+   live/demo, API domain www/eea/us, vault entry name, WS order links, max orders per
+   2 s, Cancel All After timeout, routed symbols and books, status) with Test / Edit /
+   Enable / Disable. "Add exchange account" picks an existing vault entry; it has NO
+   key, secret or passphrase fields and never displays key material. Test connection
+   checks: vault entry found, private WS login, trade on, withdraw off, IP-bound,
+   position mode, clock offset, free balance. New or changed accounts save disabled
+   and need a second admin's approval. Other Settings sections: risk defaults, market
+   data (stale threshold, feeds), alerts and contacts, users and roles
+   (viewer/dealer/risk/admin, SSO), audit log. Every change is audited.
+9. cmd/okx-fix-bridge (main), cmd/hub-sim (Hub-like initiator harness), cmd/okx-fake
+
+## Non-negotiables
+- Never lose or double-report a fill: write the event to Postgres, then send FIX.
+  Dedupe by tradeId (unique index).
+- Never stream a stale price. Fail closed: when unsure, pull quotes and reject orders.
+- No float64 for money or quantity. All times in UTC with ms precision.
+- Secrets: OKX key (trade only, IP-bound, no withdraw), secret, passphrase and FIX
+  passwords come from env/secret store and are redacted in logs.
+- Graceful shutdown on SIGTERM: stop quoting -> reject new orders -> cancel open orders
+  -> CAA timeOut=0 -> FIX Logout, all within a bounded timeout.
+- Active / hot-standby / DR: three nodes, one leader via JetStream KV lease; the standby does not
+  listen (or rejects Logon) so the Hub's host list fails over.
+- go test -race clean; no goroutine leaks (go.uber.org/goleak in tests).
+
+## Institutional requirements (zero lost fills, no single point of failure)
+- Write-ahead: journal every 35=D/F/G and every OKX order/fill event to JetStream
+  (majority ack) BEFORE acking on FIX or acting on it. Restart/failover = replay the
+  journal, restore FIX seqnums, reconcile with OKX, THEN accept new orders.
+- Exactly-once: OKX tradeId is the idempotency key end to end; ClOrdID dedupe per day.
+- Failover: standby promoted in < 5 s; the old leader fences itself (lease lost = stop
+  sending to OKX immediately). Hub reconnects via its host list. Test split-brain.
+- Market data: 2 independent public WS connections per symbol shard; arbitrate first-
+  arrival by OKX seqId, drop duplicates, detect gaps and resubscribe.
+- Order entry: pool of N logged-in private WS connections, health-scored; REST
+  fallback for cancel and order status.
+- Sharding: route Hub symbols/clients to multiple OKX sub-accounts (config), each with
+  its own key, limits and Cancel All After; aggregate positions for reporting.
+- Pre-trade risk (configurable, hot-reloadable, audited): max qty and notional per
+  order, price collar vs OKX mid (%), notional/minute and orders/second per client
+  (tag 115/1), net position limit per symbol per sub-account, free-margin floor,
+  kill switches per symbol / client / global.
+- Back-pressure: bounded queues everywhere; when full, reject on FIX (39=8 with reason)
+  rather than buffer. Never drop silently.
+- Performance targets (prove with load tests in CI and before release): internal
+  p99 < 1 ms FIX-in to OKX-out, 5,000 orders/s sustained across shards, 500 symbols
+  of market data, zero allocations on the hot path where feasible, 72 h soak with
+  flat memory.
+- Observability: per-stage latency histograms, OKX rate-limit headroom, reconciliation
+  breaks, rejects by reason, journal lag; alert rules shipped as code (Prometheus).
+- Audit: every FIX message, OKX request/response and admin action, UTC microseconds,
+  shipped to WORM storage; admin actions require login, role (viewer/dealer/admin)
+  and are double-logged.
+- Zero-downtime upgrades: drain + fail over to the upgraded standby; schema changes
+  backward compatible for one release.
+
+## OKX execution rules (WebSocket first)
+- New orders, amends and cancels go over private WS ops only (order / amend-order /
+  cancel-order, batch variants when available). REST is used for instruments,
+  balances, reconciliation, Cancel All After, and as a fallback for cancel / mass-cancel
+  / order lookup when every WS link is down. Never poll REST for fills or prices.
+- Fills come only from the pushed WS orders channel (and fills channel if enabled).
+- Every order carries a journaled clOrdId; on a missing WS ack, look it up by clOrdId
+  (orders channel, then REST). NEVER assume a fill; if OKX has no record after the
+  lookup window, report Rejected.
+- Use avgPx for AvgPx and per-event fillPx/fillSz for LastPx/LastQty; dedupe by tradeId.
+- Amend with native amend-order (never cancel/replace) and reconcile partial fills.
+- The bridge never re-prices, chases or re-sends an unfilled order; it reports the
+  outcome and oneZero decides. IOC/FOK leftovers -> 150=4 with OKX cancelSourceReason
+  (fallback: cancelSource code map) in tag 58.
+- OKX request gotchas to encode with tests: SWAP/FUTURES sz in contracts via ctVal,
+  floor never round up, reject < 1 contract; spot cash-mode market BUY needs
+  tgtCcy=base_ccy; cross-margin spot needs ccy and rejects tgtCcy (sCode 59110), and its
+  market BUY sz is quote currency; long/short position mode needs posSide on derivatives
+  (sCode 51000), closes pass it explicitly; reduceOnly + sCode 51169; format px/sz from
+  OKX's tickSz/lotSz strings (no float printing, no 1e-08); rate limits arrive as HTTP
+  429 and JSON codes 50011/50013; WS port 443 (8443 is being retired).
+- Instrument info and account position mode are cached; the order path makes zero
+  REST calls.
+- API keys: read only from the secrets vault (one entry per sub-account, referenced by
+  name in config); never from the UI, the database or .env in production. Support
+  hot key rotation (log in new key on standby links, then switch).
+- Live demo order suite (adapted from ajoxf/Stat_Arb_W3 docs/order_test_suite_skill.md,
+  single-leg only): for each order type x side x instrument type, place -> fill ->
+  close, and place -> cancel, against OKX demo through hub-sim; run before every release.
+
+## Deliverables
+- README (architecture diagram, run locally, config reference, runbook)
+- Dockerfile (distroless, non-root) + docker-compose: bridge + Postgres + okx-fake + hub-sim
+- Scenario tests: IOC partial fill, FOK no-fill, reject (insufficient balance), cancel
+  race with fill, amend, WS drop mid-order then reconcile, stale feed, rate-limit reject,
+  SWAP contract conversion, duplicate ClOrdID, bridge restart with resting order
+- docs/MAPPING.md: every FIX tag <-> OKX field used, with units
+- docs/DEVIATIONS.md and docs/CONFORMANCE.md (checklist for oneZero UAT)
+
+## Plan of work (commit after each, with tests green)
+1. Skeleton, config, Postgres schema, instrument service against OKX DEMO
+2. quickfixgo acceptor + hub-sim; Logon/Heartbeat/Logout/ResendRequest
+3. Market data end to end on DEMO (BTC-USDT spot)
+4. Order routing IOC/FOK/limit/market + execution reports on DEMO
+5. Cancel/amend/status, reconciliation, Cancel All After, drop copy
+6. SWAP support + conversion, rate limiters, active/standby, metrics
+7. Journal + leader election + failover with replay; multi-sub-account sharding;
+   pre-trade risk engine and kill switches
+8. Hardening: chaos suite (kill leader mid-order, partition the journal, drop one MD
+   feed, kill OKX WS, clock skew, disk full), load tests to target, 72 h soak,
+   pprof review, independent review of the order path, failover and DR drill runbook
+Ask me before choosing anything the spec or this prompt leaves open.
