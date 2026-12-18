@@ -14,6 +14,7 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/journal/jstest"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okxfake"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
 )
 
 // resubscribe re-sends the MarketDataRequest after a failover, as the Hub
@@ -172,6 +173,9 @@ func TestFailoverKillLeaderMidOrder(t *testing.T) {
 		t.Fatalf("o2 = %+v", xs)
 	}
 	okxID, _ := firstOrder(e)
+	if _, err := p.a.Orders.SetKillSwitch(orders.KillSwitch{Scope: "client", Value: "B:999", On: true, Reason: "survives failover"}); err != nil {
+		t.Fatal(err)
+	}
 
 	p.fake.HoldPushes(true)
 	p.a.crash()
@@ -197,6 +201,9 @@ func TestFailoverKillLeaderMidOrder(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 	}
+	if ks := p.b.Orders.KillSwitches(); len(ks) != 1 || ks[0].Value != "B:999" {
+		t.Fatalf("kill switches after failover = %+v", ks)
+	}
 	// The new node trades, and knows o2's ClOrdID is taken.
 	e.br = p.b
 	p.resubscribe(t, p.b, "md2")
@@ -213,9 +220,12 @@ func TestFailoverKillLeaderMidOrder(t *testing.T) {
 	}
 	// The Postgres copy, written by both nodes in turn, has each fill and
 	// each report once.
-	waitFor(t, "postgres projection caught up", func() bool { return p.b.pg.Lag() == 0 && p.b.pg.Applied() > 0 })
 	var fills, o1Fills int
 	ctx := context.Background()
+	waitFor(t, "postgres projection caught up", func() bool {
+		return pg.QueryRow(ctx, `SELECT count(*) FROM fills`).Scan(&fills) == nil && fills >= 3
+	})
+	time.Sleep(300 * time.Millisecond) // nothing more should arrive
 	if err := pg.QueryRow(ctx, `SELECT count(*) FROM fills`).Scan(&fills); err != nil {
 		t.Fatal(err)
 	}

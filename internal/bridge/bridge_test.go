@@ -38,12 +38,15 @@ var testSecrets = secrets.EnvStore{Lookup: func(k string) (string, bool) {
 		return testPGDSN, true
 	}
 	m := map[string]string{
-		secrets.EnvName("fix/okx_live_q"):               "q",
-		secrets.EnvName("fix/okx_live_t"):               "t",
-		secrets.EnvName("fix/okx_dropcopy"):             "d",
-		secrets.EnvName("okx/uat-demo") + "_API_KEY":    okxfake.FakeAPIKey,
-		secrets.EnvName("okx/uat-demo") + "_SECRET_KEY": okxfake.FakeSecret,
-		secrets.EnvName("okx/uat-demo") + "_PASSPHRASE": okxfake.FakePassphrase,
+		secrets.EnvName("fix/okx_live_q"):                 "q",
+		secrets.EnvName("fix/okx_live_t"):                 "t",
+		secrets.EnvName("fix/okx_dropcopy"):               "d",
+		secrets.EnvName("okx/uat-demo") + "_API_KEY":      okxfake.FakeAPIKey,
+		secrets.EnvName("okx/uat-demo") + "_SECRET_KEY":   okxfake.FakeSecret,
+		secrets.EnvName("okx/uat-demo") + "_PASSPHRASE":   okxfake.FakePassphrase,
+		secrets.EnvName("okx/uat-demo-2") + "_API_KEY":    okxfake.FakeAPIKey2,
+		secrets.EnvName("okx/uat-demo-2") + "_SECRET_KEY": okxfake.FakeSecret2,
+		secrets.EnvName("okx/uat-demo-2") + "_PASSPHRASE": okxfake.FakePassphrase2,
 	}
 	v, ok := m[k]
 	return v, ok

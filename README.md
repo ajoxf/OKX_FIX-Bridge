@@ -25,12 +25,12 @@ cancels.
 | Lifecycle | Cancel (WS, REST fallback), native amend, status; Cancel All After while the Trade session is up; reconciliation on reconnect and every 5 min; ordered shutdown |
 | Resilience | Active / standby nodes (standby warm, fenced, no FIX listener; admin promote / demote), OKX rate limits enforced in the bridge, Prometheus metrics and alert rules: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Journal & failover | Write-ahead journal on NATS JetStream, JetStream lease election with self-fencing, shared FIX message store (sequence numbers survive failover), replay + resend + reconcile on takeover, Postgres copy of orders / reports / fills: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
+| Sharding & risk | Sub-accounts routed by client (115) / symbol, each with its own key, limits and Cancel All After; pre-trade risk (kill switches, notional, client rate, net position, free-margin floor), hot reload, positions report: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
-| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote` |
+| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
 
-Next: sub-account sharding, pre-trade risk engine and kill switches
-(milestone 7b). See "Plan of work" in
+Next: hardening, load and soak tests, chaos suite (milestone 8). See "Plan of work" in
 `CLAUDE.md`.
 
 ## Run locally

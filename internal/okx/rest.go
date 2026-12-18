@@ -268,3 +268,56 @@ func (c *RESTClient) Fills(ctx context.Context, cr Credentials, since time.Time)
 	}
 	return all, nil
 }
+
+// Balance is the account summary of GET /api/v5/account/balance.
+type Balance struct {
+	TotalEq string          `json:"totalEq"` // USD
+	AdjEq   string          `json:"adjEq"`   // USD; empty in simple (cash) mode
+	Imr     string          `json:"imr"`     // initial margin requirement, USD
+	UTime   string          `json:"uTime"`
+	Details []BalanceDetail `json:"details"`
+}
+
+// BalanceDetail is one currency of a Balance.
+type BalanceDetail struct {
+	Ccy      string `json:"ccy"`
+	CashBal  string `json:"cashBal"`
+	Eq       string `json:"eq"`
+	AvailBal string `json:"availBal"`
+}
+
+// Position is one entry of GET /api/v5/account/positions (net mode: pos is
+// signed, in contracts).
+type Position struct {
+	InstID   string `json:"instId"`
+	InstType string `json:"instType"`
+	Pos      string `json:"pos"`
+	PosSide  string `json:"posSide"`
+	UTime    string `json:"uTime"`
+}
+
+// Balance reads the account balance.
+func (c *RESTClient) Balance(ctx context.Context, cr Credentials) (Balance, error) {
+	data, err := c.getSigned(ctx, cr, "/api/v5/account/balance", nil)
+	if err != nil {
+		return Balance{}, err
+	}
+	var out []Balance
+	if err := json.Unmarshal(data, &out); err != nil {
+		return Balance{}, err
+	}
+	if len(out) == 0 {
+		return Balance{}, errors.New("okx: empty balance")
+	}
+	return out[0], nil
+}
+
+// Positions reads open derivative positions.
+func (c *RESTClient) Positions(ctx context.Context, cr Credentials) ([]Position, error) {
+	data, err := c.getSigned(ctx, cr, "/api/v5/account/positions", nil)
+	if err != nil {
+		return nil, err
+	}
+	var out []Position
+	return out, json.Unmarshal(data, &out)
+}

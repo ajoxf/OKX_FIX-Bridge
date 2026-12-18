@@ -15,7 +15,7 @@
   },
   "okx": { "domain": "www.okx.com", "demo": false },
   "accounts": [
-    { "name": "OKX-LIVE-TEST", "vault_ref": "okx/live-test", "order_links": 2, "max_orders_per_2s": 20, "cancel_all_after_s": 15, "enabled": true }
+    { "name": "OKX-LIVE-TEST", "vault_ref": "okx/live-test", "order_links": 2, "max_orders_per_2s": 20, "cancel_all_after_s": 15, "free_margin_floor": "1000", "enabled": true }
   ],
   "instruments": [
     { "hub_symbol": "BTCUSD",      "inst_id": "BTC-USDT",      "inst_type": "SPOT", "td_mode": "cash",  "account": "OKX-LIVE-TEST", "lot_multiplier": "1", "price_collar_pct": "0.5", "max_order_qty": "0.001", "max_net_position": "0.005", "market_data": true, "trading": true },
@@ -23,6 +23,11 @@
   ],
   "market_data": { "channel": "books5", "depth": 5, "throttle": "100ms", "stale_after": "2s", "feeds_per_shard": 2 },
   "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "LT", "queue_size": 1000, "reconcile_every": "5m" },
+  "routes": [],
+  "risk": {
+    "defaults": { "max_order_notional": "500000", "notional_per_minute": "5000000", "orders_per_second": 50 },
+    "clients": {}
+  },
   "ha": { "mode": "static", "role": "active" },
   "secrets": { "provider": "env" },
   "admin": { "listen": "127.0.0.1:8081" },

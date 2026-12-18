@@ -102,6 +102,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v5/trade/cancel-all-after", s.serveCancelAllAfter)
 	mux.HandleFunc("/api/v5/trade/orders-pending", s.servePending)
 	mux.HandleFunc("/api/v5/trade/fills", s.serveFills)
+	mux.HandleFunc("/api/v5/account/balance", s.serveBalance)
+	mux.HandleFunc("/api/v5/account/positions", s.servePositions)
 	return mux
 }
 

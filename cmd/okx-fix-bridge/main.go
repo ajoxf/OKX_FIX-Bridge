@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
@@ -81,7 +83,7 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	br, err := bridge.Start(ctx, bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep})
+	br, err := bridge.Start(ctx, bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep, ConfigPath: cfgPath})
 	if err != nil {
 		return err
 	}
@@ -96,6 +98,18 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	}()
 	log.Info("admin api listening", "addr", cfg.Admin.Listen)
 
+	// SIGHUP reloads the risk settings from the config file.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	go func() {
+		for range hup {
+			if err := br.ReloadRisk("SIGHUP"); err != nil {
+				log.Error("risk reload failed; previous settings kept", "err", err)
+			}
+		}
+	}()
+
 	select {
 	case <-ctx.Done():
 		log.Info("shutdown requested")
@@ -103,8 +117,8 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 		log.Error("admin api failed", "err", err)
 	}
 
-	// Shutdown order (to be extended): stop quoting -> reject new orders ->
-	// cancel open orders -> Cancel All After timeOut=0 -> FIX Logout.
+	// Shutdown order: reject new orders -> cancel open orders -> Cancel All
+	// After timeOut=0 -> FIX Logout (bridge.Stop).
 	shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = admin.Shutdown(shCtx)
@@ -172,6 +186,40 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 		writeJSON(w, map[string]int{"cancels_sent": n})
 	})
 	mux.Handle("GET /metrics", br.MetricsHandler())
+	// Risk. These change trading: POST only, admin network only; every
+	// change is logged as AUDIT and journaled. (Login and roles arrive with
+	// the operations console.)
+	mux.HandleFunc("GET /api/risk", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"kill_switches": br.Orders.KillSwitches(), "accounts": br.AccountSnapshots()})
+	})
+	mux.HandleFunc("GET /api/positions", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, br.Positions())
+	})
+	mux.HandleFunc("POST /api/risk/reload", func(w http.ResponseWriter, r *http.Request) {
+		if err := br.ReloadRisk("admin api " + r.RemoteAddr); err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		writeJSON(w, map[string]string{"status": "reloaded"})
+	})
+	mux.HandleFunc("POST /api/kill", func(w http.ResponseWriter, r *http.Request) {
+		var k orders.KillSwitch
+		dec := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&k); err != nil {
+			http.Error(w, "body: {\"Scope\":\"global|symbol|client\",\"Value\":\"...\",\"On\":true,\"Reason\":\"...\",\"By\":\"...\"}", http.StatusBadRequest)
+			return
+		}
+		if k.By == "" {
+			k.By = "admin api " + r.RemoteAddr
+		}
+		n, err := br.Orders.SetKillSwitch(k)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		writeJSON(w, map[string]any{"kill_switches": br.Orders.KillSwitches(), "cancels_sent": n})
+	})
 	mux.HandleFunc("GET /api/ha", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"mode": br.HA.Mode(), "role": br.HA.Role(), "since": br.HA.Since().UTC(), "fenced": br.Orders.Fenced(), "accepting_logons": br.Ready()})
 	})

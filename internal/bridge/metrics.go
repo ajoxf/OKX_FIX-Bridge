@@ -72,10 +72,16 @@ var (
 	descMD       = prometheus.NewDesc(ns+"_marketdata_total", "Market data events.", []string{"event"}, nil)
 	descProjLag  = prometheus.NewDesc(ns+"_journal_projection_lag", "Journal entries not yet copied to Postgres (active node).", nil, nil)
 	descJournal  = prometheus.NewDesc(ns+"_journal_enabled", "1 when the JetStream journal is in use (lease mode).", nil, nil)
+	descKills    = prometheus.NewDesc(ns+"_kill_switches_active", "Kill switches turned on.", []string{"scope", "value"}, nil)
+	descKillsN   = prometheus.NewDesc(ns+"_kill_switches_active_count", "Number of kill switches turned on.", nil, nil)
+	descMargin   = prometheus.NewDesc(ns+"_account_free_margin", "OKX account free margin (USD) at the last read.", []string{"account"}, nil)
+	descFloor    = prometheus.NewDesc(ns+"_account_free_margin_floor", "Configured free-margin floor (USD).", []string{"account"}, nil)
+	descAcctAge  = prometheus.NewDesc(ns+"_account_state_age_seconds", "Age of the last OKX account read.", []string{"account"}, nil)
+	descPosition = prometheus.NewDesc(ns+"_position", "Net position in base units (account read plus fills since).", []string{"account", "symbol"}, nil)
 )
 
 func (c snapshotCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal} {
+	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal, descKills, descKillsN, descMargin, descFloor, descAcctAge, descPosition} {
 		ch <- d
 	}
 }
@@ -113,6 +119,25 @@ func (c snapshotCollector) Collect(ch chan<- prometheus.Metric) {
 		gauge(descHeadroom, v, k)
 	}
 	gauge(descJournal, b2f(b.journal != nil))
+	kills := b.Orders.KillSwitches()
+	gauge(descKillsN, float64(len(kills)))
+	for _, k := range kills {
+		gauge(descKills, 1, k.Scope, k.Value)
+	}
+	for _, a := range b.cfg.Accounts {
+		if a.Enabled {
+			gauge(descFloor, a.FreeMarginFloor.InexactFloat64(), a.Name)
+		}
+	}
+	for a, sn := range b.AccountSnapshots() {
+		gauge(descMargin, sn.FreeMargin.InexactFloat64(), a)
+		gauge(descAcctAge, time.Since(sn.Time).Seconds(), a)
+	}
+	for _, p := range b.Orders.Positions() {
+		if p.Known {
+			gauge(descPosition, p.Position.InexactFloat64(), p.Account, p.Symbol)
+		}
+	}
 	lag := 0.0
 	if b.pg != nil {
 		lag = float64(b.pg.Lag())

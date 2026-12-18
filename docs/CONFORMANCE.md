@@ -66,3 +66,13 @@ real oneZero UAT Hub.
 - [x] Postgres copy: each fill once (unique OKX tradeId), each report once, across a failover (end-to-end, CI Postgres)
 - [ ] Hub host-list failover timing and Quote-session gap fill with the real oneZero Hub (DEVIATIONS #22, #24)
 - [ ] Journal throughput under load (target 5,000 orders/s across shards; milestone 8)
+
+## Sharding and pre-trade risk (milestone 7b)
+
+- [x] Routes send a client's orders to another sub-account; each sub-account has its own Cancel All After; positions per account and in total (unit + end-to-end)
+- [x] Kill switch per client / symbol / global: blocks new orders and amends, cancels working orders, reported with the reason; off again; survives failover (unit + end-to-end)
+- [x] Client limits (tag 115): max notional per order, notional per rolling minute, orders per second, per-client overrides (unit)
+- [x] Net position per symbol per sub-account, worst case with working orders, moved by fills between account reads (unit)
+- [x] Free-margin floor; stale account data fails closed (unit + end-to-end)
+- [x] Hot reload of risk settings; structural changes refused (end-to-end)
+- [ ] Limits and floors agreed with dealing / risk for UAT

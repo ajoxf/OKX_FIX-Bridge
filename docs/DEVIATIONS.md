@@ -32,3 +32,10 @@ during conformance.
 | 25 | PossDup resends | A D / F / G with PossDupFlag=Y whose ClOrdID is already known is ignored (no reject); unknown ones are processed | FIX resend semantics after a sequence gap | Confirm |
 | 26 | "Write to Postgres, then send FIX" | The synchronous write before any FIX send is the JetStream journal (majority-acknowledged, R3). Postgres is a copy fed from the journal moments later | Agreed with the business (one synchronous write on the order path) | Agreed |
 | 23 | Instrument not live at OKX | Orders rejected ("not live") while OKX reports suspend / preopen etc. | Never send to an instrument OKX will refuse | Confirm |
+| 27 | Spot "net position" | The sub-account's balance of the base currency (includes inventory held before the bridge traded), checked worst case with working orders | OKX spot has no position; the balance is what the account holds | Confirm with risk |
+| 28 | Position between OKX reads | Last balance/positions read (every 5 s) plus fills received since; a fill both in the read and received after it is counted twice (overstates, never understates) | Conservative until a fills-sequenced position feed exists | Confirm |
+| 29 | Missing or stale account data | Orders on the sub-account are rejected once its last read is over 60 s old | Fail closed | Confirm |
+| 30 | Free margin | OKX `adjEq − imr` (USD); `totalEq` for simple/cash accounts | OKX fields; floor per sub-account | Confirm with risk |
+| 31 | Client identity for risk and routing | OnBehalfOfCompID (115) only; tag 1 Account is not used | Agreed with the business | Agreed |
+| 32 | Kill switch | Rejects new orders and amends in scope and cancels working orders in scope; cancels are always allowed | Agreed with the business | Agreed |
+| 33 | Risk reload | Per node (each node reads its own config file); kill switches are journaled and shared | Config files are deployed identically to all nodes | Confirm |

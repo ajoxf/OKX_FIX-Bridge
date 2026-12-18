@@ -72,6 +72,16 @@ Done:
   (`internal/pgstore`, fills unique per tradeId, built-in migration runner on
   goose-format files); failover and split-brain end-to-end tests with an
   embedded 3-node JetStream cluster (`internal/journal/jstest`).
+- Milestone 7b: sub-account sharding (`routes` by client 115 and/or symbol;
+  per-account keys, links, limits, Cancel All After, free-margin floor);
+  account poller (OKX balance + positions every 5 s on the active node);
+  pre-trade risk in the router (`internal/orders/risk.go`: kill switches
+  global/symbol/client journaled + cancel scope, instrument and client max
+  notional, client notional/minute and orders/second, net position per
+  symbol per sub-account incl. working orders, free-margin floor, stale
+  account data fails closed); hot reload (SIGHUP, POST /api/risk/reload);
+  admin /api/risk, /api/kill, /api/positions; risk metrics and alerts;
+  okx-fake with two sub-accounts, balances and positions.
 
 Still open: run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
@@ -79,10 +89,11 @@ ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol).
 
-Next: milestone 7b (sub-account sharding, pre-trade risk engine, kill
-switches). Agreed: client identity for per-client limits is tag 115
-OnBehalfOfCompID; a kill switch blocks new orders AND cancels working orders
-in its scope.
+Next: milestone 8 (hardening: chaos suite, load tests to target incl.
+journal throughput, 72 h soak, pprof review, independent review of the
+order path, failover and DR drill runbook). Also open from the brief: the
+operations console with login/roles (admin API has no auth yet), WORM audit
+shipping, Dockerfile + docker-compose, TLS, oneZero spec conformance.
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the
