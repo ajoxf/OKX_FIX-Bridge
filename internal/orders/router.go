@@ -55,6 +55,9 @@ type Deps struct {
 	Observe func(stage string, d time.Duration)
 	// Journal, when set, is written before every action (write-ahead).
 	Journal Journal
+	// RequireAccountState: reject orders while the OKX account snapshot
+	// (positions, free margin) is missing or stale (fail closed).
+	RequireAccountState bool
 }
 
 // OKX request limits per instrument (shared by REST and WebSocket).
@@ -85,6 +88,7 @@ type pending struct {
 type order struct {
 	in       NewOrder
 	ent      instruments.Entry
+	account  string // OKX sub-account (route)
 	okxID    string // OKX clOrdId
 	ordID    string // OKX ordId
 	okxType  string // OKX ordType
@@ -164,6 +168,7 @@ type Router struct {
 	// even with events queued.
 	fenced atomic.Bool
 
+	risk      riskState
 	replaying bool     // rebuilding from the journal: nothing is sent
 	replayOut []Outbox // reports regenerated during a replay
 }
@@ -199,7 +204,7 @@ func New(cfg Config, d Deps) *Router {
 	}
 	return &Router{cfg: cfg, d: d, ev: make(chan event, cfg.QueueSize),
 		byOKX: map[string]*order{}, byHub: map[string]*order{}, reqs: map[string]*order{}, unexplained: map[string]time.Time{},
-		limits: map[string]*rate.Limiter{}}
+		limits: map[string]*rate.Limiter{}, risk: newRiskState()}
 }
 
 // ---- entry points (any goroutine) ----
@@ -360,7 +365,7 @@ func (r *Router) Working() []Ref {
 				}
 				continue
 			}
-			out = append(out, Ref{Account: o.ent.Config.Account, InstID: o.ent.Config.InstID, ClOrdID: o.okxID})
+			out = append(out, Ref{Account: o.account, InstID: o.ent.Config.InstID, ClOrdID: o.okxID})
 		}
 		for tid, t := range r.unexplained {
 			if t.Before(cut) {
@@ -492,6 +497,8 @@ func (r *Router) countReject(text string) {
 // label values).
 func RejectClass(text string) string {
 	for _, c := range []struct{ match, class string }{
+		{"kill switch", "kill_switch"}, {"client limit", "client_limit"}, {"net position limit", "position_limit"},
+		{"free margin", "margin_floor"}, {"position and margin unknown", "account_state_unknown"}, {"notional", "notional_limit"},
 		{"rate limit", "rate_limit"}, {"standby", "standby"}, {"shutting down", "draining"},
 		{"queue full", "queue_full"}, {"no fresh OKX price", "stale_price"}, {"collar", "price_collar"},
 		{"from the OKX mid", "price_collar"}, {"exceeds the limit", "max_qty"}, {"live test", "live_test"},
@@ -536,8 +543,8 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decim
 			return "limit price must be > 0", false
 		}
 		dev := px.Sub(mid).Abs().Div(mid).Mul(decimal.NewFromInt(100))
-		if dev.GreaterThan(ent.Config.PriceCollarPct) {
-			return fmt.Sprintf("price %s is %s%% from the OKX mid %s (collar %s%%)", px, dev.StringFixed(2), mid, ent.Config.PriceCollarPct), false
+		if collar := r.lim(ent).PriceCollarPct; dev.GreaterThan(collar) {
+			return fmt.Sprintf("price %s is %s%% from the OKX mid %s (collar %s%%)", px, dev.StringFixed(2), mid, collar), false
 		}
 	}
 	if lt := r.d.LiveTest; lt != nil {
@@ -585,7 +592,8 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "unknown symbol %s", n.Symbol)
 		return
 	}
-	if !ent.Config.Trading {
+	lim := r.lim(ent)
+	if !lim.Trading {
 		r.reject(n, "trading disabled for %s", n.Symbol)
 		return
 	}
@@ -608,8 +616,8 @@ func (r *Router) onNew(n NewOrder) {
 		return
 	}
 	base := n.Qty.Mul(ent.Config.LotMultiplier)
-	if base.GreaterThan(ent.Config.MaxOrderQty) {
-		r.reject(n, "order quantity %s exceeds the limit of %s for %s", base, ent.Config.MaxOrderQty, n.Symbol)
+	if base.GreaterThan(lim.MaxOrderQty) {
+		r.reject(n, "order quantity %s exceeds the limit of %s for %s", base, lim.MaxOrderQty, n.Symbol)
 		return
 	}
 	ordType, err := okx.MapOrdType(n.OrdType, n.TIF, n.ExecInst)
@@ -621,19 +629,29 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "%s", text)
 		return
 	}
-	gw, ok := r.d.Gateways[ent.Config.Account]
+	acct := r.route(n.OnBehalfOf, n.Symbol, ent.Config.Account)
+	gw, ok := r.d.Gateways[acct]
 	if !ok {
-		r.reject(n, "no OKX account %s configured", ent.Config.Account)
+		r.reject(n, "no OKX account %s configured", acct)
 		return
 	}
-	if text, ok := r.takeLimit('o', ent.Config.Account, ent.Config.InstID); !ok {
+	notional := base.Mul(n.Price)
+	if ordType == okx.OrdMarket {
+		mid, _ := r.d.Prices.Mid(n.Symbol)
+		notional = base.Mul(mid)
+	}
+	if text := r.preTrade(acct, ent, n.OnBehalfOf, n.Side, base, notional, true); text != "" {
+		r.reject(n, "%s", text)
+		return
+	}
+	if text, ok := r.takeLimit('o', acct, ent.Config.InstID); !ok {
 		r.stats.RateLimited++
 		r.reject(n, "%s; order not sent", text)
 		return
 	}
 	okxID := r.d.IDs.Next()
 	args, err := okx.BuildOrderArgs(okx.OrderInput{
-		Spec: ent.Spec, TdMode: ent.Config.TdMode, PosMode: r.d.PosMode(ent.Config.Account),
+		Spec: ent.Spec, TdMode: ent.Config.TdMode, PosMode: r.d.PosMode(acct),
 		ClOrdID: okxID, Side: side, OrdType: ordType, BaseQty: base, LimitPx: limitPx(ordType, n.Price),
 		QuoteCcy: quoteCcy(ent.Config.InstID),
 	})
@@ -644,13 +662,13 @@ func (r *Router) onNew(n NewOrder) {
 
 	now := r.d.Now()
 	key := hubKey(n.Session, n.ClOrdID)
-	o := &order{in: n, ent: ent, okxID: okxID, okxType: ordType, baseQty: base, trades: map[string]bool{},
+	o := &order{in: n, ent: ent, account: acct, okxID: okxID, okxType: ordType, baseQty: base, trades: map[string]bool{},
 		sentAt: now, ackDeadline: now.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
 	// The order is recorded before it is sent, so any reply can be matched.
 	// (Durable journaling of this record lands in milestone 7.)
 	r.byOKX[okxID] = o
 	r.byHub[key] = o
-	if jerr := r.journal(jHubNew, jNewRec{N: n, OKXID: okxID, OKXType: ordType, Base: base, Sent: now}); jerr != nil {
+	if jerr := r.journal(jHubNew, jNewRec{N: n, OKXID: okxID, OKXType: ordType, Base: base, Sent: now, Account: acct}); jerr != nil {
 		delete(r.byOKX, okxID)
 		delete(r.byHub, key)
 		r.reject(n, "journal unavailable; order not sent to OKX")
@@ -664,12 +682,14 @@ func (r *Router) onNew(n NewOrder) {
 	switch {
 	case err == nil:
 		r.stats.Sent++
+		r.recordNotional(n.OnBehalfOf, notional)
 		if r.d.Observe != nil && !n.Received.IsZero() {
 			r.d.Observe("fix_to_okx", r.d.Now().Sub(n.Received))
 		}
 	case errors.Is(err, okx.ErrSendUncertain):
 		// May have reached OKX: resolve by lookup, never resend.
 		r.stats.Sent++
+		r.recordNotional(n.OnBehalfOf, notional)
 		r.d.Log.Warn("order send uncertain; will resolve by lookup", "clOrdId", okxID, "err", err)
 		o.ackDeadline = now
 	default:
@@ -833,7 +853,7 @@ func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
 	if r.fenced.Load() {
 		return false
 	}
-	if text, ok := r.takeLimit('c', o.ent.Config.Account, o.ent.Config.InstID); !ok {
+	if text, ok := r.takeLimit('c', o.account, o.ent.Config.InstID); !ok {
 		r.stats.RateLimited++
 		if p.kind == 'x' {
 			// Bridge cancels (kill switch, shutdown) must all go out: queue
@@ -862,7 +882,7 @@ func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
 	o.pend = p
 	r.reqs[p.id] = o
 	args := okx.CancelArgs{InstID: o.ent.Config.InstID, ClOrdID: o.okxID}
-	gw := r.d.Gateways[o.ent.Config.Account]
+	gw := r.d.Gateways[o.account]
 	err := okx.ErrNotReady
 	if gw != nil {
 		err = gw.CancelOrder(p.id, args)
@@ -873,7 +893,7 @@ func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
 		// at OKX, but we still never resend blindly.
 		return true
 	case r.d.RESTCancel != nil:
-		acct, id := o.ent.Config.Account, p.id
+		acct, id := o.account, p.id
 		go func() {
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
@@ -942,8 +962,8 @@ func (r *Router) onReplace(q ReplaceRequest) {
 	}
 	ent := o.ent
 	base := q.Qty.Mul(ent.Config.LotMultiplier)
-	if base.GreaterThan(ent.Config.MaxOrderQty) {
-		fail(CxlOther, fmt.Sprintf("order quantity %s exceeds the limit of %s for %s", base, ent.Config.MaxOrderQty, q.Symbol))
+	if max := r.lim(ent).MaxOrderQty; base.GreaterThan(max) {
+		fail(CxlOther, fmt.Sprintf("order quantity %s exceeds the limit of %s for %s", base, max, q.Symbol))
 		return
 	}
 	if !base.GreaterThan(o.cumBase) {
@@ -975,12 +995,16 @@ func (r *Router) onReplace(q ReplaceRequest) {
 		fail(CxlOther, "nothing to amend: quantity and price are unchanged")
 		return
 	}
-	if text, ok := r.takeLimit('a', ent.Config.Account, ent.Config.InstID); !ok {
+	if text := r.preTrade(o.account, ent, o.in.OnBehalfOf, o.in.Side, decimal.Max(decimal.Zero, base.Sub(o.baseQty)), base.Mul(q.Price), false); text != "" {
+		fail(CxlOther, text+"; amend not sent")
+		return
+	}
+	if text, ok := r.takeLimit('a', o.account, ent.Config.InstID); !ok {
 		r.stats.RateLimited++
 		fail(CxlOther, text+"; amend not sent")
 		return
 	}
-	gw := r.d.Gateways[ent.Config.Account]
+	gw := r.d.Gateways[o.account]
 	p := &pending{kind: 'r', clOrdID: q.ClOrdID, newQty: q.Qty, newPx: q.Price, newBase: base}
 	p.id = r.nextReqID()
 	args.ReqID = p.id
@@ -1179,6 +1203,7 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 			r.d.Log.Error("okx reported more filled than ordered", "clOrdId", o.okxID, "cum", newCum, "qty", o.baseQty)
 		}
 		o.cumBase = newCum
+		r.recordFill(o, delta)
 		st := byte(StatusPartial)
 		if o.cumBase.GreaterThanOrEqual(o.baseQty) {
 			st = StatusFilled
@@ -1378,7 +1403,7 @@ func (r *Router) checkTimers(ctx context.Context) {
 		}
 		o.lookupBusy = true
 		r.stats.Lookups++
-		id, inst, acct := o.okxID, o.ent.Config.InstID, o.ent.Config.Account
+		id, inst, acct := o.okxID, o.ent.Config.InstID, o.account
 		go func() {
 			lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()

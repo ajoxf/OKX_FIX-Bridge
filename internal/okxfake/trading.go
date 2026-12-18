@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,17 +15,58 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 )
 
-// Credentials the fake accepts for private WS login and signed REST.
+// Credentials the fake accepts for private WS login and signed REST. Each
+// API key is a separate sub-account (orders, pushes, fills, Cancel All After
+// and balances are per key).
 const (
 	FakeAPIKey     = "fake-key"
 	FakeSecret     = "fake-secret"
 	FakePassphrase = "fake-pass"
+
+	FakeAPIKey2     = "fake-key-2"
+	FakeSecret2     = "fake-secret-2"
+	FakePassphrase2 = "fake-pass-2"
 )
+
+var fakeAccounts = map[string][2]string{ // key -> secret, passphrase
+	FakeAPIKey:  {FakeSecret, FakePassphrase},
+	FakeAPIKey2: {FakeSecret2, FakePassphrase2},
+}
 
 // fakeOrder is the fake's view of an order (OKX units).
 type fakeOrder struct {
 	okx.OrderUpdate
 	remaining decimal.Decimal
+	acct      string // API key of the sub-account
+}
+
+type privConn struct {
+	write func([]byte) error
+	acct  string
+}
+
+type heldPush struct {
+	acct string
+	b    []byte
+}
+
+type fakeFill struct {
+	okx.Fill
+	acct string
+}
+
+type caaState struct {
+	until time.Time
+	calls []int
+	timer *time.Timer
+}
+
+type acctState struct {
+	cash      map[string]decimal.Decimal // ccy -> cash balance
+	positions map[string]decimal.Decimal // SWAP instId -> contracts (net)
+	totalEq   string
+	adjEq     string
+	imr       string
 }
 
 type tradingState struct {
@@ -36,22 +78,42 @@ type tradingState struct {
 	loseOrders bool   // neither execute nor answer
 	rejectCode string // reject next orders with this sCode
 	rejectMsg  string
-	privConns  map[*websocket.Conn]func([]byte) error
+	privConns  map[*websocket.Conn]privConn
 
-	holding   bool     // queue orders pushes instead of sending
-	held      [][]byte // queued pushes
-	fills     []okx.Fill
-	caaUntil  time.Time // Cancel All After deadline (zero: off)
-	caaCalls  []int
-	caaTimer  *time.Timer
+	holding   bool       // queue orders pushes instead of sending
+	held      []heldPush // queued pushes
+	fills     []fakeFill
+	caa       map[string]*caaState
+	accts     map[string]*acctState
 	failAmend bool // amend ops are accepted but fail on the push
+}
+
+func (t *tradingState) caaFor(acct string) *caaState {
+	c, ok := t.caa[acct]
+	if !ok {
+		c = &caaState{}
+		t.caa[acct] = c
+	}
+	return c
+}
+
+func (t *tradingState) acct(key string) *acctState {
+	a, ok := t.accts[key]
+	if !ok {
+		a = &acctState{cash: map[string]decimal.Decimal{
+			"USDT": decimal.NewFromInt(1_000_000), "BTC": decimal.NewFromInt(10), "ETH": decimal.NewFromInt(100),
+		}, positions: map[string]decimal.Decimal{}, totalEq: "1000000"}
+		t.accts[key] = a
+	}
+	return a
 }
 
 func (s *Server) trading() *tradingState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tr == nil {
-		s.tr = &tradingState{orders: map[string]*fakeOrder{}, nextOrdID: 1000, privConns: map[*websocket.Conn]func([]byte) error{}}
+		s.tr = &tradingState{orders: map[string]*fakeOrder{}, nextOrdID: 1000, privConns: map[*websocket.Conn]privConn{},
+			caa: map[string]*caaState{}, accts: map[string]*acctState{}}
 	}
 	return s.tr
 }
@@ -80,8 +142,8 @@ func (s *Server) HoldPushes(hold bool) {
 	t.held = nil
 	t.mu.Unlock()
 	if !hold {
-		for _, b := range held {
-			s.broadcast(b)
+		for _, h := range held {
+			s.broadcast(h.acct, h.b)
 		}
 	}
 }
@@ -117,31 +179,73 @@ func (s *Server) FillResting(clOrdID string) bool {
 	px, _ := decimal.NewFromString(o.Px)
 	u := s.fillLocked(o, px, o.remaining)
 	t.mu.Unlock()
-	s.push(u)
+	s.push(o.acct, u)
 	return true
 }
 
 // ExternalFill records a fill that no bridge order caused (a manual trade
 // in the OKX app, a liquidation, ADL). It appears only in the fills endpoint.
 func (s *Server) ExternalFill(instID, side, px, sz string) string {
+	return s.ExternalFillFor(FakeAPIKey, instID, side, px, sz)
+}
+
+// ExternalFillFor records an external fill on a given sub-account.
+func (s *Server) ExternalFillFor(key, instID, side, px, sz string) string {
 	t := s.trading()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.nextTrade++
 	t.nextOrdID++
 	tid := strconv.FormatInt(t.nextTrade, 10)
-	t.fills = append(t.fills, okx.Fill{InstID: instID, TradeID: tid, OrdID: strconv.FormatInt(t.nextOrdID, 10), Side: side,
-		FillPx: px, FillSz: sz, BillID: tid, Ts: strconv.FormatInt(time.Now().UnixMilli(), 10)})
+	t.fills = append(t.fills, fakeFill{okx.Fill{InstID: instID, TradeID: tid, OrdID: strconv.FormatInt(t.nextOrdID, 10), Side: side,
+		FillPx: px, FillSz: sz, BillID: tid, Ts: strconv.FormatInt(time.Now().UnixMilli(), 10)}, key})
 	return tid
 }
 
-// CancelAllAfter returns the timeOut values received, in order, and whether
-// the dead-man switch is armed now.
-func (s *Server) CancelAllAfter() ([]int, bool) {
+// CancelAllAfter returns the timeOut values received for the default
+// sub-account, in order, and whether its dead-man switch is armed now.
+func (s *Server) CancelAllAfter() ([]int, bool) { return s.CancelAllAfterFor(FakeAPIKey) }
+
+// CancelAllAfterFor is CancelAllAfter for a given API key.
+func (s *Server) CancelAllAfterFor(key string) ([]int, bool) {
 	t := s.trading()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return append([]int(nil), t.caaCalls...), !t.caaUntil.IsZero()
+	c := t.caaFor(key)
+	return append([]int(nil), c.calls...), !c.until.IsZero()
+}
+
+// OrderAccount returns the API key of the sub-account an order was sent on.
+func (s *Server) OrderAccount(clOrdID string) string {
+	t := s.trading()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if o, ok := t.orders[clOrdID]; ok {
+		return o.acct
+	}
+	return ""
+}
+
+// SetMargin sets the account-level equity fields returned by the balance
+// endpoint (adjEq "" means a simple / cash account: totalEq is used).
+func (s *Server) SetMargin(key, totalEq, adjEq, imr string) {
+	t := s.trading()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	a := t.acct(key)
+	a.totalEq, a.adjEq, a.imr = totalEq, adjEq, imr
+}
+
+// Orders returns the clOrdIds of every order the fake has seen.
+func (s *Server) Orders() []string {
+	t := s.trading()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.orders))
+	for id := range t.orders {
+		out = append(out, id)
+	}
+	return out
 }
 
 // OpenOrders returns how many orders are working at the fake.
@@ -196,7 +300,7 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
-	loggedIn := false
+	loggedIn, acct := false, ""
 	for {
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
@@ -218,12 +322,13 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 		case "login":
 			var a okx.LoginArgs
 			_ = json.Unmarshal(req.Args[0], &a)
-			if a.APIKey != FakeAPIKey || a.Passphrase != FakePassphrase || a.Sign != okx.Sign(FakeSecret, a.Timestamp+"GET/users/self/verify") {
+			cr, known := fakeAccounts[a.APIKey]
+			if !known || a.Passphrase != cr[1] || a.Sign != okx.Sign(cr[0], a.Timestamp+"GET/users/self/verify") {
 				b, _ := json.Marshal(map[string]string{"event": "error", "code": "60009", "msg": "Login failed."})
 				_ = write(b)
 				return
 			}
-			loggedIn = true
+			loggedIn, acct = true, a.APIKey
 			b, _ := json.Marshal(map[string]string{"event": "login", "code": "0", "msg": "", "connId": "fakepriv"})
 			_ = write(b)
 		case "subscribe":
@@ -231,7 +336,7 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			t.mu.Lock()
-			t.privConns[conn] = write
+			t.privConns[conn] = privConn{write: write, acct: acct}
 			t.mu.Unlock()
 			b, _ := json.Marshal(map[string]any{"event": "subscribe", "arg": map[string]string{"channel": "orders", "instType": "ANY"}, "connId": "fakepriv"})
 			_ = write(b)
@@ -241,14 +346,14 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			}
 			var a okx.OrderArgs
 			_ = json.Unmarshal(req.Args[0], &a)
-			s.placeOrder(req.ID, a, write)
+			s.placeOrder(acct, req.ID, a, write)
 		case "cancel-order":
 			if !loggedIn {
 				continue
 			}
 			var a okx.CancelArgs
 			_ = json.Unmarshal(req.Args[0], &a)
-			res := s.cancel(a.ClOrdID, "1", "")
+			res := s.cancelFor(acct, a.ClOrdID, "1", "")
 			b, _ := json.Marshal(opResp(req.ID, "cancel-order", a.ClOrdID, res))
 			_ = write(b)
 		case "amend-order":
@@ -257,13 +362,13 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			}
 			var a okx.AmendArgs
 			_ = json.Unmarshal(req.Args[0], &a)
-			s.amend(req.ID, a, write)
+			s.amend(acct, req.ID, a, write)
 		}
 	}
 }
 
 // placeOrder acknowledges and matches an order against the current book.
-func (s *Server) placeOrder(id string, a okx.OrderArgs, write func([]byte) error) {
+func (s *Server) placeOrder(acct, id string, a okx.OrderArgs, write func([]byte) error) {
 	t := s.trading()
 	t.mu.Lock()
 	lose, drop, rejCode, rejMsg := t.loseOrders, t.dropAcks, t.rejectCode, t.rejectMsg
@@ -286,7 +391,7 @@ func (s *Server) placeOrder(id string, a okx.OrderArgs, write func([]byte) error
 	t.nextOrdID++
 	ordID := strconv.FormatInt(t.nextOrdID, 10)
 	o := &fakeOrder{OrderUpdate: okx.OrderUpdate{InstID: a.InstID, OrdID: ordID, ClOrdID: a.ClOrdID, Px: a.Px, Sz: a.Sz,
-		OrdType: a.OrdType, Side: string(a.Side), State: "live", AccFillSz: "0", AvgPx: ""}, remaining: sz}
+		OrdType: a.OrdType, Side: string(a.Side), State: "live", AccFillSz: "0", AvgPx: ""}, remaining: sz, acct: acct}
 	t.orders[a.ClOrdID] = o
 	t.mu.Unlock()
 
@@ -345,7 +450,7 @@ func (s *Server) match(o *fakeOrder) {
 		return
 	case ordType == okx.OrdLimit || ordType == okx.OrdPostOnly:
 		if len(fills) == 0 {
-			s.push(snapshot)
+			s.push(o.acct, snapshot)
 		}
 	}
 
@@ -353,7 +458,7 @@ func (s *Server) match(o *fakeOrder) {
 		t.mu.Lock()
 		u := s.fillLocked(o, f.px, f.sz)
 		t.mu.Unlock()
-		s.push(u)
+		s.push(o.acct, u)
 	}
 	if rem.IsPositive() && (ordType == okx.OrdIOC || ordType == okx.OrdMarket) {
 		s.finish(o, "canceled", "14", "")
@@ -380,8 +485,19 @@ func (s *Server) fillLocked(o *fakeOrder, px, sz decimal.Decimal) okx.OrderUpdat
 	}
 	now := time.Now().UnixMilli()
 	o.UTime = strconv.FormatInt(now, 10)
-	t.fills = append(t.fills, okx.Fill{InstID: o.InstID, TradeID: tid, OrdID: o.OrdID, ClOrdID: o.ClOrdID, Side: o.Side,
-		FillPx: o.FillPx, FillSz: o.FillSz, BillID: tid, Ts: o.UTime})
+	t.fills = append(t.fills, fakeFill{okx.Fill{InstID: o.InstID, TradeID: tid, OrdID: o.OrdID, ClOrdID: o.ClOrdID, Side: o.Side,
+		FillPx: o.FillPx, FillSz: o.FillSz, BillID: tid, Ts: o.UTime}, o.acct})
+	a := t.acct(o.acct)
+	sign := decimal.NewFromInt(1)
+	if o.Side == "sell" {
+		sign = sign.Neg()
+	}
+	if parts := strings.Split(o.InstID, "-"); len(parts) == 3 && parts[2] == "SWAP" {
+		a.positions[o.InstID] = a.positions[o.InstID].Add(sz.Mul(sign))
+	} else if len(parts) == 2 {
+		a.cash[parts[0]] = a.cash[parts[0]].Add(sz.Mul(sign))
+		a.cash[parts[1]] = a.cash[parts[1]].Sub(sz.Mul(px).Mul(sign))
+	}
 	return o.OrderUpdate
 }
 
@@ -400,30 +516,33 @@ func (s *Server) finish(o *fakeOrder, state, src, reason string) {
 	o.ReqID, o.AmendResult = "", ""
 	u := o.OrderUpdate
 	t.mu.Unlock()
-	s.push(u)
+	s.push(o.acct, u)
 }
 
 // push sends an orders-channel update to every logged-in, subscribed private
 // connection (like OKX does for each connection subscribed to "orders").
-func (s *Server) push(u okx.OrderUpdate) {
+func (s *Server) push(acct string, u okx.OrderUpdate) {
 	b, _ := json.Marshal(map[string]any{"arg": map[string]string{"channel": "orders", "instType": "ANY"}, "data": []okx.OrderUpdate{u}})
 	t := s.trading()
 	t.mu.Lock()
 	if t.holding {
-		t.held = append(t.held, b)
+		t.held = append(t.held, heldPush{acct, b})
 		t.mu.Unlock()
 		return
 	}
 	t.mu.Unlock()
-	s.broadcast(b)
+	s.broadcast(acct, b)
 }
 
-func (s *Server) broadcast(b []byte) {
+// broadcast sends to every subscribed connection of the sub-account.
+func (s *Server) broadcast(acct string, b []byte) {
 	t := s.trading()
 	t.mu.Lock()
 	ws := make([]func([]byte) error, 0, len(t.privConns))
-	for _, w := range t.privConns {
-		ws = append(ws, w)
+	for _, pc := range t.privConns {
+		if pc.acct == acct {
+			ws = append(ws, pc.write)
+		}
 	}
 	t.mu.Unlock()
 	for _, w := range ws {
@@ -434,11 +553,18 @@ func (s *Server) broadcast(b []byte) {
 // signedOK verifies OKX REST signing headers against the fake credentials
 // and returns the request body.
 func signedOK(r *http.Request) ([]byte, bool) {
+	body, _, ok := signedAcct(r)
+	return body, ok
+}
+
+// signedAcct verifies the signature and returns the body and API key.
+func signedAcct(r *http.Request) ([]byte, string, bool) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	ts := r.Header.Get("OK-ACCESS-TIMESTAMP")
-	return body, r.Header.Get("OK-ACCESS-KEY") == FakeAPIKey &&
-		r.Header.Get("OK-ACCESS-PASSPHRASE") == FakePassphrase &&
-		r.Header.Get("OK-ACCESS-SIGN") == okx.Sign(FakeSecret, ts+r.Method+r.URL.RequestURI()+string(body))
+	key := r.Header.Get("OK-ACCESS-KEY")
+	cr, known := fakeAccounts[key]
+	return body, key, known && r.Header.Get("OK-ACCESS-PASSPHRASE") == cr[1] &&
+		r.Header.Get("OK-ACCESS-SIGN") == okx.Sign(cr[0], ts+r.Method+r.URL.RequestURI()+string(body))
 }
 
 func unauthorized(w http.ResponseWriter) {
@@ -483,9 +609,17 @@ func opResp(id, op, clOrdID string, res okx.OpResult) okx.OpResponse {
 
 // cancel cancels a working order (src/reason: OKX cancelSource fields).
 func (s *Server) cancel(clOrdID, src, reason string) okx.OpResult {
+	return s.cancelFor("", clOrdID, src, reason)
+}
+
+// cancelFor cancels an order of the sub-account acct ("" = any).
+func (s *Server) cancelFor(acct, clOrdID, src, reason string) okx.OpResult {
 	t := s.trading()
 	t.mu.Lock()
 	o, ok := t.orders[clOrdID]
+	if ok && acct != "" && o.acct != acct {
+		ok = false
+	}
 	switch {
 	case !ok:
 		t.mu.Unlock()
@@ -501,14 +635,17 @@ func (s *Server) cancel(clOrdID, src, reason string) okx.OpResult {
 	o.FillPx, o.FillSz, o.TradeID, o.ReqID, o.AmendResult = "", "", "", "", ""
 	u := o.OrderUpdate
 	t.mu.Unlock()
-	s.push(u)
+	s.push(o.acct, u)
 	return okx.OpResult{OrdID: u.OrdID, SCode: "0"}
 }
 
-func (s *Server) amend(id string, a okx.AmendArgs, write func([]byte) error) {
+func (s *Server) amend(acct, id string, a okx.AmendArgs, write func([]byte) error) {
 	t := s.trading()
 	t.mu.Lock()
 	o, ok := t.orders[a.ClOrdID]
+	if ok && o.acct != acct {
+		ok = false
+	}
 	if !ok || (o.State != "live" && o.State != "partially_filled") {
 		t.mu.Unlock()
 		b, _ := json.Marshal(opResp(id, "amend-order", a.ClOrdID, okx.OpResult{SCode: "51503", SMsg: "Order modification failed as the order has been filled, canceled or does not exist"}))
@@ -538,7 +675,7 @@ func (s *Server) amend(id string, a okx.AmendArgs, write func([]byte) error) {
 	t.mu.Unlock()
 	b, _ := json.Marshal(opResp(id, "amend-order", a.ClOrdID, okx.OpResult{OrdID: u.OrdID, SCode: "0"}))
 	_ = write(b)
-	s.push(u)
+	s.push(o.acct, u)
 	if !fail {
 		s.rematch(o)
 	}
@@ -569,19 +706,19 @@ func (s *Server) rematch(o *fakeOrder) {
 		}
 		u := s.fillLocked(o, px, decimal.Min(sz, o.remaining))
 		t.mu.Unlock()
-		s.push(u)
+		s.push(o.acct, u)
 	}
 }
 
 func (s *Server) serveCancelOrder(w http.ResponseWriter, r *http.Request) {
-	body, ok := signedOK(r)
+	body, key, ok := signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
 	}
 	var a okx.CancelArgs
 	_ = json.Unmarshal(body, &a)
-	res := s.cancel(a.ClOrdID, "1", "")
+	res := s.cancelFor(key, a.ClOrdID, "1", "")
 	res.ClOrdID = a.ClOrdID
 	code := "0"
 	if res.SCode != "0" {
@@ -593,7 +730,7 @@ func (s *Server) serveCancelOrder(w http.ResponseWriter, r *http.Request) {
 // serveCancelAllAfter arms or disarms the dead-man switch. When it fires,
 // every working order is cancelled.
 func (s *Server) serveCancelAllAfter(w http.ResponseWriter, r *http.Request) {
-	body, ok := signedOK(r)
+	body, key, ok := signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -609,43 +746,45 @@ func (s *Server) serveCancelAllAfter(w http.ResponseWriter, r *http.Request) {
 	}
 	t := s.trading()
 	t.mu.Lock()
-	t.caaCalls = append(t.caaCalls, n)
-	if t.caaTimer != nil {
-		t.caaTimer.Stop()
-		t.caaTimer = nil
+	c := t.caaFor(key)
+	c.calls = append(c.calls, n)
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
 	}
-	t.caaUntil = time.Time{}
+	c.until = time.Time{}
 	trigger := time.Now()
 	if n > 0 {
-		t.caaUntil = time.Now().Add(time.Duration(n) * time.Second)
-		trigger = t.caaUntil
+		c.until = time.Now().Add(time.Duration(n) * time.Second)
+		trigger = c.until
 		var tm *time.Timer
 		tm = time.AfterFunc(time.Duration(n)*time.Second, func() {
 			t.mu.Lock()
-			if t.caaTimer != tm {
+			if c.timer != tm {
 				t.mu.Unlock()
 				return
 			}
-			t.caaTimer, t.caaUntil = nil, time.Time{}
+			c.timer, c.until = nil, time.Time{}
 			var live []string
 			for id, o := range t.orders {
-				if o.State == "live" || o.State == "partially_filled" {
+				if o.acct == key && (o.State == "live" || o.State == "partially_filled") {
 					live = append(live, id)
 				}
 			}
 			t.mu.Unlock()
 			for _, id := range live {
-				s.cancel(id, "", "Order canceled by Cancel All After")
+				s.cancelFor(key, id, "0", "Order canceled by Cancel All After")
 			}
 		})
-		t.caaTimer = tm
+		c.timer = tm
 	}
 	t.mu.Unlock()
 	writeEnvelope(w, "0", "", []map[string]string{{"triggerTime": strconv.FormatInt(trigger.UnixMilli(), 10), "ts": strconv.FormatInt(time.Now().UnixMilli(), 10)}})
 }
 
 func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
-	if _, ok := signedOK(r); !ok {
+	_, key, ok := signedAcct(r)
+	if !ok {
 		unauthorized(w)
 		return
 	}
@@ -653,7 +792,7 @@ func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
 	t.mu.Lock()
 	out := []okx.OrderUpdate{}
 	for _, o := range t.orders {
-		if o.State == "live" || o.State == "partially_filled" {
+		if o.acct == key && (o.State == "live" || o.State == "partially_filled") {
 			out = append(out, o.OrderUpdate)
 		}
 	}
@@ -662,7 +801,8 @@ func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveFills(w http.ResponseWriter, r *http.Request) {
-	if _, ok := signedOK(r); !ok {
+	_, key, ok := signedAcct(r)
+	if !ok {
 		unauthorized(w)
 		return
 	}
@@ -670,7 +810,46 @@ func (s *Server) serveFills(w http.ResponseWriter, r *http.Request) {
 	t.mu.Lock()
 	out := make([]okx.Fill, 0, len(t.fills))
 	for i := len(t.fills) - 1; i >= 0; i-- { // newest first
-		out = append(out, t.fills[i])
+		if t.fills[i].acct != key {
+			continue
+		}
+		out = append(out, t.fills[i].Fill)
+	}
+	t.mu.Unlock()
+	writeEnvelope(w, "0", "", out)
+}
+
+func (s *Server) serveBalance(w http.ResponseWriter, r *http.Request) {
+	_, key, ok := signedAcct(r)
+	if !ok {
+		unauthorized(w)
+		return
+	}
+	t := s.trading()
+	t.mu.Lock()
+	a := t.acct(key)
+	b := okx.Balance{TotalEq: a.totalEq, AdjEq: a.adjEq, Imr: a.imr, UTime: strconv.FormatInt(time.Now().UnixMilli(), 10)}
+	for ccy, v := range a.cash {
+		b.Details = append(b.Details, okx.BalanceDetail{Ccy: ccy, CashBal: v.String(), Eq: v.String(), AvailBal: v.String()})
+	}
+	t.mu.Unlock()
+	writeEnvelope(w, "0", "", []okx.Balance{b})
+}
+
+func (s *Server) servePositions(w http.ResponseWriter, r *http.Request) {
+	_, key, ok := signedAcct(r)
+	if !ok {
+		unauthorized(w)
+		return
+	}
+	t := s.trading()
+	t.mu.Lock()
+	out := []okx.Position{}
+	for inst, pos := range t.acct(key).positions {
+		if !pos.IsZero() {
+			out = append(out, okx.Position{InstID: inst, InstType: "SWAP", Pos: pos.String(), PosSide: "net",
+				UTime: strconv.FormatInt(time.Now().UnixMilli(), 10)})
+		}
 	}
 	t.mu.Unlock()
 	writeEnvelope(w, "0", "", out)

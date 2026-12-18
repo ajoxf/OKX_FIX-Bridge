@@ -39,6 +39,33 @@ type Config struct {
 	Storage     StorageConfig `json:"storage"`
 	LiveTest    LiveTest      `json:"live_test"`
 	HA          HAConfig      `json:"ha"`
+	Routes      []Route       `json:"routes"`
+	Risk        Risk          `json:"risk"`
+}
+
+// Route sends a client's and/or a symbol's orders to an OKX sub-account
+// instead of the instrument's default account. Rules are tried in order;
+// the first whose non-empty fields all match wins.
+type Route struct {
+	OnBehalfOf string `json:"on_behalf_of"` // tag 115; "" = any client
+	Symbol     string `json:"symbol"`       // Hub symbol; "" = any symbol
+	Account    string `json:"account"`
+}
+
+// Risk holds pre-trade limits that are not per instrument. Zero values mean
+// "no limit". Hot-reloadable (SIGHUP or POST /api/risk/reload).
+type Risk struct {
+	// Defaults apply to every client (tag 115) without its own entry.
+	Defaults ClientLimits `json:"defaults"`
+	// Clients overrides the defaults per OnBehalfOfCompID (115).
+	Clients map[string]ClientLimits `json:"clients"`
+}
+
+// ClientLimits are per-client pre-trade limits.
+type ClientLimits struct {
+	MaxOrderNotional  decimal.Decimal `json:"max_order_notional"`  // quote currency, per order
+	NotionalPerMinute decimal.Decimal `json:"notional_per_minute"` // quote currency, rolling 60 s
+	OrdersPerSecond   int             `json:"orders_per_second"`   // new orders + amends
 }
 
 // HAConfig selects how this node learns whether it is the active node.
@@ -122,6 +149,10 @@ type Account struct {
 	MaxOrdersPer2s  int    `json:"max_orders_per_2s"`
 	CancelAllAfterS int    `json:"cancel_all_after_s"`
 	Enabled         bool   `json:"enabled"`
+	// FreeMarginFloor: new orders are rejected while the account's free
+	// margin (OKX adjEq - imr, or totalEq in simple mode; USD) is below it.
+	// Zero = no floor.
+	FreeMarginFloor decimal.Decimal `json:"free_margin_floor"`
 }
 
 // Instrument maps a Hub symbol to an OKX instrument plus pre-trade limits.
@@ -134,9 +165,11 @@ type Instrument struct {
 	LotMultiplier  decimal.Decimal `json:"lot_multiplier"` // Hub qty * multiplier = base units
 	PriceCollarPct decimal.Decimal `json:"price_collar_pct"`
 	MaxOrderQty    decimal.Decimal `json:"max_order_qty"`    // base units
-	MaxNetPosition decimal.Decimal `json:"max_net_position"` // base units
-	MarketData     bool            `json:"market_data"`
-	Trading        bool            `json:"trading"`
+	MaxNetPosition decimal.Decimal `json:"max_net_position"` // base units, per sub-account
+	// MaxOrderNotional per order in the quote currency (0 = no limit).
+	MaxOrderNotional decimal.Decimal `json:"max_order_notional"`
+	MarketData       bool            `json:"market_data"`
+	Trading          bool            `json:"trading"`
 }
 
 // MarketData settings.
@@ -471,6 +504,36 @@ func (c *Config) Validate() error {
 		}
 		if !in.PriceCollarPct.IsPositive() {
 			add("instruments[%d].price_collar_pct must be > 0", i)
+		}
+	}
+	for i, r := range c.Routes {
+		if !accounts[r.Account] {
+			add("routes[%d].account %q is not a configured account", i, r.Account)
+		}
+		if r.Symbol != "" && !symbols[r.Symbol] {
+			add("routes[%d].symbol %q is not a configured instrument", i, r.Symbol)
+		}
+		if r.OnBehalfOf == "" && r.Symbol == "" {
+			add("routes[%d] needs on_behalf_of and/or symbol", i)
+		}
+	}
+	checkLimits := func(where string, l ClientLimits) {
+		if l.MaxOrderNotional.IsNegative() || l.NotionalPerMinute.IsNegative() || l.OrdersPerSecond < 0 {
+			add("%s: limits must not be negative", where)
+		}
+	}
+	checkLimits("risk.defaults", c.Risk.Defaults)
+	for k, l := range c.Risk.Clients {
+		checkLimits("risk.clients."+k, l)
+	}
+	for i, a := range c.Accounts {
+		if a.FreeMarginFloor.IsNegative() {
+			add("accounts[%d].free_margin_floor must not be negative", i)
+		}
+	}
+	for i, in := range c.Instruments {
+		if in.MaxOrderNotional.IsNegative() {
+			add("instruments[%d].max_order_notional must not be negative", i)
 		}
 	}
 	for _, sym := range c.LiveTest.Symbols {

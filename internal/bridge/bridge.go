@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/quickfixgo/quickfix"
+	"github.com/shopspring/decimal"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/fixserver"
@@ -84,6 +85,10 @@ type Options struct {
 	InstrumentRefresh time.Duration
 	// CAAEvery: Cancel All After renewal interval (default 5 s; tests).
 	CAAEvery time.Duration
+	// AccountPoll: OKX balance / positions poll interval (default 5 s).
+	AccountPoll time.Duration
+	// ConfigPath, if set, is re-read by ReloadRisk.
+	ConfigPath string
 }
 
 // Bridge is a running instance.
@@ -102,6 +107,9 @@ type Bridge struct {
 	recon    map[string]chan struct{} // reconciliation triggers by account
 	metrics  *metrics
 	cfg      *config.Config
+	cfgPath  string
+	pollMu   sync.Mutex
+	acctSnap map[string]orders.AccountSnapshot
 
 	newFIX   func() (*fixserver.Server, error)
 	journal  *journal.Journal
@@ -147,7 +155,8 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{Instruments: inst, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, cfg: c}
+	b := &Bridge{Instruments: inst, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, cfg: c, cfgPath: o.ConfigPath,
+		acctSnap: map[string]orders.AccountSnapshot{}}
 	b.metrics = newMetrics(b)
 
 	quotes := &fixserver.QuoteHandler{Log: o.Logger}
@@ -250,9 +259,10 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		PosMode: func(acct string) string { return posModes[acct] },
 		Lookup:  lk, RESTCancel: lk,
 		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
-		AccountLimit: acctLimits, Observe: b.metrics.observe,
+		AccountLimit: acctLimits, Observe: b.metrics.observe, RequireAccountState: true,
 	})
 	trades.Orders = router
+	router.SetRiskUnstarted(orders.RiskFromConfig(c))
 	b.Orders, b.Trades, b.rest, b.creds = router, trades, rest, creds
 	b.recon = map[string]chan struct{}{}
 	for _, a := range c.Accounts {
@@ -340,7 +350,12 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	if caaEvery == 0 {
 		caaEvery = 5 * time.Second
 	}
+	poll := o.AccountPoll
+	if poll == 0 {
+		poll = 5 * time.Second
+	}
 	for _, a := range b.accounts {
+		b.goRun(func() { b.accountLoop(runCtx, a.Name, poll) })
 		b.goRun(func() { b.cancelAllAfterLoop(runCtx, a, caaEvery) })
 		b.goRun(func() { b.reconcileLoop(runCtx, a.Name, c.Orders.ReconcileEvery.Duration) })
 	}
@@ -492,6 +507,12 @@ func (b *Bridge) promote(ctx context.Context) error {
 		if err := b.Reconcile(ctx, a.Name); err != nil {
 			b.log.Error("reconciliation during promotion failed; continuing (alerts show breaks)", "account", a.Name, "err", err)
 		}
+		if err := b.PollAccount(ctx, a.Name); err != nil {
+			b.log.Error("account state read during promotion failed; orders on it are rejected until it succeeds", "account", a.Name, "err", err)
+		}
+	}
+	if n := b.Orders.EnforceKillSwitches(); n > 0 {
+		b.log.Warn("kill switches enforced after takeover", "cancels", n)
 	}
 	if b.HA.Role() != ha.Active {
 		return errors.New("demoted during promotion")
@@ -751,6 +772,176 @@ func (b *Bridge) reconcileLoop(ctx context.Context, account string, every time.D
 			b.log.Error("reconciliation failed; will retry", "account", account, "err", err)
 		}
 	}
+}
+
+// accountLoop reads the OKX account (balance, positions) while active.
+func (b *Bridge) accountLoop(ctx context.Context, account string, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	failing := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !b.Active() {
+			continue
+		}
+		err := b.PollAccount(ctx, account)
+		switch {
+		case err != nil && ctx.Err() == nil && !failing:
+			failing = true
+			b.log.Error("OKX account read failing; orders on the account are rejected once its data is 60 s old", "account", account, "err", err)
+		case err == nil && failing:
+			failing = false
+			b.log.Info("OKX account read recovered", "account", account)
+		}
+	}
+}
+
+// PollAccount reads an account's balance and positions and hands them to
+// the router (net position limits, free-margin floor, position report).
+func (b *Bridge) PollAccount(ctx context.Context, account string) error {
+	cr, ok := b.creds[account]
+	if !ok {
+		return fmt.Errorf("unknown account %s", account)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	bal, err := b.rest.Balance(pctx, cr)
+	if err != nil {
+		return err
+	}
+	pos, err := b.rest.Positions(pctx, cr)
+	if err != nil {
+		return err
+	}
+	snap := orders.AccountSnapshot{Account: account, Time: start, Cash: map[string]decimal.Decimal{}, Contracts: map[string]decimal.Decimal{}}
+	if bal.AdjEq != "" {
+		adj, err1 := decimal.NewFromString(bal.AdjEq)
+		imr, err2 := decimal.NewFromString(orZero(bal.Imr))
+		if err1 != nil || err2 != nil {
+			return fmt.Errorf("okx balance: bad adjEq/imr %q/%q", bal.AdjEq, bal.Imr)
+		}
+		snap.FreeMargin = adj.Sub(imr)
+	} else if v, err := decimal.NewFromString(orZero(bal.TotalEq)); err == nil {
+		snap.FreeMargin = v
+	} else {
+		return fmt.Errorf("okx balance: bad totalEq %q", bal.TotalEq)
+	}
+	for _, d := range bal.Details {
+		if v, err := decimal.NewFromString(orZero(d.CashBal)); err == nil {
+			snap.Cash[d.Ccy] = v
+		}
+	}
+	for _, p := range pos {
+		v, err := decimal.NewFromString(orZero(p.Pos))
+		if err != nil {
+			continue
+		}
+		if p.PosSide != "" && p.PosSide != "net" {
+			return fmt.Errorf("okx position %s is %s-side: account must be in net mode", p.InstID, p.PosSide)
+		}
+		snap.Contracts[p.InstID] = snap.Contracts[p.InstID].Add(v)
+	}
+	b.Orders.OnAccountState(snap)
+	b.pollMu.Lock()
+	b.acctSnap[account] = snap
+	b.pollMu.Unlock()
+	return nil
+}
+
+func orZero(s string) string {
+	if s == "" {
+		return "0"
+	}
+	return s
+}
+
+// PositionReport is the positions view: per account and aggregated.
+type PositionReport struct {
+	ByAccount []orders.PositionView      `json:"by_account"`
+	BySymbol  map[string]decimal.Decimal `json:"by_symbol"` // base units, all accounts
+	Unknown   []string                   `json:"unknown_accounts,omitempty"`
+}
+
+// Positions reports positions per account and summed per symbol.
+func (b *Bridge) Positions() PositionReport {
+	rep := PositionReport{ByAccount: b.Orders.Positions(), BySymbol: map[string]decimal.Decimal{}}
+	unknown := map[string]bool{}
+	for _, p := range rep.ByAccount {
+		if !p.Known {
+			unknown[p.Account] = true
+			continue
+		}
+		rep.BySymbol[p.Symbol] = rep.BySymbol[p.Symbol].Add(p.Position)
+	}
+	for a := range unknown {
+		rep.Unknown = append(rep.Unknown, a)
+	}
+	return rep
+}
+
+// AccountSnapshots returns the last account reads.
+func (b *Bridge) AccountSnapshots() map[string]orders.AccountSnapshot {
+	b.pollMu.Lock()
+	defer b.pollMu.Unlock()
+	out := make(map[string]orders.AccountSnapshot, len(b.acctSnap))
+	for k, v := range b.acctSnap {
+		out[k] = v
+	}
+	return out
+}
+
+// ReloadRisk re-reads the config file and applies its risk settings
+// (routes, client limits, free-margin floors, per-instrument limits and
+// trading flags). Structural changes (accounts, instruments, sessions) need
+// a restart and are refused. The change is logged and journaled (audit).
+func (b *Bridge) ReloadRisk(by string) error {
+	if b.cfgPath == "" {
+		return errors.New("no config file to reload")
+	}
+	nc, err := config.Load(b.cfgPath)
+	if err != nil {
+		return err
+	}
+	if err := sameStructure(b.cfg, nc); err != nil {
+		return fmt.Errorf("%w (restart needed)", err)
+	}
+	rc := orders.RiskFromConfig(nc)
+	if !b.Orders.SetRisk(rc) {
+		return errors.New("router busy")
+	}
+	b.log.Warn("AUDIT risk settings reloaded", "by", by, "file", b.cfgPath)
+	if b.journal != nil {
+		if _, err := b.journal.Append("audit.risk", map[string]any{"by": by, "risk": nc.Risk, "routes": nc.Routes,
+			"instruments": nc.Instruments, "accounts": nc.Accounts}); err != nil {
+			b.log.Error("audit journal write failed", "err", err)
+		}
+	}
+	return nil
+}
+
+func sameStructure(a, b *config.Config) error {
+	if len(a.Accounts) != len(b.Accounts) || len(a.Instruments) != len(b.Instruments) {
+		return errors.New("accounts or instruments added or removed")
+	}
+	for i := range a.Accounts {
+		x, y := a.Accounts[i], b.Accounts[i]
+		if x.Name != y.Name || x.VaultRef != y.VaultRef || x.Enabled != y.Enabled || x.OrderLinks != y.OrderLinks {
+			return fmt.Errorf("account %s changed beyond its limits", x.Name)
+		}
+	}
+	for i := range a.Instruments {
+		x, y := a.Instruments[i], b.Instruments[i]
+		if x.HubSymbol != y.HubSymbol || x.InstID != y.InstID || x.InstType != y.InstType || x.TdMode != y.TdMode ||
+			x.Account != y.Account || !x.LotMultiplier.Equal(y.LotMultiplier) {
+			return fmt.Errorf("instrument %s changed beyond its limits", x.HubSymbol)
+		}
+	}
+	return nil
 }
 
 // Reconcile runs one reconciliation pass for an account.

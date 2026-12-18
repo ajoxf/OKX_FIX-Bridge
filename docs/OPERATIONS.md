@@ -81,6 +81,60 @@ within `cancel_all_after_s`. The promoted node reports those fills or
 cancels it learns about as unexplained (its order state is not shared until
 the journal, milestone 7), and FIX sequence numbers are per node until then.
 
+## Sub-accounts (sharding)
+
+Each entry in `accounts` is an OKX sub-account with its own API key (vault
+entry), order links, rate limit, Cancel All After and free-margin floor.
+An order goes to its instrument's `account`, unless a rule in `routes`
+matches first:
+
+```json
+"routes": [
+  { "on_behalf_of": "B:42", "symbol": "BTCUSD", "account": "OKX-SUB-2" },
+  { "on_behalf_of": "B:77", "account": "OKX-SUB-3" }
+]
+```
+
+`GET /api/positions` shows each account's position per symbol (last OKX
+read plus fills since) and the total per symbol across accounts.
+
+## Pre-trade risk
+
+Checked in this order for every new order (amends: kill switch, notional,
+net position for the increase, client rate):
+
+| Check | Setting | Reject text starts with |
+| --- | --- | --- |
+| Kill switch (global / symbol / client 115) | `POST /api/kill` | `kill switch` |
+| Trading on/off, max quantity, price collar vs fresh OKX mid | `instruments[]` | `trading disabled`, `order quantity`, `price … from the OKX mid` |
+| Max notional per order (instrument) | `instruments[].max_order_notional` | `order notional` |
+| Max notional per order, notional per rolling minute, orders per second (client 115) | `risk.defaults`, `risk.clients` | `client limit:` |
+| OKX account data fresh (< 60 s) | — | `OKX account … unknown or stale` |
+| Free-margin floor (USD) | `accounts[].free_margin_floor` | `OKX account … free margin` |
+| Net position per symbol per sub-account, worst case with working orders | `instruments[].max_net_position` | `net position limit` |
+| OKX request limits | built in | `rate limit` |
+
+The account poller reads every sub-account's balance and positions every
+5 s on the active node. Spot position = the sub-account's balance of the
+base currency; derivatives = net contracts × ctVal. Free margin = OKX `adjEq
+− imr`, or `totalEq` for simple (cash) accounts.
+
+**Kill switches**: `POST /api/kill` with `{"Scope":"global|symbol|client",
+"Value":"BTCUSD or B:42","On":true,"Reason":"…","By":"name"}`. On: new
+orders and amends in scope are rejected and working orders in scope are
+cancelled at OKX. `"On":false` turns it off. Kill switches are journaled:
+they survive restarts and failovers, and a node taking over cancels any
+working order still in scope. `GET /api/risk` lists them.
+
+**Reload**: edit the config file on every node, then `SIGHUP` or `POST
+/api/risk/reload` on each. Routes, client limits, floors and per-instrument
+limits and trading flags change at once; adding or changing accounts,
+instruments or sessions needs a restart (the reload is refused). Each
+reload is logged as `AUDIT` and journaled.
+
+The admin API has no login yet (it arrives with the operations console):
+bind it to localhost or the admin network only.
+
 ## Rate limits
 
 The bridge enforces OKX's limits itself and rejects (39=8, or 35=9 for

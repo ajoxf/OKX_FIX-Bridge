@@ -121,6 +121,29 @@ groups:
         annotations:
           summary: Orders with no record at OKX after sending (reported Rejected). Check OKX connectivity.
 
+  - name: okx-bridge-risk
+    rules:
+      - alert: OKXBridgeKillSwitchOn
+        expr: okxbridge_kill_switches_active_count > 0 and on (instance) okxbridge_active == 1
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $value }} kill switch(es) on; orders in their scope are rejected (GET /api/risk).'
+      - alert: OKXBridgeAccountStateStale
+        expr: okxbridge_account_state_age_seconds > 30 and on (instance) okxbridge_active == 1
+        labels: { severity: critical }
+        annotations:
+          summary: No fresh OKX balance/positions for {{ $labels.account }}; orders on it are rejected after 60 s.
+      - alert: OKXBridgeFreeMarginNearFloor
+        expr: okxbridge_account_free_margin < 1.2 * on (instance, account) okxbridge_account_free_margin_floor and on (instance, account) okxbridge_account_free_margin_floor > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Free margin on {{ $labels.account }} within 20% of its floor; new orders stop at the floor.
+      - alert: OKXBridgeRiskRejects
+        expr: increase(okxbridge_order_rejects_total{reason=~"position_limit|margin_floor|client_limit|notional_limit|account_state_unknown"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Orders rejected by pre-trade risk ({{ $labels.reason }}) on {{ $labels.instance }}.
+
   - name: okx-bridge-journal
     rules:
       - alert: OKXBridgeJournalWriteErrors

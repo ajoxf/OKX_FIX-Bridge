@@ -31,6 +31,7 @@ const (
 	jOutExec   = "out.exec"     // ExecutionReport decided
 	jOutCxlRej = "out.cxlrej"   // OrderCancelReject decided
 	jOutUnexpl = "out.unexpl"   // unexplained fill (drop copy)
+	jKill      = "risk.kill"    // kill switch on / off (audited)
 )
 
 type jFillsRec struct {
@@ -44,6 +45,7 @@ type jNewRec struct {
 	OKXType string
 	Base    decimal.Decimal
 	Sent    time.Time
+	Account string `json:",omitempty"` // OKX sub-account (route)
 }
 
 type jPendRec struct {
@@ -147,6 +149,7 @@ func (r *Router) Reset() {
 	r.doWait(func() {
 		r.byOKX, r.byHub, r.reqs = map[string]*order{}, map[string]*order{}, map[string]*order{}
 		r.unexplained, r.cancelQueue = map[string]time.Time{}, nil
+		r.risk.kills = map[string]KillSwitch{}
 	}, 5*time.Second)
 }
 
@@ -232,7 +235,11 @@ func (r *Router) replayOne(rec JournalRecord) (*Outbox, error) {
 			return nil, nil
 		}
 		key := hubKey(v.N.Session, v.N.ClOrdID)
-		o := &order{in: v.N, ent: ent, okxID: v.OKXID, okxType: v.OKXType, baseQty: v.Base, trades: map[string]bool{},
+		acct := v.Account
+		if acct == "" {
+			acct = ent.Config.Account
+		}
+		o := &order{in: v.N, ent: ent, account: acct, okxID: v.OKXID, okxType: v.OKXType, baseQty: v.Base, trades: map[string]bool{},
 			sentAt: v.Sent, ackDeadline: v.Sent.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
 		r.byOKX[v.OKXID] = o
 		r.byHub[key] = o
@@ -299,6 +306,12 @@ func (r *Router) replayOne(rec JournalRecord) (*Outbox, error) {
 			return nil, err
 		}
 		r.onFills(fillsEvent{account: v.Account, fills: v.Fills})
+	case jKill:
+		var k KillSwitch
+		if err := json.Unmarshal(rec.Data, &k); err != nil {
+			return nil, err
+		}
+		r.applyKill(k, false)
 	case jOutExec:
 		var v ExecReport
 		if err := json.Unmarshal(rec.Data, &v); err != nil {
@@ -330,6 +343,7 @@ const (
 	KindOutExec   = jOutExec
 	KindOutCxlRej = jOutCxlRej
 	KindOutUnexpl = jOutUnexpl
+	KindKill      = jKill
 )
 
 type (

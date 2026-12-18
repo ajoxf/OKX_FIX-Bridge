@@ -16,7 +16,7 @@
   },
   "okx": { "domain": "www.okx.com", "demo": true },
   "accounts": [
-    { "name": "OKX-UAT", "vault_ref": "okx/uat-demo", "order_links": 2, "max_orders_per_2s": 200, "cancel_all_after_s": 15, "enabled": true }
+    { "name": "OKX-UAT", "vault_ref": "okx/uat-demo", "order_links": 2, "max_orders_per_2s": 200, "cancel_all_after_s": 15, "free_margin_floor": "1000", "enabled": true }
   ],
   "instruments": [
     { "hub_symbol": "BTCUSD",      "inst_id": "BTC-USDT",      "inst_type": "SPOT", "td_mode": "cash",  "account": "OKX-UAT", "lot_multiplier": "1", "price_collar_pct": "1.0", "max_order_qty": "5",  "max_net_position": "20",  "market_data": true, "trading": true },
@@ -25,6 +25,11 @@
   ],
   "market_data": { "channel": "books5", "depth": 5, "throttle": "100ms", "stale_after": "2s", "feeds_per_shard": 2 },
   "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "BA", "queue_size": 10000, "reconcile_every": "5m" },
+  "routes": [],
+  "risk": {
+    "defaults": { "max_order_notional": "500000", "notional_per_minute": "5000000", "orders_per_second": 50 },
+    "clients": {}
+  },
   "ha": { "mode": "lease", "lease_ttl": "3s" },
   "secrets": { "provider": "env" },
   "admin": { "listen": "127.0.0.1:8080" },
