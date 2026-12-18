@@ -1,0 +1,10 @@
+/bin/
+/var/
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+docs/oneZero_LP_FIX_spec.pdf
+docs/*ATFX*.json
