@@ -29,6 +29,11 @@ type Options struct {
 	MemoryStore bool
 	// NullLog disables quickfix file logs (tests only).
 	NullLog bool
+	// Store overrides the message store (JetStream in lease mode).
+	Store quickfix.MessageStoreFactory
+	// AcceptLogon, when set, must return true for a Logon to be accepted
+	// (a node still taking over refuses Logons).
+	AcceptLogon func() bool
 }
 
 // New builds the acceptor. Session passwords are resolved from the secret
@@ -59,6 +64,7 @@ func New(o Options) (*Server, error) {
 		sessions[id] = &sessionInfo{role: s.Role, password: pw}
 	}
 	a := newApp(o.Logger, sessions, router)
+	a.acceptLogon = o.AcceptLogon
 	for _, h := range o.Handlers {
 		if ra, ok := h.(RoleAware); ok {
 			ra.SetRoleLookup(a.role)
@@ -75,7 +81,9 @@ func New(o Options) (*Server, error) {
 	}
 
 	var store quickfix.MessageStoreFactory
-	if o.MemoryStore {
+	if o.Store != nil {
+		store = o.Store
+	} else if o.MemoryStore {
 		store = quickfix.NewMemoryStoreFactory()
 	} else {
 		store = file.NewStoreFactory(settings)

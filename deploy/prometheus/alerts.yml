@@ -10,7 +10,7 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: No active bridge node; the Hub cannot reach OKX.
-          runbook: Promote the standby (POST /api/ha/promote) after confirming the old active is dead or demoted.
+          runbook: Lease mode promotes a standby within one lease TTL; if none does, check JetStream quorum and the standby nodes. Static mode, promote the standby (POST /api/ha/promote) after confirming the old active is dead.
       - alert: OKXBridgeSplitBrain
         expr: sum(okxbridge_active) > 1
         labels: { severity: critical }
@@ -120,6 +120,26 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: Orders with no record at OKX after sending (reported Rejected). Check OKX connectivity.
+
+  - name: okx-bridge-journal
+    rules:
+      - alert: OKXBridgeJournalWriteErrors
+        expr: increase(okxbridge_orders_total{event="journal_errors"}[2m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: Journal (JetStream) writes failing on {{ $labels.instance }}; new orders are rejected and the node will fence itself if the lease cannot be renewed.
+      - alert: OKXBridgeNoJournal
+        expr: okxbridge_journal_enabled == 0 and on (instance) okxbridge_active == 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Active node {{ $labels.instance }} runs without the journal (static HA mode); no automatic failover.
+      - alert: OKXBridgePostgresLagging
+        expr: okxbridge_journal_projection_lag > 1000
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: Postgres copy is {{ $value }} journal entries behind on {{ $labels.instance }} (the journal itself is unaffected).
 
   - name: okx-bridge-marketdata
     rules:

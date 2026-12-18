@@ -23,6 +23,7 @@ const (
 	tagLastQty        quickfix.Tag = 32
 	tagOrigClOrdID    quickfix.Tag = 41
 	tagPossResend     quickfix.Tag = 97
+	tagPossDupFlag    quickfix.Tag = 43
 	tagCxlRejReason   quickfix.Tag = 102
 	tagCxlRejRespTo   quickfix.Tag = 434
 	tagOrderID        quickfix.Tag = 37
@@ -54,10 +55,11 @@ type TradeHandler struct {
 	Orders OrderSink
 	Log    *slog.Logger
 
-	roleOf   func(quickfix.SessionID) string
-	sessions sessionIndex
-	up       atomic.Int32 // logged-on trade sessions
-	upIDs    syncMap[string, bool]
+	roleOf     func(quickfix.SessionID) string
+	sessionsOf func(string) []quickfix.SessionID
+	sessions   sessionIndex
+	up         atomic.Int32 // logged-on trade sessions
+	upIDs      syncMap[string, bool]
 }
 
 // Register implements Handler.
@@ -70,6 +72,26 @@ func (h *TradeHandler) Register(r *quickfix.MessageRouter, beginString string) {
 
 // SetRoleLookup implements RoleAware.
 func (h *TradeHandler) SetRoleLookup(f func(quickfix.SessionID) string) { h.roleOf = f }
+
+// SetSessions implements SessionsAware: reports can go to a configured
+// Trade session before it has logged on (after a failover); they are stored
+// and recovered by the Hub's ResendRequest.
+func (h *TradeHandler) SetSessions(f func(string) []quickfix.SessionID) { h.sessionsOf = f }
+
+func (h *TradeHandler) session(name string) (quickfix.SessionID, bool) {
+	if id, ok := h.sessions.m.Load(name); ok {
+		return id, true
+	}
+	if h.sessionsOf != nil {
+		for _, id := range h.sessionsOf("trade") {
+			if id.String() == name {
+				h.sessions.m.Store(name, id)
+				return id, true
+			}
+		}
+	}
+	return quickfix.SessionID{}, false
+}
 
 // OnLogon implements LogonObserver.
 func (h *TradeHandler) OnLogon(id quickfix.SessionID) {
@@ -142,6 +164,7 @@ func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.Sessi
 	n.ExecInst, _ = msg.Body.GetString(tagExecInst)
 	n.Account, _ = msg.Body.GetString(tagAccount)
 	n.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
+	n.PossDup = possDup(msg)
 	h.Orders.Submit(n)
 	return nil
 }
@@ -164,6 +187,7 @@ func (h *TradeHandler) onCancel(msg *quickfix.Message, id quickfix.SessionID) qu
 	}
 	c.Account, _ = msg.Body.GetString(tagAccount)
 	c.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
+	c.PossDup = possDup(msg)
 	h.Orders.Cancel(c)
 	return nil
 }
@@ -208,6 +232,7 @@ func (h *TradeHandler) onReplace(msg *quickfix.Message, id quickfix.SessionID) q
 	}
 	q.Account, _ = msg.Body.GetString(tagAccount)
 	q.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
+	q.PossDup = possDup(msg)
 	h.Orders.Replace(q)
 	return nil
 }
@@ -230,6 +255,11 @@ func (h *TradeHandler) onStatus(msg *quickfix.Message, id quickfix.SessionID) qu
 	return nil
 }
 
+func possDup(msg *quickfix.Message) bool {
+	pd, err := msg.Header.GetString(tagPossDupFlag)
+	return err == nil && pd == "Y"
+}
+
 func parseDec(s string, tag quickfix.Tag) (decimal.Decimal, quickfix.MessageRejectError) {
 	v, err := decimal.NewFromString(s)
 	if err != nil {
@@ -240,7 +270,7 @@ func parseDec(s string, tag quickfix.Tag) (decimal.Decimal, quickfix.MessageReje
 
 // Report sends an ExecutionReport (8) to the order's Trade session.
 func (h *TradeHandler) Report(r orders.ExecReport) {
-	id, ok := h.sessions.m.Load(r.Session)
+	id, ok := h.session(r.Session)
 	if !ok {
 		h.log().Error("execution report for unknown session", "session", r.Session, "clOrdId", r.ClOrdID)
 		return
@@ -254,7 +284,7 @@ func (h *TradeHandler) Report(r orders.ExecReport) {
 
 // CancelReject sends an OrderCancelReject (9).
 func (h *TradeHandler) CancelReject(c orders.CancelReject) {
-	id, ok := h.sessions.m.Load(c.Session)
+	id, ok := h.session(c.Session)
 	if !ok {
 		h.log().Error("cancel reject for unknown session", "session", c.Session, "clOrdId", c.ClOrdID)
 		return

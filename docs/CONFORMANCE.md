@@ -55,3 +55,14 @@ real oneZero UAT Hub.
 - [x] `/metrics` exports every metric the alert rules use (end-to-end)
 - [ ] Load Prometheus with `deploy/prometheus/alerts.yml` and verify the rules (promtool check rules)
 - [ ] Latency target p99 < 1 ms FIX-in to OKX-out measured under load (milestone 8)
+
+## Journal and failover (milestone 7a)
+
+- [x] Journal on an R3 JetStream stream; appends survive one node down and are refused without a majority (test)
+- [x] Leader lease: one active node; step-down; leader fences itself before the lease can expire; takeover < 5 s (tests)
+- [x] Kill the active node with an order resting; it fills while no node listens; the standby takes over in < 5 s, reports the fill once, keeps FIX sequence numbers, trades, and still rejects the old ClOrdIDs (end-to-end)
+- [x] Partition the active node from the journal: it fences itself first, then the standby takes over (end-to-end)
+- [x] Crash between journaling an OKX fill and reporting it: the report is regenerated on replay (unit)
+- [x] Postgres copy: each fill once (unique OKX tradeId), each report once, across a failover (end-to-end, CI Postgres)
+- [ ] Hub host-list failover timing and Quote-session gap fill with the real oneZero Hub (DEVIATIONS #22, #24)
+- [ ] Journal throughput under load (target 5,000 orders/s across shards; milestone 8)

@@ -98,3 +98,13 @@ func TestLiveTestNotAllowedInProduction(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestLeaseExampleIsValid(t *testing.T) {
+	c, err := Load("../../configs/bridge.lease.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HA.Mode != "lease" || c.HA.LeaseTTL.Duration.String() != "3s" || c.Storage.JournalReplicas != 3 || len(c.Storage.JetStreamURLs) != 3 {
+		t.Fatalf("lease config = %+v %+v", c.HA, c.Storage)
+	}
+}

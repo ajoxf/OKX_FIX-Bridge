@@ -64,6 +64,7 @@ type NewOrder struct {
 	Qty        decimal.Decimal
 	Price      decimal.Decimal // zero for market
 	Received   time.Time
+	PossDup    bool // header 43=Y: a resend of a message the Hub sent before
 }
 
 // CancelRequest is an OrderCancelRequest (35=F).
@@ -71,6 +72,7 @@ type CancelRequest struct {
 	Session, OnBehalfOf, Account string
 	ClOrdID, OrigClOrdID, Symbol string
 	Side                         byte
+	PossDup                      bool
 }
 
 // ReplaceRequest is an OrderCancelReplaceRequest (35=G). OKX amends the
@@ -80,6 +82,7 @@ type ReplaceRequest struct {
 	ClOrdID, OrigClOrdID, Symbol string
 	Side, OrdType, TIF           byte
 	Qty, Price                   decimal.Decimal
+	PossDup                      bool
 }
 
 // StatusRequest is an OrderStatusRequest (35=H).

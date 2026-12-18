@@ -9,16 +9,24 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/quickfixgo/quickfix"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/fixserver"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/fixstore"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/instruments"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/journal"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/marketdata"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/pgstore"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
@@ -80,7 +88,7 @@ type Options struct {
 
 // Bridge is a running instance.
 type Bridge struct {
-	HA          *ha.Static
+	HA          ha.Elector
 	MarketData  *marketdata.Engine
 	Instruments *instruments.Service
 	Feeds       []*okx.PublicWS
@@ -93,10 +101,15 @@ type Bridge struct {
 	accounts []config.Account
 	recon    map[string]chan struct{} // reconciliation triggers by account
 	metrics  *metrics
+	cfg      *config.Config
 
-	newFIX func() (*fixserver.Server, error)
-	fixMu  sync.Mutex
-	fix    *fixserver.Server // nil while standby
+	newFIX   func() (*fixserver.Server, error)
+	journal  *journal.Journal
+	fixStore *fixstore.Factory
+	pg       *pgstore.Projector
+	ready    atomic.Bool // FIX Logons accepted (active and fully taken over)
+	fixMu    sync.Mutex
+	fix      *fixserver.Server // nil while standby
 
 	cancel   context.CancelFunc
 	stopOnce sync.Once
@@ -134,7 +147,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{Instruments: inst, cancel: cancel, log: o.Logger, feedState: map[string]bool{}}
+	b := &Bridge{Instruments: inst, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, cfg: c}
 	b.metrics = newMetrics(b)
 
 	quotes := &fixserver.QuoteHandler{Log: o.Logger}
@@ -264,26 +277,49 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		}
 	}
 
-	b.newFIX = func() (*fixserver.Server, error) {
-		return fixserver.New(fixserver.Options{
-			Config: c, Secrets: o.Secrets, Logger: o.Logger,
-			Handlers: map[string]fixserver.Handler{config.RoleQuote: quotes, config.RoleTrade: trades,
-				config.RoleDropCopy: dropCopy},
-			MemoryStore: o.MemoryStore, NullLog: o.NullLog,
-		})
-	}
 	// Build once now so configuration errors fail the start on every node.
 	if _, err := fixserver.BuildSettings(c); err != nil {
 		cancel()
 		return nil, err
 	}
-	elector, err := ha.NewStatic(ha.Role(c.HA.Role))
-	if err != nil {
-		cancel()
-		return nil, err
+	var elector ha.Elector
+	if c.HA.Mode == "lease" {
+		jctx, jcancel := context.WithTimeout(ctx, 30*time.Second)
+		elector, err = b.connectJournal(jctx, c, o.Logger)
+		jcancel()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		router.SetJournal(b.journal)
+		if err := b.connectPostgres(ctx, c, o.Secrets, o.Logger); err != nil {
+			b.journal.Close()
+			cancel()
+			return nil, err
+		}
+	} else {
+		st, err := ha.NewStatic(ha.Role(c.HA.Role))
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		elector = st
 	}
 	b.HA = elector
-	router.SetFenced(elector.Role() != ha.Active)
+	router.SetFenced(true) // until this node has taken over (promote)
+	b.newFIX = func() (*fixserver.Server, error) {
+		opts := fixserver.Options{
+			Config: c, Secrets: o.Secrets, Logger: o.Logger,
+			Handlers: map[string]fixserver.Handler{config.RoleQuote: quotes, config.RoleTrade: trades,
+				config.RoleDropCopy: dropCopy},
+			MemoryStore: o.MemoryStore, NullLog: o.NullLog,
+			AcceptLogon: b.ready.Load,
+		}
+		if b.fixStore != nil {
+			opts.Store = b.fixStore
+		}
+		return fixserver.New(opts)
+	}
 
 	for _, f := range b.Feeds {
 		b.goRun(func() { f.Run(runCtx) })
@@ -309,15 +345,18 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		b.goRun(func() { b.reconcileLoop(runCtx, a.Name, c.Orders.ReconcileEvery.Duration) })
 	}
 
-	if elector.Role() == ha.Active {
-		if err := b.startFIX(); err != nil {
+	if elector.Role() == ha.Active { // static mode, configured active
+		if err := b.promote(ctx); err != nil {
 			b.Stop()
 			return nil, err
 		}
 	} else {
-		o.Logger.Warn("STANDBY: FIX ports closed, orders fenced; OKX feeds and order links kept warm")
+		o.Logger.Warn("STANDBY: FIX ports closed, orders fenced; OKX feeds and order links kept warm", "ha_mode", elector.Mode())
 	}
 	b.goRun(func() { elector.Run(runCtx) })
+	if b.pg != nil {
+		b.goRun(func() { b.projectorLoop(runCtx) })
+	}
 	b.goRun(func() { b.haLoop(runCtx) })
 	return b, nil
 }
@@ -359,17 +398,19 @@ func (b *Bridge) Sessions() []fixserver.SessionStatus {
 	return b.fix.Status()
 }
 
+// Ready reports whether this node accepts FIX Logons (active and taken over).
+func (b *Bridge) Ready() bool { return b.ready.Load() }
+
 // Active reports whether this node is the active node.
 func (b *Bridge) Active() bool { return b.HA.Role() == ha.Active }
 
 // haLoop applies role changes.
 //
-// Becoming standby fences first (nothing more goes to OKX), then closes the
-// FIX ports so the Hub fails over. Working orders stay at OKX; Cancel All
-// After is no longer renewed by this node.
+// Becoming standby fences first (nothing more goes to OKX), then refuses
+// Logons and closes the FIX ports so the Hub fails over. Working orders stay
+// at OKX; this node stops renewing Cancel All After.
 //
-// Becoming active reconciles with OKX first, then unfences and opens the FIX
-// ports, so the Hub never reaches a node that does not know OKX's state.
+// Becoming active: see promote.
 func (b *Bridge) haLoop(ctx context.Context) {
 	for {
 		select {
@@ -378,28 +419,229 @@ func (b *Bridge) haLoop(ctx context.Context) {
 		case r := <-b.HA.Changes():
 			switch r {
 			case ha.Standby:
-				b.Orders.SetFenced(true)
-				b.stopFIX()
-				b.log.Warn("node is STANDBY: orders fenced, FIX ports closed")
+				b.demote()
 			case ha.Active:
-				for _, a := range b.accounts {
-					if err := b.Reconcile(ctx, a.Name); err != nil {
-						b.log.Error("reconciliation before promotion failed; promoting anyway (alerts will show breaks)", "account", a.Name, "err", err)
-					}
+				if err := b.promote(ctx); err != nil {
+					b.log.Error("promotion failed: stepping down", "err", err)
+					b.demote()
+					b.HA.Set(ha.Standby)
 				}
-				if b.HA.Role() != ha.Active { // demoted again meanwhile
-					continue
-				}
-				b.Orders.SetFenced(false)
-				if err := b.startFIX(); err != nil {
-					b.log.Error("promotion failed: could not open FIX ports; staying fenced", "err", err)
-					b.Orders.SetFenced(true)
-					continue
-				}
-				b.log.Warn("node is ACTIVE: FIX ports open, orders enabled")
 			}
 		}
 	}
+}
+
+func (b *Bridge) demote() {
+	b.Orders.SetFenced(true)
+	b.ready.Store(false)
+	b.stopFIX()
+	b.log.Warn("node is STANDBY: orders fenced, FIX ports closed")
+}
+
+// promote takes over as the active node, in this order:
+//  1. (lease mode) rebuild order state by replaying the journal;
+//  2. open the FIX acceptor (sessions restored from the shared FIX store)
+//     but refuse Logons;
+//  3. resend reports the journal holds that never reached the FIX store;
+//  4. unfence and reconcile with OKX (missed fills reported, PossResend);
+//  5. accept Logons.
+func (b *Bridge) promote(ctx context.Context) error {
+	start := time.Now()
+	var outbox []orders.Outbox
+	if b.journal != nil {
+		b.Orders.Reset()
+		var recs []orders.JournalRecord
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		_, err := b.journal.Replay(rctx, func(_ uint64, r journal.Record) error {
+			recs = append(recs, orders.JournalRecord{Kind: r.Kind, Time: r.Time, Data: r.Data})
+			return nil
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("replay journal: %w", err)
+		}
+		if outbox, err = b.Orders.Replay(recs); err != nil {
+			return err
+		}
+		b.log.Warn("journal replayed", "records", len(recs), "reports", len(outbox))
+	}
+	if err := b.startFIX(); err != nil {
+		return err
+	}
+	if len(outbox) > 0 {
+		delivered, err := b.delivered()
+		if err != nil {
+			return fmt.Errorf("read FIX store: %w", err)
+		}
+		var resend []orders.Outbox
+		for _, it := range outbox {
+			if !delivered[it.Key] {
+				resend = append(resend, it)
+			}
+		}
+		if len(resend) > 0 {
+			b.log.Warn("resending reports that never reached the Hub before the failover", "count", len(resend))
+			b.Orders.Resend(resend)
+		}
+	}
+	if b.HA.Role() != ha.Active {
+		return errors.New("demoted during promotion")
+	}
+	b.Orders.SetFenced(false)
+	for _, a := range b.accounts {
+		if err := b.Reconcile(ctx, a.Name); err != nil {
+			b.log.Error("reconciliation during promotion failed; continuing (alerts show breaks)", "account", a.Name, "err", err)
+		}
+	}
+	if b.HA.Role() != ha.Active {
+		return errors.New("demoted during promotion")
+	}
+	b.ready.Store(true)
+	b.log.Warn("node is ACTIVE: FIX Logons accepted, orders enabled", "took", time.Since(start))
+	return nil
+}
+
+// delivered returns the outbox keys of every message in the shared FIX
+// store of the Trade and DropCopy sessions.
+func (b *Bridge) delivered() (map[string]bool, error) {
+	out := map[string]bool{}
+	if b.fixStore == nil {
+		return out, nil
+	}
+	for _, s := range b.cfg.FIX.Sessions {
+		if s.Role != config.RoleTrade && s.Role != config.RoleDropCopy {
+			continue
+		}
+		id := quickfix.SessionID{BeginString: b.cfg.FIX.BeginString, SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
+		role := s.Role
+		err := b.fixStore.Delivered(id, func(m []byte) error {
+			f := fixFields(m)
+			switch {
+			case f["35"] == "8" && role == config.RoleDropCopy:
+				out[orders.OutboxKeyUnexplained(f["17"])] = true
+			case f["35"] == "8":
+				out[orders.OutboxKeyExec(id.String(), f["17"])] = true
+			case f["35"] == "9":
+				out[orders.OutboxKeyCxl(id.String(), f["11"])] = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// fixFields splits a raw FIX message into tag -> value (first occurrence).
+func fixFields(m []byte) map[string]string {
+	out := map[string]string{}
+	for _, f := range strings.Split(string(m), "\x01") {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			if _, seen := out[k]; !seen {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
+// connectPostgres opens the queryable store fed from the journal. Without
+// a configured DSN secret it is disabled (an error in production).
+func (b *Bridge) connectPostgres(ctx context.Context, c *config.Config, sec secrets.Store, log *slog.Logger) error {
+	if c.Storage.PostgresDSNRef == "" {
+		return nil
+	}
+	dsn, err := sec.Secret(c.Storage.PostgresDSNRef)
+	if err != nil {
+		if c.Environment == config.EnvProduction {
+			return fmt.Errorf("postgres dsn: %w", err)
+		}
+		log.Warn("postgres projection disabled: no DSN secret", "ref", c.Storage.PostgresDSNRef)
+		return nil
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("postgres: %w", err)
+	}
+	mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := pgstore.Migrate(mctx, pool); err != nil {
+		pool.Close()
+		return fmt.Errorf("postgres migrations: %w", err)
+	}
+	b.pg = &pgstore.Projector{Pool: pool, JS: b.journal.JetStream(), Stream: b.journal.Stream(), Name: "pg-" + b.journal.Stream(), Log: log}
+	return nil
+}
+
+// projectorLoop runs the Postgres projection while this node is active.
+func (b *Bridge) projectorLoop(ctx context.Context) {
+	var stop context.CancelFunc
+	done := make(chan struct{})
+	close(done)
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		active := b.Active() && b.Ready()
+		switch {
+		case active && stop == nil:
+			var pctx context.Context
+			pctx, stop = context.WithCancel(ctx)
+			done = make(chan struct{})
+			go func(d chan struct{}) { defer close(d); b.pg.Run(pctx) }(done)
+		case !active && stop != nil:
+			stop()
+			<-done
+			stop = nil
+		}
+		select {
+		case <-ctx.Done():
+			if stop != nil {
+				stop()
+			}
+			<-done
+			b.pg.Pool.Close()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// connectJournal connects the JetStream journal, the shared FIX store and
+// the lease elector.
+func (b *Bridge) connectJournal(ctx context.Context, c *config.Config, log *slog.Logger) (ha.Elector, error) {
+	j, err := journal.Connect(ctx, journal.Config{
+		URLs: c.Storage.JetStreamURLs, Prefix: c.Storage.JournalPrefix, Replicas: c.Storage.JournalReplicas,
+		MaxAge: c.Storage.JournalMaxAge.Duration, Node: c.NodeID,
+	}, log)
+	if err != nil {
+		return nil, err
+	}
+	quoteIDs := map[string]bool{}
+	for _, s := range c.FIX.Sessions {
+		if s.Role == config.RoleQuote {
+			quoteIDs[s.SenderCompID+"|"+s.TargetCompID] = true
+		}
+	}
+	fs, err := fixstore.NewFactory(ctx, j.JetStream(), c.Storage.JournalPrefix, c.Storage.JournalReplicas, func(id quickfix.SessionID) fixstore.Mode {
+		if quoteIDs[id.SenderCompID+"|"+id.TargetCompID] {
+			return fixstore.Checkpoint
+		}
+		return fixstore.Full
+	})
+	if err != nil {
+		j.Close()
+		return nil, err
+	}
+	lease, err := ha.NewLease(ctx, j.JetStream(), ha.LeaseConfig{
+		Bucket: c.Storage.JournalPrefix + "-leader", Node: c.NodeID, TTL: c.HA.LeaseTTL.Duration, Replicas: c.Storage.JournalReplicas,
+	}, log)
+	if err != nil {
+		j.Close()
+		return nil, err
+	}
+	b.journal, b.fixStore = j, fs
+	return lease, nil
 }
 
 func (b *Bridge) goRun(f func()) {
@@ -558,6 +800,21 @@ func (b *Bridge) reconcile(ctx context.Context, account string) error {
 	return nil
 }
 
+// crash stops the node abruptly, as a process kill would: no cancels, no
+// Cancel All After disarm, no lease release (tests).
+func (b *Bridge) crash() {
+	b.stopOnce.Do(func() {
+		if b.journal != nil {
+			b.journal.Close() // nothing more reaches JetStream
+		}
+		b.Orders.SetFenced(true)
+		b.ready.Store(false)
+		b.stopFIX()
+		b.cancel()
+		b.wg.Wait()
+	})
+}
+
 // Stop shuts down in order: reject new orders and cancel working orders at
 // OKX, give OKX a moment to confirm (so the Hub gets the cancels), disarm
 // Cancel All After, log out the FIX sessions, then stop background loops.
@@ -582,6 +839,7 @@ func (b *Bridge) stop() {
 			cancel()
 		}
 	}
+	b.ready.Store(false)
 	b.stopFIX()
 	b.cancel()
 	done := make(chan struct{})
@@ -590,6 +848,9 @@ func (b *Bridge) stop() {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		b.log.Error("bridge stop timed out", "err", errors.New("background loops did not exit"))
+	}
+	if b.journal != nil {
+		b.journal.Close()
 	}
 }
 

@@ -24,6 +24,11 @@ type Session struct {
 	Host         string
 	Port         int
 	Password     string
+	// AltPorts are failover ports on the same host (oneZero host list).
+	AltPorts []int
+	// KeepSeqNums: do not reset sequence numbers on Logon (like a Hub that
+	// continues its sessions across reconnects and failovers).
+	KeepSeqNums bool
 }
 
 // Event is a session state change.
@@ -217,6 +222,13 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 		ss.Set(qcfg.TargetCompID, s.TargetCompID)
 		ss.Set(qcfg.SocketConnectHost, s.Host)
 		ss.Set(qcfg.SocketConnectPort, strconv.Itoa(s.Port))
+		for i, p := range s.AltPorts {
+			ss.Set(qcfg.SocketConnectHost+strconv.Itoa(i+1), s.Host)
+			ss.Set(qcfg.SocketConnectPort+strconv.Itoa(i+1), strconv.Itoa(p))
+		}
+		if s.KeepSeqNums {
+			ss.Set(qcfg.ResetOnLogon, "N")
+		}
 		id, err := st.AddSession(ss)
 		if err != nil {
 			return nil, fmt.Errorf("session %s: %w", s.Name, err)
@@ -224,7 +236,7 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 		app.byID[id] = s
 		app.byName[s.Name] = id
 	}
-	in, err := quickfix.NewInitiator(app, quickfix.NewMemoryStoreFactory(), st, quickfix.NewNullLogFactory())
+	in, err := quickfix.NewInitiator(app, lockedStoreFactory{quickfix.NewMemoryStoreFactory()}, st, quickfix.NewNullLogFactory())
 	if err != nil {
 		return nil, err
 	}

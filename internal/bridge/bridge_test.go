@@ -30,7 +30,13 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
+// testPGDSN, when set, is served as the db/bridge secret (Postgres projection).
+var testPGDSN string
+
 var testSecrets = secrets.EnvStore{Lookup: func(k string) (string, bool) {
+	if k == secrets.EnvName("db/bridge") && testPGDSN != "" {
+		return testPGDSN, true
+	}
 	m := map[string]string{
 		secrets.EnvName("fix/okx_live_q"):               "q",
 		secrets.EnvName("fix/okx_live_t"):               "t",
@@ -56,12 +62,34 @@ func setup(t *testing.T) *env { t.Helper(); return setupWith(t, nil) }
 // the node starts active, hub-sim logs on and order links are awaited.
 func setupWith(t *testing.T, mod func(*config.Config)) *env {
 	t.Helper()
+	fake, ep := newFake(t)
+	cfg := testConfig(t)
+	if mod != nil {
+		mod(cfg)
+	}
+	br := startBridge(t, cfg, ep)
+	e := &env{fake: fake, br: br, cfg: cfg}
+	waitLinks(t, br)
+	if cfg.HA.Role != "active" || cfg.HA.Mode != "static" {
+		return e
+	}
+	e.hub = startHub(t, cfg)
+	return e
+}
+
+func newFake(t *testing.T) (*okxfake.Server, *okx.Endpoints) {
+	t.Helper()
 	fake := okxfake.New()
 	fake.SetBook("BTC-USDT", []okxfake.Level{{"50000", "1.5"}, {"49999.9", "2"}}, []okxfake.Level{{"50000.1", "0.75"}})
 	fake.SetBook("BTC-USDT-SWAP", []okxfake.Level{{"50010", "250"}}, []okxfake.Level{{"50010.5", "3"}})
 	srv := httptest.NewServer(fake.Handler())
 	t.Cleanup(srv.Close)
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+	return fake, &okx.Endpoints{REST: srv.URL, WSPublic: wsBase + "/ws/v5/public", WSPrivate: wsBase + "/ws/v5/private", Simulated: true}
+}
 
+func testConfig(t *testing.T) *config.Config {
+	t.Helper()
 	b, err := os.ReadFile("../../configs/bridge.example.json")
 	if err != nil {
 		t.Fatal(err)
@@ -78,25 +106,18 @@ func setupWith(t *testing.T, mod func(*config.Config)) *env {
 	cfg.MarketData.StaleAfter.Duration = 400 * time.Millisecond
 	cfg.MarketData.Throttle.Duration = 50 * time.Millisecond
 	cfg.Orders.LookupWindow.Duration = 1500 * time.Millisecond
-	if mod != nil {
-		mod(cfg)
-	}
+	return cfg
+}
 
-	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
-	ep := &okx.Endpoints{REST: srv.URL, WSPublic: wsBase + "/ws/v5/public", WSPrivate: wsBase + "/ws/v5/private", Simulated: true}
+func startBridge(t *testing.T, cfg *config.Config, ep *okx.Endpoints) *Bridge {
+	t.Helper()
 	br, err := Start(context.Background(), Options{Config: cfg, Secrets: testSecrets, Logger: quiet(), Endpoints: ep, MemoryStore: true, NullLog: true,
 		CAAEvery: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(br.Stop)
-	e := &env{fake: fake, br: br, cfg: cfg}
-	waitLinks(t, br)
-	if cfg.HA.Role != "active" {
-		return e
-	}
-	e.hub = startHub(t, cfg)
-	return e
+	return br
 }
 
 func waitLinks(t *testing.T, br *Bridge) {

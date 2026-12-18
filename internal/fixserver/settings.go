@@ -46,6 +46,11 @@ func BuildSettings(c *config.Config) (*quickfix.Settings, error) {
 		ss.Set(qcfg.SenderCompID, sess.SenderCompID)
 		ss.Set(qcfg.TargetCompID, sess.TargetCompID)
 		ss.Set(qcfg.SocketAcceptPort, strconv.Itoa(sess.Port))
+		if sess.Role == config.RoleQuote {
+			// Market data is never resent: a ResendRequest on the Quote
+			// session is answered with one gap fill.
+			ss.Set(qcfg.PersistMessages, "N")
+		}
 		if _, err := s.AddSession(ss); err != nil {
 			return nil, fmt.Errorf("add %s session: %w", sess.Role, err)
 		}
