@@ -175,7 +175,7 @@ The bridge never decides on its own to chase, re-price or re-send an unfilled or
 
 | Situation | What OKX does | What the bridge sends oneZero | What happens next |
 | --- | --- | --- | --- |
-| IOC, nothing fills | Cancels it at once (cancelSource 17) | ExecutionReport Canceled, CumQty 0, Text “IOC not filled: no liquidity at limit price” | oneZero re-routes to another LP or rejects to the client, per its own rules |
+| IOC, nothing fills | Cancels it at once (cancelSource 14) | ExecutionReport Canceled, CumQty 0, Text from OKX’s cancelSourceReason, e.g. “IOC order: unfilled part cancelled” | oneZero re-routes to another LP or rejects to the client, per its own rules |
 | IOC, part fills | Fills part, cancels the rest | Fill report(s), then Canceled for the rest with LeavesQty 0 | Client gets the partial; oneZero may route the rest elsewhere |
 | FOK, cannot fill in full | Cancels the whole order | Canceled, CumQty 0, reason in Text | As IOC |
 | Limit GTC resting | Leaves it in the book | New, then fills as they happen | Stays working until filled, cancelled by oneZero, or the safety switch fires |

@@ -3,6 +3,7 @@ package orders
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -215,7 +216,7 @@ func TestIOCPartialThenCanceled(t *testing.T) {
 	f.ack("111")
 	id := f.okxID()
 	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.3", FillSz: "0.3", FillPx: "49999.9", AvgPx: "49999.9", TradeID: "t1"})
-	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "canceled", AccFillSz: "0.3", AvgPx: "49999.9", CancelSource: "17"})
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "canceled", AccFillSz: "0.3", AvgPx: "49999.9", CancelSource: "14"})
 
 	if len(f.rep.got) != 3 {
 		t.Fatalf("reports: %+v", f.rep.got)
@@ -683,5 +684,81 @@ func TestDrainRejectsAndCancels(t *testing.T) {
 		if r.ExecType == ExecCanceled && (r.ClOrdID != "o1" || !strings.Contains(r.Text, "shutting down")) {
 			t.Fatalf("cancel report = %+v", r)
 		}
+	}
+}
+
+func TestInstrumentRateLimit(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < 31; i++ {
+		f.submit(ioc(fmt.Sprintf("r%d", i), "BTCUSD", "buy", "0.001", "50000"))
+	}
+	// A window of 2 s never carries more than 60: burst 30, then 15/s.
+	if len(f.gw.sent) != 30 {
+		t.Fatalf("sent %d, want 30", len(f.gw.sent))
+	}
+	if l := f.rep.last(); l.ExecType != ExecRejected || !strings.Contains(l.Text, "rate limit: 60 requests per 2 s for BTC-USDT") {
+		t.Fatalf("last = %+v", l)
+	}
+	*f.now = f.now.Add(time.Second)
+	for i := 0; i < 16; i++ {
+		f.submit(ioc(fmt.Sprintf("s%d", i), "BTCUSD", "buy", "0.001", "50000"))
+	}
+	if len(f.gw.sent) != 45 {
+		t.Fatalf("sent %d after 1 s, want 45", len(f.gw.sent))
+	}
+	// Another instrument has its own bucket.
+	f.submit(ioc("p1", "BTCUSD.perp", "buy", "0.01", "50000"))
+	if len(f.gw.sent) != 46 || f.r.stats.RateLimited != 2 {
+		t.Fatalf("sent %d limited %d", len(f.gw.sent), f.r.stats.RateLimited)
+	}
+}
+
+func TestAccountRateLimit(t *testing.T) {
+	f := newFixture(t)
+	f.r.d.AccountLimit = map[string]int{"A": 10}
+	for i := 0; i < 4; i++ {
+		f.submit(ioc(fmt.Sprintf("a%d", i), "BTCUSD", "buy", "0.001", "50000"))
+		f.submit(ioc(fmt.Sprintf("b%d", i), "BTCUSD.perp", "buy", "0.01", "50000"))
+	}
+	if len(f.gw.sent) != 5 || !strings.Contains(f.rep.last().Text, "OKX account A") {
+		t.Fatalf("sent %d last %+v", len(f.gw.sent), f.rep.last())
+	}
+}
+
+// The kill switch cancels everything even past the per-instrument cancel
+// limit: the excess waits for headroom instead of being dropped.
+func TestCancelAllQueuesPastRateLimit(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < 40; i++ {
+		if i == 20 {
+			*f.now = f.now.Add(2 * time.Second) // order bucket refills
+		}
+		f.submit(gtc(fmt.Sprintf("g%d", i), "0.001", "49990"))
+		f.ack(fmt.Sprintf("%d", 1000+i))
+	}
+	if n := f.r.cancelAll("kill switch"); n != 40 {
+		t.Fatalf("cancelAll = %d", n)
+	}
+	if len(f.gw.cancels) != 30 || len(f.r.cancelQueue) != 10 {
+		t.Fatalf("sent %d queued %d", len(f.gw.cancels), len(f.r.cancelQueue))
+	}
+	*f.now = f.now.Add(time.Second)
+	f.r.checkTimers(context.Background())
+	if len(f.gw.cancels) != 40 || len(f.r.cancelQueue) != 0 {
+		t.Fatalf("after 1 s: sent %d queued %d", len(f.gw.cancels), len(f.r.cancelQueue))
+	}
+}
+
+func TestInstrumentNotLive(t *testing.T) {
+	f := newFixture(t)
+	f.r.d.Instruments = instruments.New(src{{InstID: "BTC-USDT", InstType: "SPOT", State: "suspend", TickSz: d("0.1"), LotSz: d("0.00000001"), MinSz: d("0.00001")}},
+		[]config.Instrument{{HubSymbol: "BTCUSD", InstID: "BTC-USDT", InstType: "SPOT", TdMode: "cash", Account: "A", LotMultiplier: d("1"), PriceCollarPct: d("1"), MaxOrderQty: d("5"), Trading: true}},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := f.r.d.Instruments.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	if l := f.rep.last(); l.ExecType != ExecRejected || !strings.Contains(l.Text, "suspend, not live") || len(f.gw.sent) != 0 {
+		t.Fatalf("got %+v", l)
 	}
 }

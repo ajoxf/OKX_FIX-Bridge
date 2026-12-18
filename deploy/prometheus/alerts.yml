@@ -1,0 +1,135 @@
+# Prometheus alert rules for okx-fix-bridge. Load with rule_files in
+# prometheus.yml. Scrape every bridge node at http://<admin.listen>/metrics.
+# Thresholds are starting points; tune with dealing and operations.
+groups:
+  - name: okx-bridge-availability
+    rules:
+      - alert: OKXBridgeNoActiveNode
+        expr: sum(okxbridge_active) == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: No active bridge node; the Hub cannot reach OKX.
+          runbook: Promote the standby (POST /api/ha/promote) after confirming the old active is dead or demoted.
+      - alert: OKXBridgeSplitBrain
+        expr: sum(okxbridge_active) > 1
+        labels: { severity: critical }
+        annotations:
+          summary: More than one bridge node is active. Demote one now (POST /api/ha/demote?force=1).
+      - alert: OKXBridgeTradeSessionDown
+        expr: max by (instance) (okxbridge_fix_session_up{role="trade"}) == 0 and on (instance) okxbridge_active == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: The Hub's Trade session is not logged on to the active bridge ({{ $labels.instance }}).
+      - alert: OKXBridgeQuoteSessionDown
+        expr: max by (instance) (okxbridge_fix_session_up{role="quote"}) == 0 and on (instance) okxbridge_active == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: The Hub's Quote session is not logged on to the active bridge ({{ $labels.instance }}).
+
+  - name: okx-bridge-okx-connectivity
+    rules:
+      - alert: OKXBridgeAllFeedsDown
+        expr: sum by (instance) (okxbridge_okx_feed_up) == 0
+        for: 15s
+        labels: { severity: critical }
+        annotations:
+          summary: No OKX market data feed connected on {{ $labels.instance }}; prices are pulled.
+      - alert: OKXBridgeFeedDown
+        expr: okxbridge_okx_feed_up == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: OKX feed {{ $labels.feed }} down on {{ $labels.instance }} (running on the other feed).
+      - alert: OKXBridgeOrderLinksDown
+        expr: okxbridge_okx_order_links_ready == 0
+        for: 15s
+        labels: { severity: critical }
+        annotations:
+          summary: No OKX order link logged in for {{ $labels.account }} on {{ $labels.instance }}; orders are rejected.
+      - alert: OKXBridgeOrderLinksDegraded
+        expr: okxbridge_okx_order_links_ready < okxbridge_okx_order_links
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: Some OKX order links for {{ $labels.account }} are down on {{ $labels.instance }}.
+      - alert: OKXBridgeCancelAllAfterNotArmed
+        expr: |
+          okxbridge_cancel_all_after_armed == 0
+          and on (instance) okxbridge_active == 1
+          and on (instance) max by (instance) (okxbridge_fix_session_up{role="trade"}) == 1
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: Cancel All After is not armed for {{ $labels.account }} while the Trade session is up.
+      - alert: OKXBridgeCancelAllAfterErrors
+        expr: increase(okxbridge_cancel_all_after_renewals_total{result="error"}[2m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: Cancel All After renewals failing for {{ $labels.account }}; OKX may cancel all open orders.
+
+  - name: okx-bridge-orders
+    rules:
+      - alert: OKXBridgeUnexplainedFill
+        expr: increase(okxbridge_orders_total{event="unexplained"}[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: OKX reported fills the bridge did not send (manual trade, liquidation, ADL or pre-restart order). Check the drop copy and the OKX account.
+      - alert: OKXBridgeUnknownOpenOrders
+        expr: okxbridge_reconciliation_unknown_open_orders > 0
+        labels: { severity: critical }
+        annotations:
+          summary: '{{ $value }} open orders at OKX for {{ $labels.account }} are unknown to the bridge.'
+      - alert: OKXBridgeReconciliationStale
+        expr: (time() - okxbridge_reconciliation_last_success_timestamp_seconds) > 900 and on (instance) okxbridge_active == 1
+        labels: { severity: warning }
+        annotations:
+          summary: No successful reconciliation with OKX for {{ $labels.account }} in 15 minutes.
+      - alert: OKXBridgeOrderLatencyHigh
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(okxbridge_order_stage_seconds_bucket{stage="fix_to_okx"}[5m]))) > 0.001
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: p99 FIX-in to OKX-out above 1 ms on {{ $labels.instance }}.
+      - alert: OKXBridgeOKXAckSlow
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(okxbridge_order_stage_seconds_bucket{stage="okx_ack"}[5m]))) > 0.25
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: p99 OKX order acknowledgement above 250 ms on {{ $labels.instance }}.
+      - alert: OKXBridgeRateLimitHeadroomLow
+        expr: okxbridge_rate_limit_headroom < 5
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: OKX rate-limit bucket {{ $labels.bucket }} nearly empty; orders will be rejected.
+      - alert: OKXBridgeRateLimited
+        expr: increase(okxbridge_orders_total{event="rate_limited"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Orders refused by the bridge's OKX rate limiter on {{ $labels.instance }}.
+      - alert: OKXBridgeRejectsByOKX
+        expr: increase(okxbridge_order_rejects_total{reason="okx"}[5m]) > 10
+        labels: { severity: warning }
+        annotations:
+          summary: More than 10 orders rejected by OKX in 5 minutes on {{ $labels.instance }}.
+      - alert: OKXBridgeOrdersLostAtOKX
+        expr: increase(okxbridge_order_rejects_total{reason="lost_at_okx"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Orders with no record at OKX after sending (reported Rejected). Check OKX connectivity.
+
+  - name: okx-bridge-marketdata
+    rules:
+      - alert: OKXBridgeStalePrices
+        expr: increase(okxbridge_marketdata_total{event="stale_pulls"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Prices pulled as stale on {{ $labels.instance }}.
+      - alert: OKXBridgeCrossedBooks
+        expr: increase(okxbridge_marketdata_total{event="crossed"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Crossed OKX books dropped on {{ $labels.instance }}.

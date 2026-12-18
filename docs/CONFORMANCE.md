@@ -11,7 +11,8 @@ real oneZero UAT Hub.
 - [ ] TLS with a valid certificate, Hub validating certificates
 - [ ] Heartbeat / TestRequest / ResendRequest / SequenceReset per oneZero spec
 - [ ] Reconnect keeps sequence numbers (no reset on logon)
-- [ ] Failover to DR host from the Hub's host list
+- [x] Standby does not listen; promotion opens the ports and trading works; demotion closes them and fences orders (end-to-end)
+- [ ] Failover to DR host from the Hub's host list (needs the real Hub)
 
 ## Market data (milestone 3)
 
@@ -46,3 +47,11 @@ real oneZero UAT Hub.
 - [x] Drop copy mirrors every execution report (end-to-end)
 - [ ] Hub resends after reconnect: reports sent while the Trade session was down arrive via ResendRequest (needs the real Hub's sequence-number behaviour)
 - [ ] Confirm drop copy custom tags and cancel behaviour with oneZero (DEVIATIONS #13–#17)
+
+## Resilience and operations (milestone 6)
+
+- [x] Per-instrument and per-account OKX rate limits; kill-switch cancels queue past the limit (unit)
+- [x] Standby never touches OKX's trade API (Cancel All After untouched, nothing sent on shutdown) (end-to-end)
+- [x] `/metrics` exports every metric the alert rules use (end-to-end)
+- [ ] Load Prometheus with `deploy/prometheus/alerts.yml` and verify the rules (promtool check rules)
+- [ ] Latency target p99 < 1 ms FIX-in to OKX-out measured under load (milestone 8)

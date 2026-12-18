@@ -23,11 +23,13 @@ cancels.
 | Orders | `internal/orders`: single-owner router (IOC / FOK / limit / post-only / market), price collar vs fresh OKX mid, max qty, duplicate ClOrdID, back-pressure, lost-ack lookup, idempotent fills; private WS order links with a link pool |
 | FIX acceptor | `internal/fixserver`: Quote / Trade / DropCopy sessions, constant-time Logon password check, passwords masked in logs; Quote: V → W / Y; Trade: D / F / G / H → 8 / 9 (115 echoed as 128); DropCopy mirrors every 8 |
 | Lifecycle | Cancel (WS, REST fallback), native amend, status; Cancel All After while the Trade session is up; reconciliation on reconnect and every 5 min; ordered shutdown |
+| Resilience | Active / standby nodes (standby warm, fenced, no FIX listener; admin promote / demote), OKX rate limits enforced in the bridge, Prometheus metrics and alert rules: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
-| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all` |
+| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote` |
 
-Next: rate limiters, active/standby, metrics (milestone 6). See "Plan of work" in
+Next: journal, lease-based leader election and failover with replay, sub-account
+sharding, pre-trade risk engine (milestone 7). See "Plan of work" in
 `CLAUDE.md`.
 
 ## Run locally

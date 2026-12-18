@@ -219,7 +219,7 @@ func TestClOrdIDGenClockBackwards(t *testing.T) {
 }
 
 func TestExplainCancel(t *testing.T) {
-	if got := ExplainCancel("17", ""); !strings.Contains(got, "no liquidity") {
+	if got := ExplainCancel("14", ""); !strings.Contains(got, "IOC order: unfilled part cancelled (OKX cancelSource 14)") {
 		t.Errorf("got %q", got)
 	}
 	if got := ExplainCancel("31", "This post-only order will take liquidity"); !strings.HasPrefix(got, "This post-only") {
@@ -241,5 +241,22 @@ func TestResolveEndpoints(t *testing.T) {
 	}
 	if _, err := ResolveEndpoints("eea.okx.com", false, ""); err == nil {
 		t.Fatal("eea without ws host must error")
+	}
+}
+
+func TestWindowLimiter(t *testing.T) {
+	for _, n := range []int{3, 60, 1000} {
+		l := WindowLimiter(n, 2*time.Second)
+		start := time.Unix(1000, 0)
+		got := 0
+		// Hammer every millisecond for one window: never more than n.
+		for ms := 0; ms <= 2000; ms++ {
+			if l.AllowN(start.Add(time.Duration(ms)*time.Millisecond), 1) {
+				got++
+			}
+		}
+		if got > n || got < n-1 {
+			t.Errorf("n=%d: %d allowed in one window", n, got)
+		}
 	}
 }

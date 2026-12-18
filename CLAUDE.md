@@ -52,6 +52,16 @@ Done:
   (mirror + custom tags 20001/20002 in spec/ONEZERO44.xml), ordered shutdown
   (reject new → cancel working → CAA 0 → Logout), admin open orders and
   cancel-all.
+- Milestone 6: OKX rate limits enforced in the router (60/2 s per
+  instrument for orders, amends, cancels; per-account limit; window-safe
+  buckets; bridge cancels queue for headroom), 3 connects/s and 480
+  subscribes/hour/connection on WS; orders refused on non-live instruments;
+  cancelSource fallback text corrected from OKX's changelog; active/standby
+  (`internal/ha` static elector, router fencing, standby keeps OKX warm and
+  closes FIX ports, admin promote/demote, reconcile before promotion);
+  Prometheus `/metrics` (stage latency histograms, rejects by class,
+  rate-limit headroom, CAA, reconciliation) and `deploy/prometheus/alerts.yml`
+  (docs/OPERATIONS.md).
 
 Still open: Postgres schema and migrations; durable order state (journal); run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
@@ -59,13 +69,21 @@ ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol).
 
-Next: milestone 6 (SWAP support + conversion review, rate limiters, active/standby, metrics).
+Next: milestone 7 (JetStream journal, lease election + fencing replacing the
+static elector, failover with replay and FIX seqnum restore, sub-account
+sharding, pre-trade risk engine and kill switches).
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the
   YAML libraries were not reachable from the build environment.
 - quickfixgo v0.9.13 (v0.9.6 has a data race in session stop).
 - gorilla/websocket will be used for OKX (coder/websocket needs Go 1.26).
+- HA in milestone 6 is operator-driven (static role + admin promote/demote);
+  it cannot prevent split brain. The JetStream lease elector (milestone 7)
+  implements the same `ha.Elector` interface.
+- Metric names use the `okxbridge_` prefix; the registry is per process.
+- `google.golang.org/protobuf` (Prometheus dependency) is pinned to its
+  GitHub mirror like the `golang.org/x` modules.
 
 ## Build brief
 

@@ -2,19 +2,23 @@ package okx
 
 import "strings"
 
-// cancelSourceText is a fallback map for OKX cancelSource codes. OKX adds
-// codes without documenting them, so its own cancelSourceReason text is
-// always preferred. Codes 20/31 are post-only would-cross cancels (at
-// placement / shortly after), as observed in the ajoxf/Stat_Arb_W3 project.
+// cancelSourceText is a fallback map for OKX cancelSource codes, used only
+// when OKX sends no cancelSourceReason text (its own text is always
+// preferred). Codes 0, 10, 14, 15, 36, 38 and 39 are from OKX's API changelog
+// (docs-v5/log_en); 1 is the user cancel; 20 and 31 are post-only
+// would-cross cancels as observed in the ajoxf/Stat_Arb_W3 project. Unknown
+// codes are reported as "cancelled by OKX (cancelSource N)".
 var cancelSourceText = map[string]string{
-	"0":  "cancelled by user",
-	"1":  "cancelled by system",
-	"2":  "not matched and cancelled",
-	"13": "price limit breached",
-	"17": "IOC order: unfilled part cancelled (no liquidity at limit price)",
+	"0":  "cancelled by OKX system",
+	"1":  "cancelled by user",
+	"10": "option contract expired",
+	"14": "IOC order: unfilled part cancelled",
+	"15": "order price beyond the OKX price limit",
 	"20": "post-only order would have taken liquidity",
-	"21": "self-trade prevented",
 	"31": "post-only order would have taken liquidity",
+	"36": "TP limit order cancelled because the SL order triggered",
+	"38": "market maker protection orders cancelled",
+	"39": "cancelled: market maker protection triggered",
 }
 
 // ExplainCancel turns OKX's cancel fields into text for FIX tag 58. It

@@ -237,6 +237,9 @@ func (p *PrivateWS) setReady(r bool) {
 }
 
 func (p *PrivateWS) session(ctx context.Context) error {
+	if err := waitConnect(ctx); err != nil {
+		return err
+	}
 	conn, _, err := p.cfg.Dialer.DialContext(ctx, p.cfg.URL, nil)
 	if err != nil {
 		return err

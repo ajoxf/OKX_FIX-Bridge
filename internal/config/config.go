@@ -38,6 +38,17 @@ type Config struct {
 	Admin       AdminConfig   `json:"admin"`
 	Storage     StorageConfig `json:"storage"`
 	LiveTest    LiveTest      `json:"live_test"`
+	HA          HAConfig      `json:"ha"`
+}
+
+// HAConfig selects how this node learns whether it is the active node.
+type HAConfig struct {
+	// Mode "static": the role below, changed by an operator through the
+	// admin API. ("jetstream" lease election arrives in milestone 7.)
+	Mode string `json:"mode"`
+	// Role at start: "active" (listens for the Hub, trades) or "standby"
+	// (warm: OKX feeds and order links up, no FIX listener, never trades).
+	Role string `json:"role"`
 }
 
 // LiveTest caps trading when a non-production bridge talks to a LIVE OKX
@@ -243,6 +254,12 @@ func (c *Config) applyDefaults() {
 	if c.Orders.QueueSize == 0 {
 		c.Orders.QueueSize = 10000
 	}
+	if c.HA.Mode == "" {
+		c.HA.Mode = "static"
+	}
+	if c.HA.Role == "" {
+		c.HA.Role = "active"
+	}
 	if c.Orders.ReconcileEvery.Duration == 0 {
 		c.Orders.ReconcileEvery.Duration = 5 * time.Minute
 	}
@@ -282,6 +299,12 @@ func (c *Config) Validate() error {
 	}
 	if c.NodeID == "" {
 		add("node_id is required")
+	}
+	if c.HA.Mode != "static" {
+		add("ha.mode must be static (jetstream arrives with the journal), got %q", c.HA.Mode)
+	}
+	if c.HA.Role != "active" && c.HA.Role != "standby" {
+		add("ha.role must be active or standby, got %q", c.HA.Role)
 	}
 	if c.FIX.BeginString != "FIX.4.4" {
 		add("fix.begin_string must be FIX.4.4")
