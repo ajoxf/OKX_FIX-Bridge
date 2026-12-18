@@ -2,6 +2,7 @@ package fixserver
 
 import (
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/quickfixgo/quickfix"
 	"github.com/shopspring/decimal"
@@ -19,6 +20,10 @@ const (
 	tagExecInst       quickfix.Tag = 18
 	tagLastPx         quickfix.Tag = 31
 	tagLastQty        quickfix.Tag = 32
+	tagOrigClOrdID    quickfix.Tag = 41
+	tagPossResend     quickfix.Tag = 97
+	tagCxlRejReason   quickfix.Tag = 102
+	tagCxlRejRespTo   quickfix.Tag = 434
 	tagOrderID        quickfix.Tag = 37
 	tagOrderQty       quickfix.Tag = 38
 	tagOrdStatus      quickfix.Tag = 39
@@ -33,34 +38,73 @@ const (
 	tagLeavesQty      quickfix.Tag = 151
 )
 
-// OrderSink accepts new orders (the order router).
+// OrderSink accepts Trade-session requests (the order router).
 type OrderSink interface {
 	Submit(orders.NewOrder)
+	Cancel(orders.CancelRequest)
+	Replace(orders.ReplaceRequest)
+	Status(orders.StatusRequest)
 }
 
-// TradeHandler serves NewOrderSingle (D) on the Trade session and sends
-// ExecutionReports (8). It implements orders.Reporter.
+// TradeHandler serves NewOrderSingle (D), OrderCancelRequest (F),
+// OrderCancelReplaceRequest (G) and OrderStatusRequest (H) on the Trade
+// session, and sends ExecutionReports (8) and OrderCancelRejects (9).
 type TradeHandler struct {
 	Orders OrderSink
 	Log    *slog.Logger
 
 	roleOf   func(quickfix.SessionID) string
 	sessions sessionIndex
+	up       atomic.Int32 // logged-on trade sessions
+	upIDs    syncMap[string, bool]
 }
 
 // Register implements Handler.
 func (h *TradeHandler) Register(r *quickfix.MessageRouter, beginString string) {
 	r.AddRoute(beginString, "D", h.onNewOrderSingle)
+	r.AddRoute(beginString, "F", h.onCancel)
+	r.AddRoute(beginString, "G", h.onReplace)
+	r.AddRoute(beginString, "H", h.onStatus)
 }
 
 // SetRoleLookup implements RoleAware.
 func (h *TradeHandler) SetRoleLookup(f func(quickfix.SessionID) string) { h.roleOf = f }
 
-func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+// OnLogon implements LogonObserver.
+func (h *TradeHandler) OnLogon(id quickfix.SessionID) {
 	if h.roleOf != nil && h.roleOf(id) != "trade" {
-		return quickfix.UnsupportedMessageType()
+		return
 	}
 	h.sessions.m.Store(id.String(), id)
+	if up, _ := h.upIDs.Load(id.String()); !up {
+		h.upIDs.Store(id.String(), true)
+		h.up.Add(1)
+	}
+}
+
+// OnLogout implements LogoutObserver.
+func (h *TradeHandler) OnLogout(id quickfix.SessionID) {
+	if up, _ := h.upIDs.Load(id.String()); up {
+		h.upIDs.Store(id.String(), false)
+		h.up.Add(-1)
+	}
+}
+
+// Up reports whether a Trade session is logged on (drives Cancel All After).
+func (h *TradeHandler) Up() bool { return h.up.Load() > 0 }
+
+func (h *TradeHandler) accept(id quickfix.SessionID) bool {
+	if h.roleOf != nil && h.roleOf(id) != "trade" {
+		return false
+	}
+	h.sessions.m.Store(id.String(), id)
+	return true
+}
+
+func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	if !h.accept(id) {
+		return quickfix.UnsupportedMessageType()
+	}
 
 	n := orders.NewOrder{Session: id.String()}
 	var err quickfix.MessageRejectError
@@ -101,6 +145,90 @@ func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.Sessi
 	return nil
 }
 
+func (h *TradeHandler) onCancel(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	if !h.accept(id) {
+		return quickfix.UnsupportedMessageType()
+	}
+	c := orders.CancelRequest{Session: id.String()}
+	var err quickfix.MessageRejectError
+	if c.ClOrdID, err = msg.Body.GetString(tagClOrdID); err != nil {
+		return err
+	}
+	if c.OrigClOrdID, err = msg.Body.GetString(tagOrigClOrdID); err != nil {
+		return err
+	}
+	c.Symbol, _ = msg.Body.GetString(tagSymbol)
+	if side, e := msg.Body.GetString(tagSide); e == nil && side != "" {
+		c.Side = side[0]
+	}
+	c.Account, _ = msg.Body.GetString(tagAccount)
+	c.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
+	h.Orders.Cancel(c)
+	return nil
+}
+
+func (h *TradeHandler) onReplace(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	if !h.accept(id) {
+		return quickfix.UnsupportedMessageType()
+	}
+	q := orders.ReplaceRequest{Session: id.String()}
+	var err quickfix.MessageRejectError
+	if q.ClOrdID, err = msg.Body.GetString(tagClOrdID); err != nil {
+		return err
+	}
+	if q.OrigClOrdID, err = msg.Body.GetString(tagOrigClOrdID); err != nil {
+		return err
+	}
+	if q.Symbol, err = msg.Body.GetString(tagSymbol); err != nil {
+		return err
+	}
+	side, err := msg.Body.GetString(tagSide)
+	if err != nil {
+		return err
+	}
+	q.Side = side[0]
+	qty, err := msg.Body.GetString(tagOrderQty)
+	if err != nil {
+		return err
+	}
+	if q.Qty, err = parseDec(qty, tagOrderQty); err != nil {
+		return err
+	}
+	if ot, e := msg.Body.GetString(tagOrdType); e == nil && ot != "" {
+		q.OrdType = ot[0]
+	}
+	if px, e := msg.Body.GetString(tagPrice); e == nil {
+		if q.Price, err = parseDec(px, tagPrice); err != nil {
+			return err
+		}
+	}
+	if tif, e := msg.Body.GetString(tagTimeInForce); e == nil && tif != "" {
+		q.TIF = tif[0]
+	}
+	q.Account, _ = msg.Body.GetString(tagAccount)
+	q.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
+	h.Orders.Replace(q)
+	return nil
+}
+
+func (h *TradeHandler) onStatus(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	if !h.accept(id) {
+		return quickfix.UnsupportedMessageType()
+	}
+	s := orders.StatusRequest{Session: id.String()}
+	var err quickfix.MessageRejectError
+	if s.ClOrdID, err = msg.Body.GetString(tagClOrdID); err != nil {
+		return err
+	}
+	s.Symbol, _ = msg.Body.GetString(tagSymbol)
+	if side, e := msg.Body.GetString(tagSide); e == nil && side != "" {
+		s.Side = side[0]
+	}
+	s.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
+	h.Orders.Status(s)
+	return nil
+}
+
 func parseDec(s string, tag quickfix.Tag) (decimal.Decimal, quickfix.MessageRejectError) {
 	v, err := decimal.NewFromString(s)
 	if err != nil {
@@ -109,25 +237,72 @@ func parseDec(s string, tag quickfix.Tag) (decimal.Decimal, quickfix.MessageReje
 	return v, nil
 }
 
-// Report implements orders.Reporter.
+// Report sends an ExecutionReport (8) to the order's Trade session.
 func (h *TradeHandler) Report(r orders.ExecReport) {
 	id, ok := h.sessions.m.Load(r.Session)
 	if !ok {
 		h.log().Error("execution report for unknown session", "session", r.Session, "clOrdId", r.ClOrdID)
 		return
 	}
+	// If the session is down the message is stored with its sequence
+	// number; the Hub recovers it with a ResendRequest on its next Logon.
+	if err := quickfix.SendToTarget(execReportMsg(r), id); err != nil {
+		h.log().Error("send execution report failed", "err", err, "clOrdId", r.ClOrdID, "execId", r.ExecID)
+	}
+}
+
+// CancelReject sends an OrderCancelReject (9).
+func (h *TradeHandler) CancelReject(c orders.CancelReject) {
+	id, ok := h.sessions.m.Load(c.Session)
+	if !ok {
+		h.log().Error("cancel reject for unknown session", "session", c.Session, "clOrdId", c.ClOrdID)
+		return
+	}
+	m := quickfix.NewMessage()
+	m.Header.SetString(tagMsgType, "9")
+	if c.OnBehalfOf != "" {
+		m.Header.SetString(tagDeliverToComp, c.OnBehalfOf)
+	}
+	m.Body.SetString(tagOrderID, c.OrderID)
+	m.Body.SetString(tagClOrdID, c.ClOrdID)
+	m.Body.SetString(tagOrigClOrdID, c.OrigClOrdID)
+	m.Body.SetString(tagOrdStatus, string(c.OrdStatus))
+	m.Body.SetString(tagCxlRejRespTo, string(c.ResponseTo))
+	m.Body.SetInt(tagCxlRejReason, c.Reason)
+	if c.Text != "" {
+		m.Body.SetString(tagText, c.Text)
+	}
+	if c.Account != "" {
+		m.Body.SetString(tagAccount, c.Account)
+	}
+	m.Body.SetString(tagTransactTime, c.TransactTime.UTC().Format("20060102-15:04:05.000"))
+	if err := quickfix.SendToTarget(m, id); err != nil {
+		h.log().Error("send cancel reject failed", "err", err, "clOrdId", c.ClOrdID)
+	}
+}
+
+// execReportMsg builds an ExecutionReport (8).
+func execReportMsg(r orders.ExecReport) *quickfix.Message {
 	m := quickfix.NewMessage()
 	m.Header.SetString(tagMsgType, "8")
 	if r.OnBehalfOf != "" {
 		m.Header.SetString(tagDeliverToComp, r.OnBehalfOf)
 	}
+	if r.PossResend {
+		m.Header.SetString(tagPossResend, "Y")
+	}
 	m.Body.SetString(tagOrderID, r.OrderID)
 	m.Body.SetString(tagClOrdID, r.ClOrdID)
+	if r.OrigClOrdID != "" {
+		m.Body.SetString(tagOrigClOrdID, r.OrigClOrdID)
+	}
 	m.Body.SetString(tagExecID, r.ExecID)
 	m.Body.SetString(tagExecType, string(r.ExecType))
 	m.Body.SetString(tagOrdStatus, string(r.OrdStatus))
 	m.Body.SetString(tagSymbol, r.Symbol)
-	m.Body.SetString(tagSide, string(r.Side))
+	if r.Side != 0 {
+		m.Body.SetString(tagSide, string(r.Side))
+	}
 	m.Body.SetString(tagOrderQty, r.OrderQty)
 	if r.OrdType != 0 {
 		m.Body.SetString(tagOrdType, string(r.OrdType))
@@ -152,11 +327,7 @@ func (h *TradeHandler) Report(r orders.ExecReport) {
 		m.Body.SetString(tagAccount, r.Account)
 	}
 	m.Body.SetString(tagTransactTime, r.TransactTime.UTC().Format("20060102-15:04:05.000"))
-	if err := quickfix.SendToTarget(m, id); err != nil {
-		// Not delivered (e.g. session down). Reconciliation and resend on
-		// reconnect are milestone 5; until then this is logged loudly.
-		h.log().Error("send execution report failed", "err", err, "clOrdId", r.ClOrdID, "execId", r.ExecID)
-	}
+	return m
 }
 
 func (h *TradeHandler) log() *slog.Logger {

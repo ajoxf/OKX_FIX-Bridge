@@ -27,7 +27,15 @@ real oneZero UAT Hub.
 
 - [x] IOC full fill, partial fill, no fill (Canceled with reason) (end-to-end vs okx-fake)
 - [x] FOK kill (end-to-end)
-- [x] GTC limit rests (end-to-end); cancel / amend are milestone 5
+- [x] GTC limit rests, is amended (150=5) and cancelled (150=4) (end-to-end)
+- [x] Cancel race with fill: 35=9 too late, then the fill (unit + end-to-end)
+- [x] Cancel / replace rejects: unknown, too late, pending, duplicate ClOrdID, amend failed at OKX (unit + end-to-end)
+- [x] Cancel falls back to REST when no order link is ready (unit)
+- [x] Order status request (150=I) (end-to-end)
+- [x] Push lost while the WS is down: reconciled on reconnect, reported once with PossResend=Y (end-to-end)
+- [x] Unexplained OKX fill → drop copy with 20001=Y, once (end-to-end)
+- [x] Cancel All After armed while the Trade session is up, not renewed when it drops, disarmed on shutdown (end-to-end)
+- [x] Shutdown rejects new orders and cancels working orders, reporting the cancels (end-to-end)
 - [x] Market order (end-to-end)
 - [x] SWAP: Hub base units ↔ OKX contracts (end-to-end)
 - [x] Rejects: size, price collar, no fresh price, duplicate ClOrdID, OKX sCode (end-to-end)
@@ -35,4 +43,6 @@ real oneZero UAT Hub.
 - [x] Duplicate / out-of-order pushes from several links: LastQty always sums to CumQty (unit)
 - [ ] Same suite on OKX demo, then a LIVE test account (`cmd/live-check`, docs/LIVE_TESTING.md)
 - [ ] Rejects: expired (expTime) on real OKX
-- [ ] Drop copy mirrors every execution report
+- [x] Drop copy mirrors every execution report (end-to-end)
+- [ ] Hub resends after reconnect: reports sent while the Trade session was down arrive via ResendRequest (needs the real Hub's sequence-number behaviour)
+- [ ] Confirm drop copy custom tags and cancel behaviour with oneZero (DEVIATIONS #13–#17)

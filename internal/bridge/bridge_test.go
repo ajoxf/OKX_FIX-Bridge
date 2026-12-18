@@ -66,7 +66,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.FIX.DataDictionary = "../../spec/FIX44.xml"
+	cfg.FIX.DataDictionary = "../../spec/ONEZERO44.xml"
 	cfg.FIX.StoreDir, cfg.FIX.LogDir = t.TempDir(), t.TempDir()
 	for i := range cfg.FIX.Sessions {
 		cfg.FIX.Sessions[i].Port = freePort(t)
@@ -77,7 +77,8 @@ func setup(t *testing.T) *env {
 
 	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
 	ep := &okx.Endpoints{REST: srv.URL, WSPublic: wsBase + "/ws/v5/public", WSPrivate: wsBase + "/ws/v5/private", Simulated: true}
-	br, err := Start(context.Background(), Options{Config: cfg, Secrets: testSecrets, Logger: quiet(), Endpoints: ep, MemoryStore: true, NullLog: true})
+	br, err := Start(context.Background(), Options{Config: cfg, Secrets: testSecrets, Logger: quiet(), Endpoints: ep, MemoryStore: true, NullLog: true,
+		CAAEvery: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,15 +86,17 @@ func setup(t *testing.T) *env {
 
 	q, _ := cfg.Session(config.RoleQuote)
 	tr, _ := cfg.Session(config.RoleTrade)
-	hub, err := hubsim.Start(quiet(), 5, "../../spec/FIX44.xml", []hubsim.Session{
+	dc, _ := cfg.Session(config.RoleDropCopy)
+	hub, err := hubsim.Start(quiet(), 5, "../../spec/ONEZERO44.xml", []hubsim.Session{
 		{Name: "quote", SenderCompID: q.TargetCompID, TargetCompID: q.SenderCompID, Host: "127.0.0.1", Port: q.Port, Password: "q"},
 		{Name: "trade", SenderCompID: tr.TargetCompID, TargetCompID: tr.SenderCompID, Host: "127.0.0.1", Port: tr.Port, Password: "t"},
+		{Name: "dropcopy", SenderCompID: dc.TargetCompID, TargetCompID: dc.SenderCompID, Host: "127.0.0.1", Port: dc.Port, Password: "d"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hub.Stop)
-	if err := hub.WaitLogon(10*time.Second, "quote", "trade"); err != nil {
+	if err := hub.WaitLogon(10*time.Second, "quote", "trade", "dropcopy"); err != nil {
 		t.Fatal(err)
 	}
 	// Wait for every OKX order link to log in.

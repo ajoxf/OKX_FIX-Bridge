@@ -24,8 +24,10 @@ import (
 const (
 	ExecNew      = '0'
 	ExecCanceled = '4'
+	ExecReplaced = '5'
 	ExecRejected = '8'
 	ExecTrade    = 'F'
+	ExecStatus   = 'I'
 
 	StatusNew      = '0'
 	StatusPartial  = '1'
@@ -35,6 +37,17 @@ const (
 
 	SideBuy  = '1'
 	SideSell = '2'
+
+	// CxlRejResponseTo (434)
+	RespToCancel  = '1'
+	RespToReplace = '2'
+
+	// CxlRejReason (102)
+	CxlTooLate      = 0
+	CxlUnknownOrder = 1
+	CxlPending      = 3
+	CxlDuplicateID  = 6
+	CxlOther        = 99
 )
 
 // NewOrder is a parsed NewOrderSingle (35=D).
@@ -53,12 +66,68 @@ type NewOrder struct {
 	Received   time.Time
 }
 
+// CancelRequest is an OrderCancelRequest (35=F).
+type CancelRequest struct {
+	Session, OnBehalfOf, Account string
+	ClOrdID, OrigClOrdID, Symbol string
+	Side                         byte
+}
+
+// ReplaceRequest is an OrderCancelReplaceRequest (35=G). OKX amends the
+// order in place (amend-order), keeping its queue position rules.
+type ReplaceRequest struct {
+	Session, OnBehalfOf, Account string
+	ClOrdID, OrigClOrdID, Symbol string
+	Side, OrdType, TIF           byte
+	Qty, Price                   decimal.Decimal
+}
+
+// StatusRequest is an OrderStatusRequest (35=H).
+type StatusRequest struct {
+	Session, OnBehalfOf, ClOrdID, Symbol string
+	Side                                 byte
+}
+
+// CancelReject is an OrderCancelReject (35=9).
+type CancelReject struct {
+	Session, OnBehalfOf, Account string
+	ClOrdID, OrigClOrdID         string
+	OrderID                      string
+	OrdStatus                    byte
+	ResponseTo                   byte // 434: 1 cancel, 2 replace
+	Reason                       int  // 102
+	Text                         string
+	TransactTime                 time.Time
+}
+
+// UnexplainedFill is an OKX fill the bridge did not cause or does not know
+// (manual trade, liquidation, ADL, or an order from before a restart).
+type UnexplainedFill struct {
+	Account, InstID, Symbol string // Symbol: Hub symbol when mapped
+	TradeID, OrdID, ClOrdID string
+	Side                    byte
+	Px, Qty                 string // Qty in Hub units when mapped, else OKX units
+	Time                    time.Time
+}
+
+// OpenOrder is a console view of a working order.
+type OpenOrder struct {
+	ClOrdID, Symbol, OKXClOrdID, OKXOrdID string
+	Side                                  string
+	Qty, CumQty, Price                    string
+	Status                                string
+	Pending                               string
+	Sent                                  time.Time
+}
+
 // ExecReport is an ExecutionReport (35=8) to send to the Hub.
 type ExecReport struct {
 	Session      string
 	OnBehalfOf   string
 	Account      string
 	ClOrdID      string
+	OrigClOrdID  string // replaced / cancelled orders
+	PossResend   bool   // found by reconciliation, may repeat an earlier report
 	OrderID      string
 	ExecID       string
 	ExecType     byte
@@ -78,14 +147,24 @@ type ExecReport struct {
 	TransactTime time.Time
 }
 
-// Reporter delivers execution reports (the FIX Trade session).
+// Reporter delivers execution reports and cancel rejects (the FIX Trade
+// session, mirrored to the drop copy).
 type Reporter interface {
 	Report(ExecReport)
+	CancelReject(CancelReject)
+	Unexplained(UnexplainedFill)
 }
 
-// Gateway sends orders to OKX for one account (a LinkPool in production).
+// Gateway sends order ops to OKX for one account (a LinkPool in production).
 type Gateway interface {
 	PlaceOrder(id string, args okx.OrderArgs, expTime time.Time) error
+	CancelOrder(id string, args okx.CancelArgs) error
+	AmendOrder(id string, args okx.AmendArgs) error
+}
+
+// RESTCanceler cancels over REST when no order link is ready.
+type RESTCanceler interface {
+	CancelOrder(ctx context.Context, account string, a okx.CancelArgs) error
 }
 
 // Lookup resolves an order by clOrdId over REST (lost-ack fallback).

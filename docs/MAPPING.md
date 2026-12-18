@@ -56,15 +56,45 @@ ExecutionReport (8):
 | 31 / 32 LastPx / LastQty | OKX `fillPx`; LastQty = increase in CumQty, so LastQty values always sum to CumQty |
 | 58 Text | OKX `cancelSourceReason` / cancelSource text, or `OKX <sCode>: <sMsg>`, or the bridge's reject reason |
 
-## Messages (planned)
+## Messages
 
 | Hub → bridge | Bridge → OKX | Bridge → Hub |
 | --- | --- | --- |
 | MarketDataRequest V | public WS subscribe `books5`/`bbo-tbt` | W snapshots; Y reject; empty book when stale |
 | NewOrderSingle D | private WS `order` | 8 New / Trade / Canceled / Rejected |
-| OrderCancelRequest F | private WS `cancel-order` | 8 Canceled or 9 |
-| OrderCancelReplaceRequest G | private WS `amend-order` | 8 Replaced or 9 |
-| OrderStatusRequest H | orders channel state, REST lookup fallback | 8 (150=I) |
+| OrderCancelRequest F | private WS `cancel-order` (REST `POST /api/v5/trade/cancel-order` when no link is ready) | 8 Canceled (after OKX's push) or 9 |
+| OrderCancelReplaceRequest G | private WS `amend-order` (`newSz`, `newPx`, `reqId`) | 8 Replaced (after the push's `amendResult`=0) or 9 |
+| OrderStatusRequest H | none (bridge order state) | 8 (150=I) |
+| — | REST `cancel-all-after` every 5 s while the Trade session is up | — |
+| — | REST order lookup, `orders-pending`, `fills` (reconciliation) | 8 with 97 PossResend=Y; drop copy 8 with 20001=Y for unexplained fills |
+
+## Cancel, amend, status (implemented, milestone 5)
+
+OrderCancelRequest (F): 11 ClOrdID (new, must be unique), 41 OrigClOrdID (the
+order's current ClOrdID), 55, 54, 38, 60. OKX: `cancel-order` with `instId`
+and the bridge's `clOrdId`. Canceled report: 11 = the cancel's ClOrdID, 41 =
+OrigClOrdID, 39=4, 151=0.
+
+OrderCancelReplaceRequest (G): 11, 41, 55, 54 (unchanged), 38 new total
+quantity (must exceed CumQty; base units ≤ `max_order_qty`), 40, 44 new price
+(on tick, inside the collar of the fresh mid), 59 (unchanged). OKX:
+`amend-order` with `newSz` (OKX units, total including the filled part) and/or
+`newPx`, and `reqId`. Replaced report: 150=5, 39 = current status, 11 = new
+ClOrdID, 41 = previous ClOrdID, 38/44 = new values, 151 = new 38 − 14.
+
+OrderCancelReject (9): 37 OrderID (or NONE), 11, 41, 39 current status, 434
+(1 cancel, 2 replace), 102 reason, 58 text, 1 Account, 60.
+
+OrderStatusRequest (H): 11, 55, 54. Reply 35=8 150=I with the order's
+current 39, 14, 151, 6; unknown order: 39=8, 58 "unknown order".
+
+## Drop copy (implemented, milestone 5)
+
+Every 35=8 sent on the Trade session is mirrored to each configured DROPCOPY
+session. Fills found at OKX that the bridge did not send are reported as 35=8
+150=F 39=2 with 11 `OKX-<tradeId>`, 37 OKX ordId, 17 `U-<account>-<instId>-<tradeId>`,
+55 Hub symbol (OKX instId if unmapped), 54, 31/32/14/38 fill price and size
+(Hub units when mapped), 20001 UnexplainedFill=Y, 20002 OKX account.
 
 ## Market data (implemented, milestone 3)
 

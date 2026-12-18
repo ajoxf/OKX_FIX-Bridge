@@ -35,6 +35,8 @@ type OrderUpdate struct {
 	CancelSource       string `json:"cancelSource"`
 	CancelSourceReason string `json:"cancelSourceReason"`
 	UTime              string `json:"uTime"`
+	ReqID              string `json:"reqId"`       // amend request id echoed on the push
+	AmendResult        string `json:"amendResult"` // "0" amended, "-1" amend failed
 	Code               string `json:"code"`
 	Msg                string `json:"msg"`
 }
@@ -156,6 +158,24 @@ type CancelArgs struct {
 // CancelOrder sends a "cancel-order" op.
 func (p *PrivateWS) CancelOrder(id string, args CancelArgs) error {
 	return p.sendReady(wsOp{ID: id, Op: "cancel-order", Args: []CancelArgs{args}})
+}
+
+// AmendArgs amends a live order. NewSz is the new total size in OKX units
+// (including any filled part); ReqID is echoed on the orders push.
+type AmendArgs struct {
+	InstID  string `json:"instId"`
+	ClOrdID string `json:"clOrdId,omitempty"`
+	OrdID   string `json:"ordId,omitempty"`
+	ReqID   string `json:"reqId"`
+	NewSz   string `json:"newSz,omitempty"`
+	NewPx   string `json:"newPx,omitempty"`
+	// CxlOnFail: never; a failed amend leaves the order as it was and the
+	// Hub decides what to do.
+}
+
+// AmendOrder sends an "amend-order" op.
+func (p *PrivateWS) AmendOrder(id string, args AmendArgs) error {
+	return p.sendReady(wsOp{ID: id, Op: "amend-order", Args: []AmendArgs{args}})
 }
 
 func (p *PrivateWS) sendReady(op wsOp) error {
@@ -391,4 +411,9 @@ func (lp *LinkPool) PlaceOrder(id string, args OrderArgs, expTime time.Time) err
 // CancelOrder sends on the next ready link.
 func (lp *LinkPool) CancelOrder(id string, args CancelArgs) error {
 	return lp.pick(func(l *PrivateWS) error { return l.CancelOrder(id, args) })
+}
+
+// AmendOrder sends on the next ready link.
+func (lp *LinkPool) AmendOrder(id string, args AmendArgs) error {
+	return lp.pick(func(l *PrivateWS) error { return l.AmendOrder(id, args) })
 }

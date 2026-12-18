@@ -76,15 +76,23 @@ flat; flatten it in the OKX app.
 Use a quantity at the instrument's OKX minimum (BTC-USDT spot: check `minSz`
 in OKX's instrument data) that is also under `live_test.max_order_notional`.
 
+## What live-check does
+
+Without `-fill`, nothing should trade: a passive IOC and FOK (cancelled
+unfilled), an order outside the price collar (rejected by the bridge), and a
+passive GTC buy that is amended, queried and cancelled. With `-fill`, one tiny
+buy and sell round trip.
+
 ## Current limits (until later milestones)
 
 - **Order state is in memory only.** Do not restart the bridge while an
-  order is open; the durable journal arrives in milestone 7.
-- **No cancel from the Hub yet** (milestone 5). Resting GTC orders must be
-  cancelled in the OKX app. `live-check` uses only IOC/FOK, which never rest.
-- **No Cancel All After yet** (milestone 5). Same reason: avoid resting orders.
-- Reports missed while the Hub is disconnected are not resent yet
-  (milestone 5 reconciliation).
+  order is open; the durable journal arrives in milestone 7. After a restart,
+  the bridge reports earlier fills it no longer knows as *unexplained* (drop
+  copy and log).
+- **Cancel All After** cancels every open order of the sub-account about 15 s
+  after the Hub (or hub-sim / live-check) disconnects. That is intended.
+- On shutdown (Ctrl+C) the bridge cancels every working order before it logs
+  out.
 
 ## Afterwards
 

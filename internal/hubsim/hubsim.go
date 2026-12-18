@@ -46,10 +46,22 @@ type Quote struct {
 
 // Exec is an ExecutionReport (8) received on the trade session.
 type Exec struct {
-	ClOrdID, OrderID, ExecID         string
+	Session                          string
+	ClOrdID, OrigClOrdID             string
+	OrderID, ExecID                  string
 	ExecType, OrdStatus              string
+	Symbol, Side, OrderQty, Price    string
 	CumQty, LeavesQty, AvgPx         string
 	LastPx, LastQty, Text, DeliverTo string
+	PossResend, PossDup              bool
+	Unexplained                      bool // drop copy tag 20001=Y
+}
+
+// CancelReject is an OrderCancelReject (9) received.
+type CancelReject struct {
+	ClOrdID, OrigClOrdID, OrderID string
+	OrdStatus, ResponseTo, Reason string
+	Text                          string
 }
 
 // Level is one quote entry.
@@ -62,6 +74,9 @@ type Client struct {
 	Events chan Event
 	Quotes chan Quote
 	Execs  chan Exec
+	// DropCopy receives ExecutionReports from a session named "dropcopy".
+	DropCopy chan Exec
+	Rejects  chan CancelReject
 }
 
 type simApp struct {
@@ -70,6 +85,8 @@ type simApp struct {
 	events chan Event
 	quotes chan Quote
 	execs  chan Exec
+	dc     chan Exec
+	rejs   chan CancelReject
 	log    *slog.Logger
 }
 
@@ -131,15 +148,31 @@ func (a *simApp) FromApp(m *quickfix.Message, id quickfix.SessionID) quickfix.Me
 		}
 		a.quote(q)
 	case "8":
-		var e Exec
+		e := Exec{Session: a.byID[id].Name}
 		get := func(tag quickfix.Tag) string { v, _ := m.Body.GetString(tag); return v }
-		e.ClOrdID, e.OrderID, e.ExecID = get(11), get(37), get(17)
+		hdr := func(tag quickfix.Tag) string { v, _ := m.Header.GetString(tag); return v }
+		e.ClOrdID, e.OrigClOrdID, e.OrderID, e.ExecID = get(11), get(41), get(37), get(17)
 		e.ExecType, e.OrdStatus = get(150), get(39)
+		e.Symbol, e.Side, e.OrderQty, e.Price = get(55), get(54), get(38), get(44)
 		e.CumQty, e.LeavesQty, e.AvgPx = get(14), get(151), get(6)
 		e.LastPx, e.LastQty, e.Text = get(31), get(32), get(58)
-		e.DeliverTo, _ = m.Header.GetString(128)
+		e.DeliverTo = hdr(128)
+		e.PossResend, e.PossDup = hdr(97) == "Y", hdr(43) == "Y"
+		e.Unexplained = get(20001) == "Y"
+		out := a.execs
+		if e.Session == "dropcopy" {
+			out = a.dc
+		}
 		select {
-		case a.execs <- e:
+		case out <- e:
+		default:
+		}
+	case "9":
+		get := func(tag quickfix.Tag) string { v, _ := m.Body.GetString(tag); return v }
+		r := CancelReject{ClOrdID: get(11), OrigClOrdID: get(41), OrderID: get(37), OrdStatus: get(39),
+			ResponseTo: get(434), Reason: get(102), Text: get(58)}
+		select {
+		case a.rejs <- r:
 		default:
 		}
 	case "Y":
@@ -176,7 +209,8 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 		g.Set(qcfg.DataDictionary, dataDictionary) // needed to parse repeating groups
 	}
 	app := &simApp{byID: map[quickfix.SessionID]Session{}, byName: map[string]quickfix.SessionID{},
-		events: make(chan Event, 64), quotes: make(chan Quote, 4096), execs: make(chan Exec, 4096), log: log}
+		events: make(chan Event, 64), quotes: make(chan Quote, 4096), execs: make(chan Exec, 4096),
+		dc: make(chan Exec, 4096), rejs: make(chan CancelReject, 1024), log: log}
 	for _, s := range sessions {
 		ss := quickfix.NewSessionSettings()
 		ss.Set(qcfg.SenderCompID, s.SenderCompID)
@@ -197,7 +231,7 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 	if err := in.Start(); err != nil {
 		return nil, err
 	}
-	return &Client{init: in, app: app, Events: app.events, Quotes: app.quotes, Execs: app.execs}, nil
+	return &Client{init: in, app: app, Events: app.events, Quotes: app.quotes, Execs: app.execs, DropCopy: app.dc, Rejects: app.rejs}, nil
 }
 
 // Stop disconnects all sessions.
@@ -294,5 +328,85 @@ func (c *Client) SendOrder(session string, o Order) error {
 		m.Body.SetString(18, o.ExecInst)
 	}
 	m.Body.SetString(60, time.Now().UTC().Format("20060102-15:04:05.000"))
+	return quickfix.SendToTarget(m, id)
+}
+
+// Cancel describes an OrderCancelRequest (F).
+type Cancel struct {
+	ClOrdID, OrigClOrdID, Symbol, Side, Qty string
+	Account, OnBehalfOf                     string
+}
+
+// SendCancel sends an OrderCancelRequest (F).
+func (c *Client) SendCancel(session string, x Cancel) error {
+	id, ok := c.app.byName[session]
+	if !ok {
+		return fmt.Errorf("unknown session %q", session)
+	}
+	m := quickfix.NewMessage()
+	m.Header.SetString(35, "F")
+	if x.OnBehalfOf != "" {
+		m.Header.SetString(115, x.OnBehalfOf)
+	}
+	m.Body.SetString(11, x.ClOrdID)
+	m.Body.SetString(41, x.OrigClOrdID)
+	m.Body.SetString(55, x.Symbol)
+	m.Body.SetString(54, x.Side)
+	m.Body.SetString(38, x.Qty) // required by FIX 4.4 on 35=F
+	if x.Account != "" {
+		m.Body.SetString(1, x.Account)
+	}
+	m.Body.SetString(60, time.Now().UTC().Format("20060102-15:04:05.000"))
+	return quickfix.SendToTarget(m, id)
+}
+
+// Replace describes an OrderCancelReplaceRequest (G).
+type Replace struct {
+	ClOrdID, OrigClOrdID, Symbol, Side string
+	OrdType, TIF, Qty, Price           string
+	Account, OnBehalfOf                string
+}
+
+// SendReplace sends an OrderCancelReplaceRequest (G).
+func (c *Client) SendReplace(session string, x Replace) error {
+	id, ok := c.app.byName[session]
+	if !ok {
+		return fmt.Errorf("unknown session %q", session)
+	}
+	m := quickfix.NewMessage()
+	m.Header.SetString(35, "G")
+	if x.OnBehalfOf != "" {
+		m.Header.SetString(115, x.OnBehalfOf)
+	}
+	m.Body.SetString(11, x.ClOrdID)
+	m.Body.SetString(41, x.OrigClOrdID)
+	m.Body.SetString(55, x.Symbol)
+	m.Body.SetString(54, x.Side)
+	m.Body.SetString(38, x.Qty)
+	m.Body.SetString(40, x.OrdType)
+	if x.Price != "" {
+		m.Body.SetString(44, x.Price)
+	}
+	if x.TIF != "" {
+		m.Body.SetString(59, x.TIF)
+	}
+	if x.Account != "" {
+		m.Body.SetString(1, x.Account)
+	}
+	m.Body.SetString(60, time.Now().UTC().Format("20060102-15:04:05.000"))
+	return quickfix.SendToTarget(m, id)
+}
+
+// SendStatus sends an OrderStatusRequest (H).
+func (c *Client) SendStatus(session, clOrdID, symbol, side string) error {
+	id, ok := c.app.byName[session]
+	if !ok {
+		return fmt.Errorf("unknown session %q", session)
+	}
+	m := quickfix.NewMessage()
+	m.Header.SetString(35, "H")
+	m.Body.SetString(11, clOrdID)
+	m.Body.SetString(55, symbol)
+	m.Body.SetString(54, side)
 	return quickfix.SendToTarget(m, id)
 }

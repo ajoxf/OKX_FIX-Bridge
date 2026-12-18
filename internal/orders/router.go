@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,12 @@ type Config struct {
 	AckTimeout   time.Duration // wait for a WS ack before looking the order up
 	LookupWindow time.Duration // after this, "no record at OKX" means Rejected
 	LookupEvery  time.Duration // retry interval for lookups (default 500 ms)
+	// PendingTimeout: a cancel or amend not confirmed by OKX within this is
+	// resolved by looking the order up (default 3 s).
+	PendingTimeout time.Duration
+	// Retain finished orders this long for status requests, duplicate
+	// ClOrdID checks and late OKX events (default 24 h).
+	Retain time.Duration
 }
 
 // Deps are the router's collaborators.
@@ -31,6 +38,7 @@ type Deps struct {
 	Gateways    map[string]Gateway // by OKX account name
 	PosMode     func(account string) string
 	Lookup      Lookup
+	RESTCancel  RESTCanceler // optional: cancel fallback when no WS link is ready
 	Reporter    Reporter
 	IDs         *okx.ClOrdIDGen
 	Log         *slog.Logger
@@ -45,12 +53,27 @@ type LiveTestCap struct {
 	Symbols     map[string]bool
 }
 
+// pending is a cancel or amend in flight at OKX.
+type pending struct {
+	kind     byte   // 'c' Hub cancel, 'r' Hub replace, 'x' bridge cancel (cancel-all)
+	id       string // op id / amend reqId
+	clOrdID  string // the Hub's new ClOrdID (c, r)
+	newQty   decimal.Decimal
+	newPx    decimal.Decimal
+	newBase  decimal.Decimal
+	deadline time.Time
+	looked   bool
+}
+
 type order struct {
-	in      NewOrder
-	ent     instruments.Entry
-	okxID   string // OKX clOrdId
-	ordID   string // OKX ordId
-	baseQty decimal.Decimal
+	in       NewOrder
+	ent      instruments.Entry
+	okxID    string // OKX clOrdId
+	ordID    string // OKX ordId
+	okxType  string // OKX ordType
+	baseQty  decimal.Decimal
+	hubKeys  []string
+	finished time.Time
 
 	cumBase decimal.Decimal // base units reported to the Hub as filled
 	fillSum decimal.Decimal // sum of distinct OKX fills seen
@@ -66,13 +89,20 @@ type order struct {
 	lookupBusy   bool
 	nextLookup   time.Time
 	uncertainLog bool
+	pend         *pending
 }
 
 type event struct {
 	newOrder *NewOrder
+	cancel   *CancelRequest
+	replace  *ReplaceRequest
+	status   *StatusRequest
 	resp     *okx.OpResponse
 	update   *okx.OrderUpdate
 	lookup   *lookupResult
+	recon    *okx.OrderUpdate
+	fills    *fillsEvent
+	call     func()
 }
 
 type lookupResult struct {
@@ -81,9 +111,14 @@ type lookupResult struct {
 	err   error
 }
 
+type fillsEvent struct {
+	account string
+	fills   []okx.Fill
+}
+
 // Stats for the console.
 type Stats struct {
-	Received, Rejected, Sent, Filled, Canceled, Lookups, Unexplained uint64
+	Received, Rejected, Sent, Filled, Canceled, Replaced, CancelRejects, Lookups, Unexplained, Open uint64
 }
 
 // Router owns all order state. Create with New, start Run.
@@ -93,10 +128,14 @@ type Router struct {
 	ev  chan event
 
 	// Owned by the Run goroutine only.
-	byOKX map[string]*order
-	byHub map[string]*order // session|ClOrdID
-	stats Stats
-	statC chan chan Stats
+	byOKX       map[string]*order
+	byHub       map[string]*order // session|ClOrdID
+	reqs        map[string]*order // cancel/amend op id
+	unexplained map[string]time.Time
+	reqSeq      uint64
+	possResend  bool
+	draining    bool
+	stats       Stats
 }
 
 // New creates a router.
@@ -116,6 +155,12 @@ func New(cfg Config, d Deps) *Router {
 	if cfg.LookupEvery <= 0 {
 		cfg.LookupEvery = 500 * time.Millisecond
 	}
+	if cfg.PendingTimeout <= 0 {
+		cfg.PendingTimeout = 3 * time.Second
+	}
+	if cfg.Retain <= 0 {
+		cfg.Retain = 24 * time.Hour
+	}
 	if d.Now == nil {
 		d.Now = time.Now
 	}
@@ -123,8 +168,10 @@ func New(cfg Config, d Deps) *Router {
 		d.Log = slog.Default()
 	}
 	return &Router{cfg: cfg, d: d, ev: make(chan event, cfg.QueueSize),
-		byOKX: map[string]*order{}, byHub: map[string]*order{}, statC: make(chan chan Stats)}
+		byOKX: map[string]*order{}, byHub: map[string]*order{}, reqs: map[string]*order{}, unexplained: map[string]time.Time{}}
 }
+
+// ---- entry points (any goroutine) ----
 
 // Submit enqueues a new order. If the queue is full the order is rejected
 // at once (back-pressure), never buffered.
@@ -136,21 +183,173 @@ func (r *Router) Submit(n NewOrder) {
 	}
 }
 
+// Cancel enqueues an OrderCancelRequest; a full queue rejects it at once.
+func (r *Router) Cancel(c CancelRequest) {
+	select {
+	case r.ev <- event{cancel: &c}:
+	default:
+		r.d.Reporter.CancelReject(CancelReject{Session: c.Session, OnBehalfOf: c.OnBehalfOf, Account: c.Account, ClOrdID: c.ClOrdID,
+			OrigClOrdID: c.OrigClOrdID, OrderID: "NONE", OrdStatus: StatusNew, ResponseTo: RespToCancel, Reason: CxlOther,
+			Text: "bridge busy: request queue full; cancel not sent", TransactTime: r.d.Now().UTC()})
+	}
+}
+
+// Replace enqueues an OrderCancelReplaceRequest; a full queue rejects it.
+func (r *Router) Replace(q ReplaceRequest) {
+	select {
+	case r.ev <- event{replace: &q}:
+	default:
+		r.d.Reporter.CancelReject(CancelReject{Session: q.Session, OnBehalfOf: q.OnBehalfOf, Account: q.Account, ClOrdID: q.ClOrdID,
+			OrigClOrdID: q.OrigClOrdID, OrderID: "NONE", OrdStatus: StatusNew, ResponseTo: RespToReplace, Reason: CxlOther,
+			Text: "bridge busy: request queue full; amend not sent", TransactTime: r.d.Now().UTC()})
+	}
+}
+
+// Status enqueues an OrderStatusRequest (dropped with a log when the queue
+// is full; the Hub may ask again).
+func (r *Router) Status(s StatusRequest) {
+	select {
+	case r.ev <- event{status: &s}:
+	default:
+		r.d.Log.Warn("order status request dropped: queue full", "clOrdId", s.ClOrdID)
+	}
+}
+
 // OnResponse is wired to every PrivateWS.OnResponse.
 func (r *Router) OnResponse(_ string, resp okx.OpResponse) { r.ev <- event{resp: &resp} }
 
 // OnOrder is wired to every PrivateWS.OnOrder.
 func (r *Router) OnOrder(_ string, u okx.OrderUpdate) { r.ev <- event{update: &u} }
 
-// Stats returns counters (served by the Run goroutine).
-func (r *Router) Stats() Stats {
-	c := make(chan Stats, 1)
+// OnReconciled feeds an order state read over REST during reconciliation.
+// Any report it produces is flagged PossResend.
+func (r *Router) OnReconciled(u okx.OrderUpdate) { r.ev <- event{recon: &u} }
+
+// OnFills feeds fills read over REST during reconciliation.
+func (r *Router) OnFills(account string, fills []okx.Fill) {
+	r.ev <- event{fills: &fillsEvent{account: account, fills: fills}}
+}
+
+// OnOpenOrders checks OKX's open orders (reconciliation) and alerts once on
+// each order the bridge does not know (placed outside the bridge, or before
+// a restart). It returns how many were unknown.
+func (r *Router) OnOpenOrders(account string, open []okx.OrderUpdate) int {
+	n := 0
+	r.do(func() {
+		for _, u := range open {
+			if _, ok := r.byOKX[u.ClOrdID]; ok && u.ClOrdID != "" {
+				continue
+			}
+			n++
+			key := "open|" + account + "|" + u.OrdID
+			if _, seen := r.unexplained[key]; seen {
+				continue
+			}
+			r.unexplained[key] = r.d.Now()
+			r.d.Log.Error("UNKNOWN OPEN ORDER AT OKX: not sent by this bridge (or from before a restart); it is not reported to the Hub",
+				"account", account, "instId", u.InstID, "ordId", u.OrdID, "clOrdId", u.ClOrdID, "side", u.Side, "px", u.Px, "sz", u.Sz)
+		}
+	})
+	return n
+}
+
+// do runs f on the Run goroutine and waits (bounded) for it.
+func (r *Router) do(f func()) bool {
+	done := make(chan struct{})
 	select {
-	case r.statC <- c:
-		return <-c
+	case r.ev <- event{call: func() { f(); close(done) }}:
 	case <-time.After(time.Second):
-		return Stats{}
+		return false
 	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(2 * time.Second):
+		return false
+	}
+}
+
+// Stats returns counters.
+func (r *Router) Stats() Stats {
+	var s Stats
+	r.do(func() {
+		s = r.stats
+		for _, o := range r.byOKX {
+			if !o.final {
+				s.Open++
+			}
+		}
+	})
+	return s
+}
+
+// OpenOrders lists working orders (console).
+func (r *Router) OpenOrders() []OpenOrder {
+	var out []OpenOrder
+	r.do(func() {
+		for _, o := range r.byOKX {
+			if o.final {
+				continue
+			}
+			p := ""
+			if o.pend != nil {
+				p = map[byte]string{'c': "cancel", 'r': "amend", 'x': "cancel (bridge)"}[o.pend.kind]
+			}
+			out = append(out, OpenOrder{ClOrdID: o.in.ClOrdID, Symbol: o.in.Symbol, OKXClOrdID: o.okxID, OKXOrdID: o.ordID,
+				Side: string(o.in.Side), Qty: o.in.Qty.String(), CumQty: r.toHub(o, o.cumBase).String(), Price: priceStr(o.in.Price),
+				Status: string(o.status), Pending: p, Sent: o.sentAt.UTC()})
+		}
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Sent.Before(out[j].Sent) })
+	return out
+}
+
+// Ref identifies an order at OKX (for reconciliation lookups).
+type Ref struct{ Account, InstID, ClOrdID string }
+
+// Working returns the orders that are not final, and prunes finished orders
+// older than Config.Retain.
+func (r *Router) Working() []Ref {
+	var out []Ref
+	r.do(func() {
+		cut := r.d.Now().Add(-r.cfg.Retain)
+		for id, o := range r.byOKX {
+			if o.final {
+				if o.finished.Before(cut) {
+					delete(r.byOKX, id)
+					for _, k := range o.hubKeys {
+						delete(r.byHub, k)
+					}
+				}
+				continue
+			}
+			out = append(out, Ref{Account: o.ent.Config.Account, InstID: o.ent.Config.InstID, ClOrdID: o.okxID})
+		}
+		for tid, t := range r.unexplained {
+			if t.Before(cut) {
+				delete(r.unexplained, tid)
+			}
+		}
+	})
+	return out
+}
+
+// Drain stops accepting new orders ("bridge shutting down") and cancels
+// every working order at OKX. It returns how many cancels were sent.
+func (r *Router) Drain() int {
+	n := 0
+	r.do(func() {
+		r.draining = true
+		n = r.cancelAll("bridge shutting down")
+	})
+	return n
+}
+
+// CancelAll cancels every working order at OKX (console / kill switch).
+func (r *Router) CancelAll(reason string) int {
+	n := 0
+	r.do(func() { n = r.cancelAll(reason) })
+	return n
 }
 
 // Run processes events until ctx ends.
@@ -164,9 +363,7 @@ func (r *Router) Run(ctx context.Context) {
 		case e := <-r.ev:
 			r.handle(ctx, e)
 		case <-t.C:
-			r.checkAcks(ctx)
-		case c := <-r.statC:
-			c <- r.stats
+			r.checkTimers(ctx)
 		}
 	}
 }
@@ -175,12 +372,28 @@ func (r *Router) handle(ctx context.Context, e event) {
 	switch {
 	case e.newOrder != nil:
 		r.onNew(*e.newOrder)
+	case e.cancel != nil:
+		r.onCancel(ctx, *e.cancel)
+	case e.replace != nil:
+		r.onReplace(*e.replace)
+	case e.status != nil:
+		r.onStatus(*e.status)
 	case e.resp != nil:
 		r.onResponse(*e.resp)
 	case e.update != nil:
 		r.onUpdate(*e.update)
 	case e.lookup != nil:
-		r.onLookup(ctx, *e.lookup)
+		r.onLookup(*e.lookup)
+	case e.recon != nil:
+		if o, ok := r.byOKX[e.recon.ClOrdID]; ok {
+			r.possResend = true
+			r.apply(o, *e.recon)
+			r.possResend = false
+		}
+	case e.fills != nil:
+		r.onFills(*e.fills)
+	case e.call != nil:
+		e.call()
 	}
 }
 
@@ -210,8 +423,43 @@ func priceStr(p decimal.Decimal) string {
 	return p.String()
 }
 
+// checkPrice applies the fresh-price, collar and live-test checks shared by
+// new orders and amends. px is the limit price (zero for market orders).
+func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decimal.Decimal, market bool) (string, bool) {
+	mid, fresh := r.d.Prices.Mid(symbol)
+	if !fresh {
+		return fmt.Sprintf("no fresh OKX price for %s; order not sent", symbol), false
+	}
+	if !market {
+		if !px.IsPositive() {
+			return "limit price must be > 0", false
+		}
+		dev := px.Sub(mid).Abs().Div(mid).Mul(decimal.NewFromInt(100))
+		if dev.GreaterThan(ent.Config.PriceCollarPct) {
+			return fmt.Sprintf("price %s is %s%% from the OKX mid %s (collar %s%%)", px, dev.StringFixed(2), mid, ent.Config.PriceCollarPct), false
+		}
+	}
+	if lt := r.d.LiveTest; lt != nil {
+		if !lt.Symbols[symbol] {
+			return fmt.Sprintf("live test: %s is not in live_test.symbols", symbol), false
+		}
+		p := mid
+		if !market {
+			p = px
+		}
+		if notional := base.Mul(p); notional.GreaterThan(lt.MaxNotional) {
+			return fmt.Sprintf("live test: order value %s exceeds live_test.max_order_notional %s", notional.StringFixed(2), lt.MaxNotional), false
+		}
+	}
+	return "", true
+}
+
 func (r *Router) onNew(n NewOrder) {
 	r.stats.Received++
+	if r.draining {
+		r.reject(n, "bridge shutting down; order not sent")
+		return
+	}
 	if n.ClOrdID == "" {
 		r.reject(n, "missing ClOrdID")
 		return
@@ -253,36 +501,9 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "%v", err)
 		return
 	}
-	// Price collar against a fresh OKX mid. No fresh price: no trading.
-	mid, fresh := r.d.Prices.Mid(n.Symbol)
-	if !fresh {
-		r.reject(n, "no fresh OKX price for %s; order not sent", n.Symbol)
+	if text, ok := r.checkPrice(ent, n.Symbol, base, n.Price, ordType == okx.OrdMarket); !ok {
+		r.reject(n, "%s", text)
 		return
-	}
-	if ordType != okx.OrdMarket {
-		if !n.Price.IsPositive() {
-			r.reject(n, "limit price must be > 0")
-			return
-		}
-		dev := n.Price.Sub(mid).Abs().Div(mid).Mul(decimal.NewFromInt(100))
-		if dev.GreaterThan(ent.Config.PriceCollarPct) {
-			r.reject(n, "price %s is %s%% from the OKX mid %s (collar %s%%)", n.Price, dev.StringFixed(2), mid, ent.Config.PriceCollarPct)
-			return
-		}
-	}
-	if lt := r.d.LiveTest; lt != nil {
-		if !lt.Symbols[n.Symbol] {
-			r.reject(n, "live test: %s is not in live_test.symbols", n.Symbol)
-			return
-		}
-		px := mid
-		if ordType != okx.OrdMarket {
-			px = n.Price
-		}
-		if notional := base.Mul(px); notional.GreaterThan(lt.MaxNotional) {
-			r.reject(n, "live test: order value %s exceeds live_test.max_order_notional %s", notional.StringFixed(2), lt.MaxNotional)
-			return
-		}
 	}
 	gw, ok := r.d.Gateways[ent.Config.Account]
 	if !ok {
@@ -301,12 +522,13 @@ func (r *Router) onNew(n NewOrder) {
 	}
 
 	now := r.d.Now()
-	o := &order{in: n, ent: ent, okxID: okxID, baseQty: base, trades: map[string]bool{},
-		sentAt: now, ackDeadline: now.Add(r.cfg.AckTimeout), status: StatusNew}
+	key := hubKey(n.Session, n.ClOrdID)
+	o := &order{in: n, ent: ent, okxID: okxID, okxType: ordType, baseQty: base, trades: map[string]bool{},
+		sentAt: now, ackDeadline: now.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
 	// The order is recorded before it is sent, so any reply can be matched.
 	// (Durable journaling of this record lands in milestone 7.)
 	r.byOKX[okxID] = o
-	r.byHub[hubKey(n.Session, n.ClOrdID)] = o
+	r.byHub[key] = o
 
 	err = gw.PlaceOrder(okxID, args, now.Add(r.cfg.ExpTime))
 	switch {
@@ -320,7 +542,7 @@ func (r *Router) onNew(n NewOrder) {
 	default:
 		// Nothing was written to OKX.
 		delete(r.byOKX, okxID)
-		delete(r.byHub, hubKey(n.Session, n.ClOrdID))
+		delete(r.byHub, key)
 		r.reject(n, "OKX order link not available: %v", err)
 	}
 }
@@ -340,35 +562,309 @@ func quoteCcy(instID string) string {
 	return ""
 }
 
+// ---- cancel / replace / status ----
+
+func (r *Router) nextReqID() string {
+	r.reqSeq++
+	return "q" + strconv.FormatInt(r.d.Now().UnixMilli(), 36) + strconv.FormatUint(r.reqSeq, 36)
+}
+
+func (r *Router) cxlReject(session, obo, acct, clOrdID, orig string, o *order, respTo byte, reason int, text string) {
+	r.stats.CancelRejects++
+	cr := CancelReject{Session: session, OnBehalfOf: obo, Account: acct, ClOrdID: clOrdID, OrigClOrdID: orig,
+		OrderID: "NONE", OrdStatus: StatusRejected, ResponseTo: respTo, Reason: reason, Text: text, TransactTime: r.d.Now().UTC()}
+	if o != nil {
+		cr.OrderID = o.orderID()
+		cr.OrdStatus = o.status
+	}
+	r.d.Reporter.CancelReject(cr)
+}
+
+func (o *order) orderID() string {
+	if o.ordID != "" {
+		return o.ordID
+	}
+	return o.okxID
+}
+
+// findForAmend checks the conditions shared by cancel and replace.
+func (r *Router) findForAmend(session, clOrdID, orig string) (*order, int, string) {
+	o, ok := r.byHub[hubKey(session, orig)]
+	if !ok {
+		return nil, CxlUnknownOrder, "unknown order " + orig
+	}
+	if clOrdID == "" {
+		return o, CxlOther, "missing ClOrdID"
+	}
+	if _, dup := r.byHub[hubKey(session, clOrdID)]; dup {
+		return o, CxlDuplicateID, "duplicate ClOrdID " + clOrdID
+	}
+	if o.final {
+		return o, CxlTooLate, "too late: order is already " + statusText(o.status)
+	}
+	if o.pend != nil {
+		return o, CxlPending, "a cancel or amend is already pending for this order"
+	}
+	if o.in.ClOrdID != orig {
+		// orig names an earlier version of an amended order.
+		return o, CxlUnknownOrder, fmt.Sprintf("order %s has been replaced by %s", orig, o.in.ClOrdID)
+	}
+	return o, 0, ""
+}
+
+func statusText(s byte) string {
+	switch s {
+	case StatusFilled:
+		return "filled"
+	case StatusCanceled:
+		return "cancelled"
+	case StatusRejected:
+		return "rejected"
+	}
+	return "final"
+}
+
+func (r *Router) onCancel(ctx context.Context, c CancelRequest) {
+	o, reason, text := r.findForAmend(c.Session, c.ClOrdID, c.OrigClOrdID)
+	if text != "" {
+		r.cxlReject(c.Session, c.OnBehalfOf, c.Account, c.ClOrdID, c.OrigClOrdID, o, RespToCancel, reason, text)
+		return
+	}
+	key := hubKey(c.Session, c.ClOrdID)
+	r.byHub[key] = o
+	o.hubKeys = append(o.hubKeys, key)
+	r.sendCancel(ctx, o, &pending{kind: 'c', clOrdID: c.ClOrdID})
+}
+
+// sendCancel sends cancel-order for o over WS, or REST when no link is
+// ready. The cancel is confirmed only by OKX's orders push (state canceled).
+func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
+	p.id = r.nextReqID()
+	p.deadline = r.d.Now().Add(r.cfg.PendingTimeout)
+	o.pend = p
+	r.reqs[p.id] = o
+	args := okx.CancelArgs{InstID: o.ent.Config.InstID, ClOrdID: o.okxID}
+	gw := r.d.Gateways[o.ent.Config.Account]
+	err := okx.ErrNotReady
+	if gw != nil {
+		err = gw.CancelOrder(p.id, args)
+	}
+	switch {
+	case err == nil, errors.Is(err, okx.ErrSendUncertain):
+		// Uncertain: the deadline lookup resolves it. Cancels are idempotent
+		// at OKX, but we still never resend blindly.
+		return true
+	case r.d.RESTCancel != nil:
+		acct, id := o.ent.Config.Account, p.id
+		go func() {
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			resp := okx.OpResponse{ID: id, Op: "cancel-order", Code: "0", Data: []okx.OpResult{{ClOrdID: args.ClOrdID, SCode: "0"}}}
+			if err := r.d.RESTCancel.CancelOrder(cctx, acct, args); err != nil {
+				var ae *okx.APIError
+				resp.Code = "1"
+				if errors.As(err, &ae) {
+					resp.Data[0].SCode, resp.Data[0].SMsg = ae.Code, ae.Msg
+				} else {
+					resp.Data[0].SCode, resp.Data[0].SMsg = "REST", err.Error()
+				}
+			}
+			select {
+			case r.ev <- event{resp: &resp}:
+			case <-ctx.Done():
+			}
+		}()
+		return true
+	default:
+		delete(r.reqs, p.id)
+		o.pend = nil
+		if p.kind != 'x' {
+			r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, RespToCancel, CxlOther,
+				fmt.Sprintf("OKX order link not available: %v; cancel not sent", err))
+		}
+		return false
+	}
+}
+
+func (r *Router) onReplace(q ReplaceRequest) {
+	o, reason, text := r.findForAmend(q.Session, q.ClOrdID, q.OrigClOrdID)
+	fail := func(reason int, text string) {
+		r.cxlReject(q.Session, q.OnBehalfOf, q.Account, q.ClOrdID, q.OrigClOrdID, o, RespToReplace, reason, text)
+	}
+	if text != "" {
+		fail(reason, text)
+		return
+	}
+	if q.Symbol != o.in.Symbol || q.Side != o.in.Side {
+		fail(CxlOther, "symbol and side cannot be changed")
+		return
+	}
+	if o.okxType != okx.OrdLimit && o.okxType != okx.OrdPostOnly {
+		fail(CxlOther, "only resting limit orders can be amended")
+		return
+	}
+	if q.OrdType != 0 && q.OrdType != o.in.OrdType {
+		fail(CxlOther, "order type cannot be changed")
+		return
+	}
+	if q.TIF != 0 && o.in.TIF != 0 && q.TIF != o.in.TIF {
+		fail(CxlOther, "time in force cannot be changed")
+		return
+	}
+	if !q.Qty.IsPositive() {
+		fail(CxlOther, "order quantity must be > 0")
+		return
+	}
+	ent := o.ent
+	base := q.Qty.Mul(ent.Config.LotMultiplier)
+	if base.GreaterThan(ent.Config.MaxOrderQty) {
+		fail(CxlOther, fmt.Sprintf("order quantity %s exceeds the limit of %s for %s", base, ent.Config.MaxOrderQty, q.Symbol))
+		return
+	}
+	if !base.GreaterThan(o.cumBase) {
+		fail(CxlOther, fmt.Sprintf("new quantity %s must exceed the filled quantity %s", q.Qty, r.toHub(o, o.cumBase)))
+		return
+	}
+	if text, ok := r.checkPrice(ent, q.Symbol, base, q.Price, false); !ok {
+		fail(CxlOther, text)
+		return
+	}
+	px, err := ent.Spec.CheckPrice(q.Price)
+	if err != nil {
+		fail(CxlOther, err.Error())
+		return
+	}
+	sz, err := ent.Spec.BaseToSz(base)
+	if err != nil {
+		fail(CxlOther, err.Error())
+		return
+	}
+	args := okx.AmendArgs{InstID: ent.Config.InstID, ClOrdID: o.okxID}
+	if !base.Equal(o.baseQty) {
+		args.NewSz = ent.Spec.FormatSz(sz)
+	}
+	if !q.Price.Equal(o.in.Price) {
+		args.NewPx = px
+	}
+	if args.NewSz == "" && args.NewPx == "" {
+		fail(CxlOther, "nothing to amend: quantity and price are unchanged")
+		return
+	}
+	gw := r.d.Gateways[ent.Config.Account]
+	p := &pending{kind: 'r', clOrdID: q.ClOrdID, newQty: q.Qty, newPx: q.Price, newBase: base}
+	p.id = r.nextReqID()
+	args.ReqID = p.id
+	err = okx.ErrNotReady
+	if gw != nil {
+		err = gw.AmendOrder(p.id, args)
+	}
+	if err != nil && !errors.Is(err, okx.ErrSendUncertain) {
+		fail(CxlOther, fmt.Sprintf("OKX order link not available: %v; amend not sent", err))
+		return
+	}
+	p.deadline = r.d.Now().Add(r.cfg.PendingTimeout)
+	o.pend = p
+	r.reqs[p.id] = o
+	key := hubKey(q.Session, q.ClOrdID)
+	r.byHub[key] = o
+	o.hubKeys = append(o.hubKeys, key)
+}
+
+func (r *Router) onStatus(s StatusRequest) {
+	o, ok := r.byHub[hubKey(s.Session, s.ClOrdID)]
+	if !ok {
+		r.d.Reporter.Report(ExecReport{Session: s.Session, OnBehalfOf: s.OnBehalfOf, ClOrdID: s.ClOrdID, OrderID: "NONE",
+			ExecID: "S-" + strconv.FormatInt(r.d.Now().UnixNano(), 36), ExecType: ExecStatus, OrdStatus: StatusRejected,
+			Symbol: s.Symbol, Side: s.Side, OrderQty: "0", CumQty: "0", LeavesQty: "0", AvgPx: "0",
+			Text: "unknown order", TransactTime: r.d.Now().UTC()})
+		return
+	}
+	rep := r.report(o, ExecStatus, o.status, "S-"+o.okxID+"-"+strconv.FormatInt(r.d.Now().UnixNano(), 36), "")
+	if o.pend != nil {
+		rep.Text = "cancel or amend pending at OKX"
+	}
+	r.d.Reporter.Report(rep)
+}
+
+func (r *Router) cancelAll(reason string) int {
+	n := 0
+	for _, o := range r.byOKX {
+		if o.final || (o.pend != nil && o.pend.kind != 'r') {
+			continue
+		}
+		if o.pend != nil { // an amend in flight: let it settle, cancel anyway
+			delete(r.reqs, o.pend.id)
+			r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, o.pend.clOrdID, o.in.ClOrdID, o, RespToReplace, CxlOther,
+				"amend superseded: "+reason)
+			o.pend = nil
+		}
+		if r.sendCancel(context.Background(), o, &pending{kind: 'x', clOrdID: reason}) {
+			n++
+		}
+	}
+	if n > 0 {
+		r.d.Log.Warn("cancelling all working orders", "count", n, "reason", reason)
+	}
+	return n
+}
+
 // ---- OKX events ----
 
 func (r *Router) onResponse(resp okx.OpResponse) {
-	if resp.Op != "order" {
-		return
-	}
-	o, ok := r.byOKX[resp.ID]
-	if !ok || o.final {
-		return
-	}
 	var res okx.OpResult
 	if len(resp.Data) > 0 {
 		res = resp.Data[0]
 	}
-	if resp.Code == "0" && (res.SCode == "" || res.SCode == "0") {
-		o.acked = true
-		if res.OrdID != "" {
-			o.ordID = res.OrdID
-		}
-		r.ensureNew(o)
-		return
-	}
-	// OKX refused the order: nothing was placed.
-	o.acked = true
+	ok := resp.Code == "0" && (res.SCode == "" || res.SCode == "0")
 	code, msg := res.SCode, res.SMsg
-	if code == "" {
+	if code == "" || code == "0" {
 		code, msg = resp.Code, resp.Msg
 	}
-	r.finishRejected(o, okx.ExplainReject(code, msg))
+	switch resp.Op {
+	case "order":
+		o, found := r.byOKX[resp.ID]
+		if !found || o.final {
+			return
+		}
+		o.acked = true
+		if ok {
+			if res.OrdID != "" {
+				o.ordID = res.OrdID
+			}
+			r.ensureNew(o)
+			return
+		}
+		// OKX refused the order: nothing was placed.
+		r.finishRejected(o, okx.ExplainReject(code, msg))
+	case "cancel-order", "amend-order":
+		o, found := r.reqs[resp.ID]
+		if !found {
+			return
+		}
+		if ok {
+			if res.OrdID != "" && o.ordID == "" {
+				o.ordID = res.OrdID
+			}
+			return // confirmed by the orders push
+		}
+		p := o.pend
+		delete(r.reqs, resp.ID)
+		o.pend = nil
+		if p == nil || p.kind == 'x' {
+			r.d.Log.Warn("okx refused a bridge cancel", "clOrdId", o.okxID, "code", code, "msg", msg)
+			return
+		}
+		reason := CxlOther
+		switch code {
+		case "51400", "51401", "51402", "51503", "51509", "51510":
+			reason = CxlTooLate
+		}
+		respTo := byte(RespToCancel)
+		if p.kind == 'r' {
+			respTo = RespToReplace
+		}
+		r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, respTo, reason, okx.ExplainReject(code, msg))
+	}
 }
 
 func (r *Router) onUpdate(u okx.OrderUpdate) {
@@ -427,29 +923,80 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 		if o.cumBase.GreaterThanOrEqual(o.baseQty) {
 			st = StatusFilled
 		}
-		o.status = st
-		rep := r.report(o, ExecTrade, st, execID, "")
+		if !o.final {
+			o.status = st
+		}
+		rep := r.report(o, ExecTrade, o.status, execID, "")
 		rep.LastPx = firstNonEmpty(u.FillPx, u.AvgPx)
 		rep.LastQty = r.toHub(o, delta).String()
 		r.d.Reporter.Report(rep)
-		if st == StatusFilled {
-			o.final = true
+		if st == StatusFilled && !o.final {
 			r.stats.Filled++
+			r.finish(o)
 			return
+		}
+	}
+	if o.final {
+		return
+	}
+
+	// An amend result for our request.
+	if p := o.pend; p != nil && p.kind == 'r' && u.ReqID == p.id && u.AmendResult != "" {
+		delete(r.reqs, p.id)
+		o.pend = nil
+		if u.AmendResult == "0" {
+			r.stats.Replaced++
+			orig := o.in.ClOrdID
+			o.in.ClOrdID, o.in.Qty, o.in.Price, o.baseQty = p.clOrdID, p.newQty, p.newPx, p.newBase
+			rep := r.report(o, ExecReplaced, o.status, "A-"+o.okxID+"-"+p.id, "")
+			rep.OrigClOrdID = orig
+			r.d.Reporter.Report(rep)
+		} else {
+			r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, RespToReplace, CxlOther,
+				"OKX amend failed: "+okx.ExplainReject(u.Code, u.Msg))
 		}
 	}
 
 	switch u.State {
 	case "canceled", "mmp_canceled":
-		if o.final {
-			return
-		}
-		o.final = true
 		o.status = StatusCanceled
 		r.stats.Canceled++
-		r.d.Reporter.Report(r.report(o, ExecCanceled, StatusCanceled, "C-"+o.okxID, okx.ExplainCancel(u.CancelSource, u.CancelSourceReason)))
+		text := okx.ExplainCancel(u.CancelSource, u.CancelSourceReason)
+		rep := r.report(o, ExecCanceled, StatusCanceled, "C-"+o.okxID, text)
+		if p := o.pend; p != nil && p.kind == 'c' {
+			rep.OrigClOrdID = o.in.ClOrdID
+			rep.ClOrdID = p.clOrdID
+			rep.Text = ""
+			delete(r.reqs, p.id)
+			o.pend = nil
+		} else if p != nil && p.kind == 'x' {
+			rep.Text = "cancelled by the bridge: " + p.clOrdID
+			delete(r.reqs, p.id)
+			o.pend = nil
+		}
+		r.d.Reporter.Report(rep)
+		r.finish(o)
 	case "filled":
-		o.final = true
+		r.finish(o)
+	}
+}
+
+// finish marks o final and answers any cancel/amend still pending on it.
+func (r *Router) finish(o *order) {
+	o.final = true
+	o.finished = r.d.Now()
+	if p := o.pend; p != nil {
+		delete(r.reqs, p.id)
+		o.pend = nil
+		if p.kind == 'x' {
+			return
+		}
+		respTo := byte(RespToCancel)
+		if p.kind == 'r' {
+			respTo = RespToReplace
+		}
+		r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, respTo, CxlTooLate,
+			"too late: order is already "+statusText(o.status))
 	}
 }
 
@@ -479,12 +1026,12 @@ func (r *Router) finishRejected(o *order, text string) {
 	if o.final {
 		return
 	}
-	o.final = true
 	o.status = StatusRejected
 	r.stats.Rejected++
 	rep := r.report(o, ExecRejected, StatusRejected, "R-"+o.okxID, text)
 	rep.LeavesQty = "0"
 	r.d.Reporter.Report(rep)
+	r.finish(o)
 }
 
 func (r *Router) toHub(o *order, base decimal.Decimal) decimal.Decimal {
@@ -492,10 +1039,6 @@ func (r *Router) toHub(o *order, base decimal.Decimal) decimal.Decimal {
 }
 
 func (r *Router) report(o *order, execType, status byte, execID, text string) ExecReport {
-	orderID := o.ordID
-	if orderID == "" {
-		orderID = o.okxID
-	}
 	cum := r.toHub(o, o.cumBase)
 	leaves := o.in.Qty.Sub(cum)
 	if status == StatusFilled || status == StatusCanceled || status == StatusRejected || leaves.IsNegative() {
@@ -507,19 +1050,61 @@ func (r *Router) report(o *order, execType, status byte, execID, text string) Ex
 	}
 	return ExecReport{
 		Session: o.in.Session, OnBehalfOf: o.in.OnBehalfOf, Account: o.in.Account, ClOrdID: o.in.ClOrdID,
-		OrderID: orderID, ExecID: execID, ExecType: execType, OrdStatus: status,
+		OrderID: o.orderID(), ExecID: execID, ExecType: execType, OrdStatus: status,
 		Symbol: o.in.Symbol, Side: o.in.Side, OrdType: o.in.OrdType, TIF: o.in.TIF, Price: priceStr(o.in.Price),
 		OrderQty: o.in.Qty.String(), CumQty: cum.String(), LeavesQty: leaves.String(), AvgPx: avg,
-		Text: text, TransactTime: r.d.Now().UTC(),
+		Text: text, TransactTime: r.d.Now().UTC(), PossResend: r.possResend,
 	}
 }
 
-// ---- lost acknowledgements ----
+// ---- reconciliation fills ----
 
-func (r *Router) checkAcks(ctx context.Context) {
+func (r *Router) onFills(fe fillsEvent) {
+	for _, f := range fe.fills {
+		if o, ok := r.byOKX[f.ClOrdID]; ok && f.ClOrdID != "" {
+			r.possResend = true
+			r.apply(o, okx.OrderUpdate{InstID: f.InstID, OrdID: f.OrdID, ClOrdID: f.ClOrdID, TradeID: f.TradeID, FillPx: f.FillPx, FillSz: f.FillSz})
+			r.possResend = false
+			continue
+		}
+		key := fe.account + "|" + f.InstID + "|" + f.TradeID
+		if _, seen := r.unexplained[key]; seen {
+			continue
+		}
+		r.unexplained[key] = r.d.Now()
+		r.stats.Unexplained++
+		uf := UnexplainedFill{Account: fe.account, InstID: f.InstID, Symbol: f.InstID, TradeID: f.TradeID, OrdID: f.OrdID,
+			ClOrdID: f.ClOrdID, Px: f.FillPx, Qty: f.FillSz, Side: SideBuy, Time: r.d.Now().UTC()}
+		if f.Side == "sell" {
+			uf.Side = SideSell
+		}
+		if ms, err := strconv.ParseInt(f.Ts, 10, 64); err == nil {
+			uf.Time = time.UnixMilli(ms).UTC()
+		}
+		if ent, ok := r.d.Instruments.ByInst(f.InstID); ok {
+			uf.Symbol = ent.Config.HubSymbol
+			if sz, err := decimal.NewFromString(f.FillSz); err == nil {
+				uf.Qty = ent.Spec.SzToBase(sz).Div(ent.Config.LotMultiplier).String()
+			}
+		}
+		r.d.Log.Error("UNEXPLAINED OKX FILL: not sent by this bridge (manual trade, liquidation, ADL, or an order from before a restart)",
+			"account", fe.account, "instId", f.InstID, "tradeId", f.TradeID, "ordId", f.OrdID, "clOrdId", f.ClOrdID,
+			"side", f.Side, "px", f.FillPx, "sz", f.FillSz)
+		r.d.Reporter.Unexplained(uf)
+	}
+}
+
+// ---- timers: lost acknowledgements and unconfirmed cancels/amends ----
+
+func (r *Router) checkTimers(ctx context.Context) {
 	now := r.d.Now()
 	for _, o := range r.byOKX {
-		if o.acked || o.final || o.lookupBusy || now.Before(o.ackDeadline) || now.Before(o.nextLookup) {
+		if o.final || o.lookupBusy || now.Before(o.nextLookup) {
+			continue
+		}
+		needAck := !o.acked && !now.Before(o.ackDeadline)
+		needPend := o.pend != nil && !now.Before(o.pend.deadline)
+		if !needAck && !needPend {
 			continue
 		}
 		o.lookupBusy = true
@@ -537,20 +1122,26 @@ func (r *Router) checkAcks(ctx context.Context) {
 	}
 }
 
-func (r *Router) onLookup(_ context.Context, lr lookupResult) {
+func (r *Router) onLookup(lr lookupResult) {
 	o, ok := r.byOKX[lr.okxID]
 	if !ok {
 		return
 	}
 	o.lookupBusy = false
-	if o.acked || o.final {
+	if o.final {
 		return
 	}
 	now := r.d.Now()
 	switch {
 	case lr.err == nil:
 		r.apply(o, lr.u)
+		r.resolveStalePending(o, lr.u)
 	case errors.Is(lr.err, okx.ErrOrderNotFound):
+		if o.acked {
+			// Acked but unknown to the lookup: keep the order, retry.
+			o.nextLookup = now.Add(r.cfg.LookupEvery)
+			return
+		}
 		if now.Sub(o.sentAt) >= r.cfg.LookupWindow {
 			r.finishRejected(o, fmt.Sprintf("no record of the order at OKX %s after sending; not placed", r.cfg.LookupWindow))
 			return
@@ -564,5 +1155,47 @@ func (r *Router) onLookup(_ context.Context, lr lookupResult) {
 			r.d.Log.Error("order state unknown: OKX lookup failing", "clOrdId", o.okxID, "err", lr.err)
 		}
 		o.nextLookup = now.Add(r.cfg.LookupEvery)
+	}
+}
+
+// resolveStalePending answers a cancel/amend whose confirmation never came,
+// using the order state just read from OKX.
+func (r *Router) resolveStalePending(o *order, u okx.OrderUpdate) {
+	p := o.pend
+	if p == nil || o.final || r.d.Now().Before(p.deadline) {
+		return
+	}
+	switch p.kind {
+	case 'r':
+		sz, _ := decimal.NewFromString(orZero(u.Sz))
+		px, _ := decimal.NewFromString(orZero(u.Px))
+		if o.ent.Spec.SzToBase(sz).Equal(p.newBase) && px.Equal(p.newPx) {
+			// OKX shows the amended values: the push was lost, the amend held.
+			r.apply(o, okx.OrderUpdate{ClOrdID: o.okxID, ReqID: p.id, AmendResult: "0"})
+			return
+		}
+		if !p.looked {
+			p.looked = true
+			p.deadline = r.d.Now().Add(r.cfg.PendingTimeout)
+			return
+		}
+		delete(r.reqs, p.id)
+		o.pend = nil
+		r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, RespToReplace, CxlOther,
+			"amend not confirmed by OKX; order unchanged at OKX")
+	case 'c', 'x':
+		if !p.looked {
+			p.looked = true
+			p.deadline = r.d.Now().Add(r.cfg.PendingTimeout)
+			return
+		}
+		delete(r.reqs, p.id)
+		o.pend = nil
+		if p.kind == 'c' {
+			r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, RespToCancel, CxlOther,
+				"cancel not confirmed by OKX; order still working at OKX")
+		} else {
+			r.d.Log.Error("bridge cancel not confirmed by OKX; order still working", "clOrdId", o.okxID)
+		}
 	}
 }

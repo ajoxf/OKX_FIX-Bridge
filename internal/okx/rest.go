@@ -1,6 +1,7 @@
 package okx
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,15 +100,30 @@ func (c *RESTClient) getSigned(ctx context.Context, cr Credentials, path string,
 	if len(q) > 0 {
 		reqPath += "?" + q.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+reqPath, nil)
+	return c.doSigned(ctx, cr, http.MethodGet, reqPath, nil)
+}
+
+func (c *RESTClient) postSigned(ctx context.Context, cr Credentials, path string, body any) (json.RawMessage, error) {
+	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	ts, sig := SignREST(cr.SecretKey, time.Now(), http.MethodGet, reqPath, "")
+	return c.doSigned(ctx, cr, http.MethodPost, path, b)
+}
+
+func (c *RESTClient) doSigned(ctx context.Context, cr Credentials, method, reqPath string, body []byte) (json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+reqPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	ts, sig := SignREST(cr.SecretKey, time.Now(), method, reqPath, string(body))
 	req.Header.Set("OK-ACCESS-KEY", cr.APIKey)
 	req.Header.Set("OK-ACCESS-SIGN", sig)
 	req.Header.Set("OK-ACCESS-TIMESTAMP", ts)
 	req.Header.Set("OK-ACCESS-PASSPHRASE", cr.Passphrase)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if c.Simulated {
 		req.Header.Set("x-simulated-trading", "1")
 	}
@@ -116,19 +132,25 @@ func (c *RESTClient) getSigned(ctx context.Context, cr Credentials, path string,
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	rb, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, err
 	}
 	var env envelope
-	if err := json.Unmarshal(body, &env); err != nil {
+	if err := json.Unmarshal(rb, &env); err != nil {
 		return nil, fmt.Errorf("okx http %d: decode: %w", resp.StatusCode, err)
 	}
 	if env.Code == "51603" {
 		return nil, ErrOrderNotFound
 	}
 	if resp.StatusCode != http.StatusOK || env.Code != "0" {
-		return nil, &APIError{HTTPStatus: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+		e := &APIError{HTTPStatus: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+		// Order ops report the reason per entry (sCode / sMsg).
+		var rs []OpResult
+		if json.Unmarshal(env.Data, &rs) == nil && len(rs) > 0 && rs[0].SCode != "" && rs[0].SCode != "0" {
+			e.Code, e.Msg = rs[0].SCode, rs[0].SMsg
+		}
+		return nil, e
 	}
 	return env.Data, nil
 }
@@ -162,4 +184,87 @@ func (c *RESTClient) AccountConfig(ctx context.Context, cr Credentials) (posMode
 		return "", fmt.Errorf("decode account config: %v", err)
 	}
 	return out[0].PosMode, nil
+}
+
+// CancelOrder cancels over REST (fallback when no order link is ready).
+func (c *RESTClient) CancelOrder(ctx context.Context, cr Credentials, a CancelArgs) error {
+	_, err := c.postSigned(ctx, cr, "/api/v5/trade/cancel-order", a)
+	return err
+}
+
+// CancelAllAfter arms (timeOut 10..120 s) or disarms (0) OKX's dead-man
+// switch: if it is not renewed within timeOut, OKX cancels every open order
+// of the account.
+func (c *RESTClient) CancelAllAfter(ctx context.Context, cr Credentials, timeOut int) error {
+	_, err := c.postSigned(ctx, cr, "/api/v5/trade/cancel-all-after", map[string]string{"timeOut": fmt.Sprint(timeOut)})
+	return err
+}
+
+// PendingOrders lists open orders (GET /api/v5/trade/orders-pending), all
+// pages.
+func (c *RESTClient) PendingOrders(ctx context.Context, cr Credentials) ([]OrderUpdate, error) {
+	var all []OrderUpdate
+	after := ""
+	for page := 0; page < 100; page++ {
+		q := url.Values{"limit": {"100"}}
+		if after != "" {
+			q.Set("after", after)
+		}
+		data, err := c.getSigned(ctx, cr, "/api/v5/trade/orders-pending", q)
+		if err != nil {
+			return nil, err
+		}
+		var out []OrderUpdate
+		if err := json.Unmarshal(data, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out...)
+		if len(out) < 100 {
+			return all, nil
+		}
+		after = out[len(out)-1].OrdID
+	}
+	return all, nil
+}
+
+// Fill is one transaction from the fills endpoints. Sizes are OKX units.
+type Fill struct {
+	InstID   string `json:"instId"`
+	InstType string `json:"instType"`
+	TradeID  string `json:"tradeId"`
+	OrdID    string `json:"ordId"`
+	ClOrdID  string `json:"clOrdId"`
+	BillID   string `json:"billId"`
+	Side     string `json:"side"`
+	FillPx   string `json:"fillPx"`
+	FillSz   string `json:"fillSz"`
+	ExecType string `json:"execType"` // T taker, M maker
+	Ts       string `json:"ts"`
+}
+
+// Fills lists transactions of the last 3 days (GET /api/v5/trade/fills),
+// newest first, all pages since the given time.
+func (c *RESTClient) Fills(ctx context.Context, cr Credentials, since time.Time) ([]Fill, error) {
+	var all []Fill
+	after := ""
+	for page := 0; page < 100; page++ {
+		q := url.Values{"limit": {"100"}, "begin": {fmt.Sprint(since.UnixMilli())}}
+		if after != "" {
+			q.Set("after", after)
+		}
+		data, err := c.getSigned(ctx, cr, "/api/v5/trade/fills", q)
+		if err != nil {
+			return nil, err
+		}
+		var out []Fill
+		if err := json.Unmarshal(data, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out...)
+		if len(out) < 100 {
+			return all, nil
+		}
+		after = out[len(out)-1].BillID
+	}
+	return all, nil
 }
