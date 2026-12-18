@@ -41,7 +41,7 @@ func TestMetrics(t *testing.T) {
 		"go_goroutines",
 	} {
 		if !strings.Contains(m, want) {
-			t.Errorf("metrics missing %q", want)
+			t.Errorf("metrics missing %q in:\n%s", want, grepLines(m, "stage_seconds_count"))
 		}
 	}
 
@@ -60,4 +60,14 @@ func TestMetrics(t *testing.T) {
 			t.Errorf("alert rules use %s, which the bridge does not export", name)
 		}
 	}
+}
+
+func grepLines(s, sub string) string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, sub) {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
 }

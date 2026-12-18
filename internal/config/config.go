@@ -43,12 +43,17 @@ type Config struct {
 
 // HAConfig selects how this node learns whether it is the active node.
 type HAConfig struct {
-	// Mode "static": the role below, changed by an operator through the
-	// admin API. ("jetstream" lease election arrives in milestone 7.)
+	// Mode "lease": nodes elect one active node through a JetStream KV
+	// lease, journal every order event and fail over automatically (needs
+	// storage.jetstream_urls). Mode "static": the role below, changed by an
+	// operator through the admin API; no journal (dev / single node).
 	Mode string `json:"mode"`
-	// Role at start: "active" (listens for the Hub, trades) or "standby"
-	// (warm: OKX feeds and order links up, no FIX listener, never trades).
+	// Role at start in static mode: "active" or "standby". Ignored in lease
+	// mode (every node starts standby and the lease decides).
 	Role string `json:"role"`
+	// LeaseTTL in lease mode (default 3s): failover takes about one TTL; an
+	// active node that cannot renew fences itself after TTL/2.
+	LeaseTTL Duration `json:"lease_ttl"`
 }
 
 // LiveTest caps trading when a non-production bridge talks to a LIVE OKX
@@ -173,6 +178,13 @@ type AdminConfig struct {
 type StorageConfig struct {
 	PostgresDSNRef string   `json:"postgres_dsn_ref"`
 	JetStreamURLs  []string `json:"jetstream_urls"`
+	// JournalPrefix names the journal stream, FIX store and lease bucket
+	// (default "okxbridge-<environment>"). Nodes of one deployment share it.
+	JournalPrefix string `json:"journal_prefix"`
+	// JournalReplicas: JetStream replicas (default 3; 1 only for dev).
+	JournalReplicas int `json:"journal_replicas"`
+	// JournalMaxAge: retention (default 72h; replayed on every failover).
+	JournalMaxAge Duration `json:"journal_max_age"`
 }
 
 // Duration is a time.Duration that unmarshals from strings like "250ms".
@@ -260,6 +272,18 @@ func (c *Config) applyDefaults() {
 	if c.HA.Role == "" {
 		c.HA.Role = "active"
 	}
+	if c.HA.LeaseTTL.Duration == 0 {
+		c.HA.LeaseTTL.Duration = 3 * time.Second
+	}
+	if c.Storage.JournalPrefix == "" {
+		c.Storage.JournalPrefix = "okxbridge-" + c.Environment
+	}
+	if c.Storage.JournalReplicas == 0 {
+		c.Storage.JournalReplicas = 3
+	}
+	if c.Storage.JournalMaxAge.Duration == 0 {
+		c.Storage.JournalMaxAge.Duration = 72 * time.Hour
+	}
 	if c.Orders.ReconcileEvery.Duration == 0 {
 		c.Orders.ReconcileEvery.Duration = 5 * time.Minute
 	}
@@ -300,8 +324,17 @@ func (c *Config) Validate() error {
 	if c.NodeID == "" {
 		add("node_id is required")
 	}
-	if c.HA.Mode != "static" {
-		add("ha.mode must be static (jetstream arrives with the journal), got %q", c.HA.Mode)
+	switch c.HA.Mode {
+	case "static":
+	case "lease":
+		if len(c.Storage.JetStreamURLs) == 0 {
+			add("ha.mode lease needs storage.jetstream_urls")
+		}
+		if c.HA.LeaseTTL.Duration < time.Second || c.HA.LeaseTTL.Duration > 30*time.Second {
+			add("ha.lease_ttl must be between 1s and 30s")
+		}
+	default:
+		add("ha.mode must be lease or static, got %q", c.HA.Mode)
 	}
 	if c.HA.Role != "active" && c.HA.Role != "standby" {
 		add("ha.role must be active or standby, got %q", c.HA.Role)
@@ -321,6 +354,12 @@ func (c *Config) Validate() error {
 		}
 		if c.OKX.Demo {
 			add("okx.demo must be false in production")
+		}
+		if c.HA.Mode != "lease" {
+			add("ha.mode must be lease in production (journal + automatic failover)")
+		}
+		if c.Storage.JournalReplicas < 3 {
+			add("storage.journal_replicas must be at least 3 in production")
 		}
 	}
 	if c.Environment != EnvProduction && !c.OKX.Demo {

@@ -1,5 +1,50 @@
 # Operations
 
+## Production layout (lease mode)
+
+- **Bridge nodes:** two (DR: a third), same config except `node_id` and
+  `orders.clordid_prefix` (unique per node). `ha.mode: lease`
+  (`configs/bridge.lease.example.json`).
+- **NATS JetStream:** a 3-node cluster holding the journal (R3 stream), the
+  shared FIX message store and the leader lease. Run the servers with
+  `jetstream { sync_interval: always }` so an acknowledged write is on disk on
+  a majority. The bridge needs no other shared state.
+- **PostgreSQL:** queryable copy of the journal (orders, reports, fills
+  unique per OKX tradeId), written by the active node moments after the
+  journal. Not on the order path: if it is down, trading continues and the
+  copy catches up (`okxbridge_journal_projection_lag`).
+
+### What happens on failover (lease mode)
+
+1. The active node renews a JetStream KV lease every TTL/6 (default TTL 3 s).
+   If it cannot renew for TTL/2 it **fences itself**: nothing more goes to
+   OKX, Logons are refused, the FIX ports close.
+2. When the lease expires, a standby takes it (about one TTL after the old
+   node's last renewal) and:
+   - replays the journal to rebuild every order;
+   - opens the FIX ports with the sessions' sequence numbers restored from
+     JetStream, but refuses Logons for now;
+   - resends any report the journal holds that never reached the FIX store;
+   - reconciles with OKX (fills missed while no node was listening are
+     reported once, PossResend=Y);
+   - then accepts Logons. The Hub reconnects through its host list.
+3. The Hub must re-send its MarketDataRequests after Logon (as it does
+   after any reconnect). Quote-session sequence numbers jump forward and the
+   gap is filled; nothing is resent there.
+
+Planned switchover: `POST /api/ha/demote` on the active node (refused while
+orders work unless `?force=1`). It releases the lease and stays out for
+3 TTLs; a standby takes over. `POST /api/ha/promote` is refused in lease mode.
+
+Journal unavailable (no JetStream majority): new orders, cancels and amends
+are rejected with "journal unavailable"; OKX events are still applied and
+reported; the node fences itself within TTL/2 because it cannot renew.
+
+## Static mode (dev, single node)
+
+`ha.mode: static` has no journal and no automatic failover. The sections
+below on promote / demote apply to it.
+
 ## Nodes: active and standby
 
 Run two nodes (DR: a third) with the same config except `node_id`,
@@ -17,7 +62,7 @@ Run two nodes (DR: a third) with the same config except `node_id`,
 
 `GET /api/ha` shows the role, since when, and whether orders are fenced.
 
-### Planned switchover (static HA, this release)
+### Planned switchover (static mode)
 
 1. On the active node: `GET /api/orders/open`. Cancel working orders from the
    Hub, or `POST /api/orders/cancel-all`.
@@ -69,3 +114,5 @@ checks that every metric they use is exported.
 | `okxbridge_cancel_all_after_armed{account}`, `…_renewals_total` | dead-man switch |
 | `okxbridge_reconciliation_*` | last success, unknown open orders |
 | `okxbridge_marketdata_total{event}` | books in, published, stale pulls, crossed |
+| `okxbridge_journal_enabled`, `okxbridge_orders_total{event="journal_errors"}` | write-ahead journal |
+| `okxbridge_journal_projection_lag` | journal entries not yet in Postgres |

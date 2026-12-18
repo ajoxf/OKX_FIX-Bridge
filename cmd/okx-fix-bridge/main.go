@@ -139,8 +139,8 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		// Ready = active node with at least one OKX feed up. A standby is
 		// healthy but not ready (it must not receive Hub traffic).
-		if !br.Active() {
-			http.Error(w, "standby", http.StatusServiceUnavailable)
+		if !br.Ready() {
+			http.Error(w, "standby (or taking over)", http.StatusServiceUnavailable)
 			return
 		}
 		for _, up := range br.FeedStatus() {
@@ -173,7 +173,7 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 	})
 	mux.Handle("GET /metrics", br.MetricsHandler())
 	mux.HandleFunc("GET /api/ha", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{"role": br.HA.Role(), "since": br.HA.Since().UTC(), "fenced": br.Orders.Fenced()})
+		writeJSON(w, map[string]any{"mode": br.HA.Mode(), "role": br.HA.Role(), "since": br.HA.Since().UTC(), "fenced": br.Orders.Fenced(), "accepting_logons": br.Ready()})
 	})
 	// Manual switchover (static HA). Promote the standby only after the
 	// active node has been demoted or is dead: static mode cannot stop two
@@ -181,6 +181,10 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 	// (cancel them first; otherwise OKX's Cancel All After cancels them once
 	// renewals stop).
 	mux.HandleFunc("POST /api/ha/promote", func(w http.ResponseWriter, _ *http.Request) {
+		if br.HA.Mode() == "lease" {
+			http.Error(w, "promotion is automatic in lease mode: demote the active node instead", http.StatusConflict)
+			return
+		}
 		changed := br.HA.Set(ha.Active)
 		slog.Warn("admin promote", "changed", changed)
 		writeJSON(w, map[string]any{"role": br.HA.Role(), "changed": changed})

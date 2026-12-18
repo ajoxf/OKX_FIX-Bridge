@@ -66,6 +66,8 @@ type app struct {
 	sessions  map[quickfix.SessionID]*sessionInfo
 	router    *quickfix.MessageRouter
 
+	acceptLogon func() bool
+
 	mu     sync.Mutex
 	status map[quickfix.SessionID]*SessionStatus
 	now    func() time.Time
@@ -113,6 +115,10 @@ func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.M
 	s, ok := a.sessions[id]
 	if !ok {
 		return quickfix.RejectLogon{Text: "unknown session"}
+	}
+	if a.acceptLogon != nil && !a.acceptLogon() {
+		a.log.Warn("fix logon refused: node is still taking over", "session", id.String())
+		return quickfix.RejectLogon{Text: "LP not ready, retry"}
 	}
 	got, _ := msg.Body.GetString(tagPassword)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(s.password)) != 1 {

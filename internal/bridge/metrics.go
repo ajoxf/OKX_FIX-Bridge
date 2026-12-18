@@ -70,10 +70,12 @@ var (
 	descOpen     = prometheus.NewDesc(ns+"_orders_open", "Orders working at OKX.", nil, nil)
 	descHeadroom = prometheus.NewDesc(ns+"_rate_limit_headroom", "Requests left in each OKX rate-limit bucket (kind|account|instId; A|account for the account limit).", []string{"bucket"}, nil)
 	descMD       = prometheus.NewDesc(ns+"_marketdata_total", "Market data events.", []string{"event"}, nil)
+	descProjLag  = prometheus.NewDesc(ns+"_journal_projection_lag", "Journal entries not yet copied to Postgres (active node).", nil, nil)
+	descJournal  = prometheus.NewDesc(ns+"_journal_enabled", "1 when the JetStream journal is in use (lease mode).", nil, nil)
 )
 
 func (c snapshotCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD} {
+	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal} {
 		ch <- d
 	}
 }
@@ -100,7 +102,7 @@ func (c snapshotCollector) Collect(ch chan<- prometheus.Metric) {
 	st := b.Orders.Stats()
 	for ev, v := range map[string]uint64{"received": st.Received, "sent": st.Sent, "filled": st.Filled, "canceled": st.Canceled,
 		"replaced": st.Replaced, "rejected": st.Rejected, "cancel_rejected": st.CancelRejects, "lookups": st.Lookups,
-		"unexplained": st.Unexplained, "rate_limited": st.RateLimited} {
+		"unexplained": st.Unexplained, "rate_limited": st.RateLimited, "journal_errors": st.JournalErrors} {
 		counter(descOrders, v, ev)
 	}
 	for r, v := range st.RejectsBy {
@@ -110,6 +112,12 @@ func (c snapshotCollector) Collect(ch chan<- prometheus.Metric) {
 	for k, v := range b.Orders.Headroom() {
 		gauge(descHeadroom, v, k)
 	}
+	gauge(descJournal, b2f(b.journal != nil))
+	lag := 0.0
+	if b.pg != nil {
+		lag = float64(b.pg.Lag())
+	}
+	gauge(descProjLag, lag)
 	md := b.MarketData.Stats()
 	for ev, v := range map[string]uint64{"books_in": md.BooksIn, "duplicates": md.Duplicates, "crossed": md.Crossed,
 		"published": md.Published, "stale_pulls": md.StalePulls} {

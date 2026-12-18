@@ -62,16 +62,27 @@ Done:
   Prometheus `/metrics` (stage latency histograms, rejects by class,
   rate-limit headroom, CAA, reconciliation) and `deploy/prometheus/alerts.yml`
   (docs/OPERATIONS.md).
+- Milestone 7a: write-ahead journal on JetStream (`internal/journal`, R3,
+  majority-acked; Hub decisions, OKX events and every report journaled
+  before acting/sending); lease elector (`ha.Lease`, JetStream KV, fencing at
+  TTL/2); shared FIX store on JetStream (`internal/fixstore`; Trade/DropCopy
+  full, Quote checkpointed + PersistMessages=N); promotion = replay → FIX
+  open with Logons refused → resend undelivered reports → reconcile →
+  accept Logons; PossDup resends ignored; Postgres copy fed from the journal
+  (`internal/pgstore`, fills unique per tradeId, built-in migration runner on
+  goose-format files); failover and split-brain end-to-end tests with an
+  embedded 3-node JetStream cluster (`internal/journal/jstest`).
 
-Still open: Postgres schema and migrations; durable order state (journal); run market data against the real
+Still open: run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
 ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol).
 
-Next: milestone 7 (JetStream journal, lease election + fencing replacing the
-static elector, failover with replay and FIX seqnum restore, sub-account
-sharding, pre-trade risk engine and kill switches).
+Next: milestone 7b (sub-account sharding, pre-trade risk engine, kill
+switches). Agreed: client identity for per-client limits is tag 115
+OnBehalfOfCompID; a kill switch blocks new orders AND cancels working orders
+in its scope.
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the
@@ -83,7 +94,19 @@ Decisions taken (change if you disagree):
   implements the same `ha.Elector` interface.
 - Metric names use the `okxbridge_` prefix; the registry is per process.
 - `google.golang.org/protobuf` (Prometheus dependency) is pinned to its
-  GitHub mirror like the `golang.org/x` modules.
+  GitHub mirror like the `golang.org/x` modules; so are
+  `go.uber.org/automaxprocs`, `gopkg.in/yaml.v3` and `gopkg.in/check.v1`
+  (pulled in by nats-server and pgx).
+- Milestone 7 is split in two PRs (7a journal + failover, 7b sharding +
+  risk), agreed with the business.
+- The journal (JetStream, majority ack) is the synchronous write before any
+  FIX send; Postgres is fed from it (agreed; DEVIATIONS #26).
+- Migrations use goose's file format with a small built-in runner (goose's
+  dependencies were not reachable from the build environment).
+- Journal replay reads the whole retention window (72 h) on every
+  promotion; snapshots are a milestone 8 item if replay time grows.
+- Tests that need Postgres read `OKXBRIDGE_TEST_PG_DSN` and skip without it;
+  CI runs a Postgres service.
 
 ## Build brief
 

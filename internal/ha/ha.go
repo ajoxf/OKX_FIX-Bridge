@@ -6,11 +6,10 @@
 // listen on the FIX ports, so the Hub's host list fails over to the active
 // node, and it never sends to OKX.
 //
-// This milestone ships a Static elector: the role comes from config and an
-// operator moves it (admin API promote / demote). It cannot stop two nodes
-// being promoted by mistake. The JetStream KV lease elector (milestone 7)
-// implements the same interface and fences a node the moment it loses the
-// lease.
+// Two electors: Static (role from config, moved by an operator; cannot
+// prevent two active nodes) and Lease (a JetStream KV lease: one holder at a
+// time, automatic promotion, and the holder fences itself before the lease
+// can expire when it cannot renew).
 package ha
 
 import (
@@ -36,6 +35,13 @@ type Elector interface {
 	Changes() <-chan Role
 	// Run blocks until ctx ends (lease renewal for real electors).
 	Run(ctx context.Context)
+	// Since is when the current role started.
+	Since() time.Time
+	// Set is an operator request. Standby steps down; Active is honoured
+	// only by electors that allow manual promotion. It reports a change.
+	Set(Role) bool
+	// Mode names the elector ("static" or "lease").
+	Mode() string
 }
 
 // Static is an operator-driven elector.
@@ -70,6 +76,9 @@ func (s *Static) Since() time.Time {
 
 // Changes implements Elector.
 func (s *Static) Changes() <-chan Role { return s.changes }
+
+// Mode implements Elector.
+func (s *Static) Mode() string { return "static" }
 
 // Run implements Elector (nothing to renew).
 func (s *Static) Run(ctx context.Context) { <-ctx.Done() }
