@@ -50,7 +50,11 @@ type env struct {
 	cfg  *config.Config
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T) *env { t.Helper(); return setupWith(t, nil) }
+
+// setupWith starts okx-fake and a bridge; mod may change the config. When
+// the node starts active, hub-sim logs on and order links are awaited.
+func setupWith(t *testing.T, mod func(*config.Config)) *env {
 	t.Helper()
 	fake := okxfake.New()
 	fake.SetBook("BTC-USDT", []okxfake.Level{{"50000", "1.5"}, {"49999.9", "2"}}, []okxfake.Level{{"50000.1", "0.75"}})
@@ -74,6 +78,9 @@ func setup(t *testing.T) *env {
 	cfg.MarketData.StaleAfter.Duration = 400 * time.Millisecond
 	cfg.MarketData.Throttle.Duration = 50 * time.Millisecond
 	cfg.Orders.LookupWindow.Duration = 1500 * time.Millisecond
+	if mod != nil {
+		mod(cfg)
+	}
 
 	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
 	ep := &okx.Endpoints{REST: srv.URL, WSPublic: wsBase + "/ws/v5/public", WSPrivate: wsBase + "/ws/v5/private", Simulated: true}
@@ -83,7 +90,38 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(br.Stop)
+	e := &env{fake: fake, br: br, cfg: cfg}
+	waitLinks(t, br)
+	if cfg.HA.Role != "active" {
+		return e
+	}
+	e.hub = startHub(t, cfg)
+	return e
+}
 
+func waitLinks(t *testing.T, br *Bridge) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ready := true
+		for _, rt := range br.OrderLinksReady() {
+			if rt[0] != rt[1] {
+				ready = false
+			}
+		}
+		if ready {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("order links not ready: %v", br.OrderLinksReady())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// startHub connects hub-sim's quote, trade and drop copy sessions.
+func startHub(t *testing.T, cfg *config.Config) *hubsim.Client {
+	t.Helper()
 	q, _ := cfg.Session(config.RoleQuote)
 	tr, _ := cfg.Session(config.RoleTrade)
 	dc, _ := cfg.Session(config.RoleDropCopy)
@@ -99,24 +137,7 @@ func setup(t *testing.T) *env {
 	if err := hub.WaitLogon(10*time.Second, "quote", "trade", "dropcopy"); err != nil {
 		t.Fatal(err)
 	}
-	// Wait for every OKX order link to log in.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		ready := true
-		for _, rt := range br.OrderLinksReady() {
-			if rt[0] != rt[1] {
-				ready = false
-			}
-		}
-		if ready {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("order links not ready: %v", br.OrderLinksReady())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return &env{fake: fake, br: br, hub: hub, cfg: cfg}
+	return hub
 }
 
 // waitQuote reads quotes until match returns true or the timeout passes.

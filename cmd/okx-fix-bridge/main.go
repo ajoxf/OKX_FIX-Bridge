@@ -23,6 +23,7 @@ import (
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/bridge"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
@@ -136,7 +137,12 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		// Ready = at least one OKX feed up. Later: journal leader + order links.
+		// Ready = active node with at least one OKX feed up. A standby is
+		// healthy but not ready (it must not receive Hub traffic).
+		if !br.Active() {
+			http.Error(w, "standby", http.StatusServiceUnavailable)
+			return
+		}
 		for _, up := range br.FeedStatus() {
 			if up {
 				_, _ = w.Write([]byte("ready\n"))
@@ -146,7 +152,7 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 		http.Error(w, "no okx feed connected", http.StatusServiceUnavailable)
 	})
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, br.FIX.Status())
+		writeJSON(w, br.Sessions())
 	})
 	mux.HandleFunc("GET /api/marketdata", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"feeds": br.FeedStatus(), "stats": br.MarketData.Stats()})
@@ -164,6 +170,29 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 		n := br.Orders.CancelAll("cancel-all from the admin console")
 		slog.Warn("admin cancel-all", "orders", n)
 		writeJSON(w, map[string]int{"cancels_sent": n})
+	})
+	mux.Handle("GET /metrics", br.MetricsHandler())
+	mux.HandleFunc("GET /api/ha", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"role": br.HA.Role(), "since": br.HA.Since().UTC(), "fenced": br.Orders.Fenced()})
+	})
+	// Manual switchover (static HA). Promote the standby only after the
+	// active node has been demoted or is dead: static mode cannot stop two
+	// active nodes. Demote refuses while orders are working unless forced
+	// (cancel them first; otherwise OKX's Cancel All After cancels them once
+	// renewals stop).
+	mux.HandleFunc("POST /api/ha/promote", func(w http.ResponseWriter, _ *http.Request) {
+		changed := br.HA.Set(ha.Active)
+		slog.Warn("admin promote", "changed", changed)
+		writeJSON(w, map[string]any{"role": br.HA.Role(), "changed": changed})
+	})
+	mux.HandleFunc("POST /api/ha/demote", func(w http.ResponseWriter, r *http.Request) {
+		if n := br.Orders.Stats().Open; n > 0 && r.URL.Query().Get("force") != "1" {
+			http.Error(w, fmt.Sprintf("%d orders working at OKX; cancel them first or add ?force=1", n), http.StatusConflict)
+			return
+		}
+		changed := br.HA.Set(ha.Standby)
+		slog.Warn("admin demote", "changed", changed)
+		writeJSON(w, map[string]any{"role": br.HA.Role(), "changed": changed})
 	})
 	return mux
 }

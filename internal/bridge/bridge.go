@@ -14,6 +14,7 @@ import (
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/fixserver"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/instruments"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/marketdata"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
@@ -79,7 +80,7 @@ type Options struct {
 
 // Bridge is a running instance.
 type Bridge struct {
-	FIX         *fixserver.Server
+	HA          *ha.Static
 	MarketData  *marketdata.Engine
 	Instruments *instruments.Service
 	Feeds       []*okx.PublicWS
@@ -91,6 +92,11 @@ type Bridge struct {
 	creds    map[string]okx.Credentials
 	accounts []config.Account
 	recon    map[string]chan struct{} // reconciliation triggers by account
+	metrics  *metrics
+
+	newFIX func() (*fixserver.Server, error)
+	fixMu  sync.Mutex
+	fix    *fixserver.Server // nil while standby
 
 	cancel   context.CancelFunc
 	stopOnce sync.Once
@@ -129,6 +135,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	b := &Bridge{Instruments: inst, cancel: cancel, log: o.Logger, feedState: map[string]bool{}}
+	b.metrics = newMetrics(b)
 
 	quotes := &fixserver.QuoteHandler{Log: o.Logger}
 	eng := marketdata.New(marketdata.Config{
@@ -215,6 +222,10 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		o.Logger.Warn("LIVE TEST MODE: trading real funds on OKX with caps",
 			"max_order_notional", c.LiveTest.MaxOrderNotional.String(), "symbols", c.LiveTest.Symbols)
 	}
+	acctLimits := map[string]int{}
+	for _, a := range c.Accounts {
+		acctLimits[a.Name] = a.MaxOrdersPer2s
+	}
 	trades := &fixserver.TradeHandler{Log: o.Logger}
 	dropCopy := &fixserver.DropCopyHandler{Log: o.Logger}
 	lk := restLookup{rest: rest, creds: creds}
@@ -226,6 +237,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		PosMode: func(acct string) string { return posModes[acct] },
 		Lookup:  lk, RESTCancel: lk,
 		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
+		AccountLimit: acctLimits, Observe: b.metrics.observe,
 	})
 	trades.Orders = router
 	b.Orders, b.Trades, b.rest, b.creds = router, trades, rest, creds
@@ -252,17 +264,26 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		}
 	}
 
-	srv, err := fixserver.New(fixserver.Options{
-		Config: c, Secrets: o.Secrets, Logger: o.Logger,
-		Handlers: map[string]fixserver.Handler{config.RoleQuote: quotes, config.RoleTrade: trades,
-			config.RoleDropCopy: dropCopy},
-		MemoryStore: o.MemoryStore, NullLog: o.NullLog,
-	})
+	b.newFIX = func() (*fixserver.Server, error) {
+		return fixserver.New(fixserver.Options{
+			Config: c, Secrets: o.Secrets, Logger: o.Logger,
+			Handlers: map[string]fixserver.Handler{config.RoleQuote: quotes, config.RoleTrade: trades,
+				config.RoleDropCopy: dropCopy},
+			MemoryStore: o.MemoryStore, NullLog: o.NullLog,
+		})
+	}
+	// Build once now so configuration errors fail the start on every node.
+	if _, err := fixserver.BuildSettings(c); err != nil {
+		cancel()
+		return nil, err
+	}
+	elector, err := ha.NewStatic(ha.Role(c.HA.Role))
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	b.FIX = srv
+	b.HA = elector
+	router.SetFenced(elector.Role() != ha.Active)
 
 	for _, f := range b.Feeds {
 		b.goRun(func() { f.Run(runCtx) })
@@ -288,11 +309,97 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		b.goRun(func() { b.reconcileLoop(runCtx, a.Name, c.Orders.ReconcileEvery.Duration) })
 	}
 
-	if err := srv.Start(); err != nil {
-		b.Stop()
-		return nil, fmt.Errorf("start fix acceptor: %w", err)
+	if elector.Role() == ha.Active {
+		if err := b.startFIX(); err != nil {
+			b.Stop()
+			return nil, err
+		}
+	} else {
+		o.Logger.Warn("STANDBY: FIX ports closed, orders fenced; OKX feeds and order links kept warm")
 	}
+	b.goRun(func() { elector.Run(runCtx) })
+	b.goRun(func() { b.haLoop(runCtx) })
 	return b, nil
+}
+
+func (b *Bridge) startFIX() error {
+	b.fixMu.Lock()
+	defer b.fixMu.Unlock()
+	if b.fix != nil {
+		return nil
+	}
+	srv, err := b.newFIX()
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(); err != nil {
+		return fmt.Errorf("start fix acceptor: %w", err)
+	}
+	b.fix = srv
+	return nil
+}
+
+func (b *Bridge) stopFIX() {
+	b.fixMu.Lock()
+	srv := b.fix
+	b.fix = nil
+	b.fixMu.Unlock()
+	if srv != nil {
+		srv.Stop()
+	}
+}
+
+// Sessions returns the FIX session status (empty while standby).
+func (b *Bridge) Sessions() []fixserver.SessionStatus {
+	b.fixMu.Lock()
+	defer b.fixMu.Unlock()
+	if b.fix == nil {
+		return []fixserver.SessionStatus{}
+	}
+	return b.fix.Status()
+}
+
+// Active reports whether this node is the active node.
+func (b *Bridge) Active() bool { return b.HA.Role() == ha.Active }
+
+// haLoop applies role changes.
+//
+// Becoming standby fences first (nothing more goes to OKX), then closes the
+// FIX ports so the Hub fails over. Working orders stay at OKX; Cancel All
+// After is no longer renewed by this node.
+//
+// Becoming active reconciles with OKX first, then unfences and opens the FIX
+// ports, so the Hub never reaches a node that does not know OKX's state.
+func (b *Bridge) haLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case r := <-b.HA.Changes():
+			switch r {
+			case ha.Standby:
+				b.Orders.SetFenced(true)
+				b.stopFIX()
+				b.log.Warn("node is STANDBY: orders fenced, FIX ports closed")
+			case ha.Active:
+				for _, a := range b.accounts {
+					if err := b.Reconcile(ctx, a.Name); err != nil {
+						b.log.Error("reconciliation before promotion failed; promoting anyway (alerts will show breaks)", "account", a.Name, "err", err)
+					}
+				}
+				if b.HA.Role() != ha.Active { // demoted again meanwhile
+					continue
+				}
+				b.Orders.SetFenced(false)
+				if err := b.startFIX(); err != nil {
+					b.log.Error("promotion failed: could not open FIX ports; staying fenced", "err", err)
+					b.Orders.SetFenced(true)
+					continue
+				}
+				b.log.Warn("node is ACTIVE: FIX ports open, orders enabled")
+			}
+		}
+	}
 }
 
 func (b *Bridge) goRun(f func()) {
@@ -332,12 +439,19 @@ func (b *Bridge) cancelAllAfterLoop(ctx context.Context, a config.Account, every
 	var last time.Time
 	armed, failing := false, false
 	for {
-		if b.Trades.Up() {
+		if b.Trades.Up() && b.Active() {
 			if !armed || failing || time.Since(last) >= every {
 				cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				err := b.rest.CancelAllAfter(cctx, b.creds[a.Name], a.CancelAllAfterS)
 				cancel()
 				last = time.Now()
+				if ctx.Err() == nil {
+					res := "ok"
+					if err != nil {
+						res = "error"
+					}
+					b.metrics.caa.WithLabelValues(a.Name, res).Inc()
+				}
 				switch {
 				case err != nil && ctx.Err() == nil:
 					if !failing {
@@ -350,12 +464,14 @@ func (b *Bridge) cancelAllAfterLoop(ctx context.Context, a config.Account, every
 						b.log.Info("cancel all after armed", "account", a.Name, "timeout_s", a.CancelAllAfterS)
 					}
 					armed, failing = true, false
+					b.metrics.caaArmed.WithLabelValues(a.Name).Set(1)
 				}
 			}
 		} else if armed {
 			b.log.Warn("trade session down: cancel all after no longer renewed; OKX cancels open orders after the timeout",
 				"account", a.Name, "timeout_s", a.CancelAllAfterS)
 			armed = false
+			b.metrics.caaArmed.WithLabelValues(a.Name).Set(0)
 		}
 		select {
 		case <-ctx.Done():
@@ -386,6 +502,9 @@ func (b *Bridge) reconcileLoop(ctx context.Context, account string, every time.D
 			case <-time.After(200 * time.Millisecond):
 			}
 		}
+		if !b.Active() {
+			continue // a standby has no orders and never talks to OKX's trade API
+		}
 		if err := b.Reconcile(ctx, account); err != nil && ctx.Err() == nil {
 			b.log.Error("reconciliation failed; will retry", "account", account, "err", err)
 		}
@@ -394,6 +513,19 @@ func (b *Bridge) reconcileLoop(ctx context.Context, account string, every time.D
 
 // Reconcile runs one reconciliation pass for an account.
 func (b *Bridge) Reconcile(ctx context.Context, account string) error {
+	err := b.reconcile(ctx, account)
+	if ctx.Err() == nil {
+		if err != nil {
+			b.metrics.recon.WithLabelValues(account, "error").Inc()
+		} else {
+			b.metrics.recon.WithLabelValues(account, "ok").Inc()
+			b.metrics.reconLast.WithLabelValues(account).SetToCurrentTime()
+		}
+	}
+	return err
+}
+
+func (b *Bridge) reconcile(ctx context.Context, account string) error {
 	cr, ok := b.creds[account]
 	if !ok {
 		return fmt.Errorf("unknown account %s", account)
@@ -417,7 +549,7 @@ func (b *Bridge) Reconcile(ctx context.Context, account string) error {
 	if err != nil {
 		return fmt.Errorf("open orders: %w", err)
 	}
-	b.Orders.OnOpenOrders(account, open)
+	b.metrics.reconBreak.WithLabelValues(account).Set(float64(b.Orders.OnOpenOrders(account, open)))
 	fills, err := b.rest.Fills(rctx, cr, time.Now().Add(-72*time.Hour))
 	if err != nil {
 		return fmt.Errorf("fills: %w", err)
@@ -432,7 +564,7 @@ func (b *Bridge) Reconcile(ctx context.Context, account string) error {
 func (b *Bridge) Stop() { b.stopOnce.Do(b.stop) }
 
 func (b *Bridge) stop() {
-	if b.Orders != nil {
+	if b.Orders != nil && !b.Orders.Fenced() {
 		if n := b.Orders.Drain(); n > 0 {
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) && b.Orders.Stats().Open > 0 {
@@ -450,9 +582,7 @@ func (b *Bridge) stop() {
 			cancel()
 		}
 	}
-	if b.FIX != nil {
-		b.FIX.Stop()
-	}
+	b.stopFIX()
 	b.cancel()
 	done := make(chan struct{})
 	go func() { b.wg.Wait(); close(done) }()

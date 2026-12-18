@@ -8,9 +8,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/shopspring/decimal"
+	"golang.org/x/time/rate"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/instruments"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
@@ -45,7 +47,20 @@ type Deps struct {
 	Now         func() time.Time
 	// LiveTest, when set, caps orders on a LIVE OKX account used for testing.
 	LiveTest *LiveTestCap
+	// AccountLimit is max new orders + amends per 2 s per OKX account
+	// (config accounts[].max_orders_per_2s; OKX's ceiling is 1000).
+	AccountLimit map[string]int
+	// Observe, when set, records stage latencies: "fix_to_okx" (FIX order
+	// received to OKX request written) and "okx_ack" (written to OKX ack).
+	Observe func(stage string, d time.Duration)
 }
+
+// OKX request limits per instrument (shared by REST and WebSocket).
+const (
+	InstrumentOrdersPer2s  = 60
+	InstrumentAmendsPer2s  = 60
+	InstrumentCancelsPer2s = 60
+)
 
 // LiveTestCap limits a test bridge that trades real funds.
 type LiveTestCap struct {
@@ -119,6 +134,8 @@ type fillsEvent struct {
 // Stats for the console.
 type Stats struct {
 	Received, Rejected, Sent, Filled, Canceled, Replaced, CancelRejects, Lookups, Unexplained, Open uint64
+	RateLimited                                                                                     uint64
+	RejectsBy                                                                                       map[string]uint64 // by reason class (RejectClass)
 }
 
 // Router owns all order state. Create with New, start Run.
@@ -136,6 +153,13 @@ type Router struct {
 	possResend  bool
 	draining    bool
 	stats       Stats
+	limits      map[string]*rate.Limiter
+	cancelQueue []string // bridge cancels waiting for rate-limit headroom
+
+	// fenced: this node is not the active node. Nothing is sent to OKX and
+	// every Hub request is refused. Atomic so fencing takes effect at once,
+	// even with events queued.
+	fenced atomic.Bool
 }
 
 // New creates a router.
@@ -168,7 +192,8 @@ func New(cfg Config, d Deps) *Router {
 		d.Log = slog.Default()
 	}
 	return &Router{cfg: cfg, d: d, ev: make(chan event, cfg.QueueSize),
-		byOKX: map[string]*order{}, byHub: map[string]*order{}, reqs: map[string]*order{}, unexplained: map[string]time.Time{}}
+		byOKX: map[string]*order{}, byHub: map[string]*order{}, reqs: map[string]*order{}, unexplained: map[string]time.Time{},
+		limits: map[string]*rate.Limiter{}}
 }
 
 // ---- entry points (any goroutine) ----
@@ -274,6 +299,10 @@ func (r *Router) Stats() Stats {
 	var s Stats
 	r.do(func() {
 		s = r.stats
+		s.RejectsBy = make(map[string]uint64, len(r.stats.RejectsBy))
+		for k, v := range r.stats.RejectsBy {
+			s.RejectsBy[k] = v
+		}
 		for _, o := range r.byOKX {
 			if !o.final {
 				s.Open++
@@ -352,6 +381,22 @@ func (r *Router) CancelAll(reason string) int {
 	return n
 }
 
+// SetFenced fences (standby) or unfences (active) the router.
+func (r *Router) SetFenced(f bool) {
+	if r.fenced.Swap(f) != f {
+		if f {
+			r.d.Log.Warn("order router fenced: this node is standby; nothing is sent to OKX")
+		} else {
+			r.d.Log.Info("order router active")
+		}
+	}
+}
+
+// Fenced reports whether the router is fenced.
+func (r *Router) Fenced() bool { return r.fenced.Load() }
+
+const fencedText = "bridge node is standby; not sent to OKX"
+
 // Run processes events until ctx ends.
 func (r *Router) Run(ctx context.Context) {
 	t := time.NewTicker(50 * time.Millisecond)
@@ -402,8 +447,36 @@ func (r *Router) handle(ctx context.Context, e event) {
 func hubKey(session, clOrdID string) string { return session + "|" + clOrdID }
 
 func (r *Router) reject(n NewOrder, format string, a ...any) {
+	text := fmt.Sprintf(format, a...)
+	r.countReject(text)
+	r.d.Reporter.Report(r.rejectReport(n, text))
+}
+
+func (r *Router) countReject(text string) {
 	r.stats.Rejected++
-	r.d.Reporter.Report(r.rejectReport(n, fmt.Sprintf(format, a...)))
+	if r.stats.RejectsBy == nil {
+		r.stats.RejectsBy = map[string]uint64{}
+	}
+	r.stats.RejectsBy[RejectClass(text)]++
+}
+
+// RejectClass maps a reject text to a small, fixed set of classes (metric
+// label values).
+func RejectClass(text string) string {
+	for _, c := range []struct{ match, class string }{
+		{"rate limit", "rate_limit"}, {"standby", "standby"}, {"shutting down", "draining"},
+		{"queue full", "queue_full"}, {"no fresh OKX price", "stale_price"}, {"collar", "price_collar"},
+		{"from the OKX mid", "price_collar"}, {"exceeds the limit", "max_qty"}, {"live test", "live_test"},
+		{"duplicate", "duplicate_clordid"}, {"unknown symbol", "unknown_symbol"}, {"trading disabled", "trading_disabled"},
+		{"not live", "instrument_not_live"}, {"no record of the order", "lost_at_okx"}, {"link not available", "no_order_link"},
+		{"tick size", "price_off_tick"}, {"lot size", "size_off_lot"}, {"minimum", "size_below_min"},
+		{"OKX", "okx"},
+	} {
+		if strings.Contains(text, c.match) {
+			return c.class
+		}
+	}
+	return "other"
 }
 
 func (r *Router) rejectReport(n NewOrder, text string) ExecReport {
@@ -456,6 +529,10 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decim
 
 func (r *Router) onNew(n NewOrder) {
 	r.stats.Received++
+	if r.fenced.Load() {
+		r.reject(n, "%s", fencedText)
+		return
+	}
 	if r.draining {
 		r.reject(n, "bridge shutting down; order not sent")
 		return
@@ -475,6 +552,10 @@ func (r *Router) onNew(n NewOrder) {
 	}
 	if !ent.Config.Trading {
 		r.reject(n, "trading disabled for %s", n.Symbol)
+		return
+	}
+	if ent.Spec.State != "live" {
+		r.reject(n, "OKX instrument %s is %s, not live", ent.Config.InstID, ent.Spec.State)
 		return
 	}
 	var side okx.Side
@@ -510,6 +591,11 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "no OKX account %s configured", ent.Config.Account)
 		return
 	}
+	if text, ok := r.takeLimit('o', ent.Config.Account, ent.Config.InstID); !ok {
+		r.stats.RateLimited++
+		r.reject(n, "%s; order not sent", text)
+		return
+	}
 	okxID := r.d.IDs.Next()
 	args, err := okx.BuildOrderArgs(okx.OrderInput{
 		Spec: ent.Spec, TdMode: ent.Config.TdMode, PosMode: r.d.PosMode(ent.Config.Account),
@@ -530,10 +616,16 @@ func (r *Router) onNew(n NewOrder) {
 	r.byOKX[okxID] = o
 	r.byHub[key] = o
 
-	err = gw.PlaceOrder(okxID, args, now.Add(r.cfg.ExpTime))
+	err = okx.ErrNotReady
+	if !r.fenced.Load() { // fencing wins even mid-request
+		err = gw.PlaceOrder(okxID, args, now.Add(r.cfg.ExpTime))
+	}
 	switch {
 	case err == nil:
 		r.stats.Sent++
+		if r.d.Observe != nil && !n.Received.IsZero() {
+			r.d.Observe("fix_to_okx", r.d.Now().Sub(n.Received))
+		}
 	case errors.Is(err, okx.ErrSendUncertain):
 		// May have reached OKX: resolve by lookup, never resend.
 		r.stats.Sent++
@@ -560,6 +652,57 @@ func quoteCcy(instID string) string {
 		return parts[1]
 	}
 	return ""
+}
+
+// ---- rate limits ----
+
+// limiter returns the bucket for key, creating it with n per 2 s.
+func (r *Router) limiter(key string, n int) *rate.Limiter {
+	l, ok := r.limits[key]
+	if !ok {
+		l = okx.WindowLimiter(n, 2*time.Second)
+		r.limits[key] = l
+	}
+	return l
+}
+
+// takeLimit spends one request of kind 'o' (new order), 'a' (amend) or 'c'
+// (cancel) against OKX's per-instrument limit and, for new orders and
+// amends, the account limit. Over the limit the request is refused, never
+// queued (back-pressure).
+func (r *Router) takeLimit(kind byte, account, instID string) (string, bool) {
+	per := map[byte]int{'o': InstrumentOrdersPer2s, 'a': InstrumentAmendsPer2s, 'c': InstrumentCancelsPer2s}[kind]
+	inst := r.limiter(string(kind)+"|"+account+"|"+instID, per)
+	var acct *rate.Limiter
+	if kind != 'c' {
+		if n := r.d.AccountLimit[account]; n > 0 {
+			acct = r.limiter("A|"+account, n)
+		}
+	}
+	now := r.d.Now()
+	if inst.TokensAt(now) < 1 {
+		return fmt.Sprintf("rate limit: %d requests per 2 s for %s reached", per, instID), false
+	}
+	if acct != nil && acct.TokensAt(now) < 1 {
+		return fmt.Sprintf("rate limit: %d orders per 2 s for OKX account %s reached", r.d.AccountLimit[account], account), false
+	}
+	inst.AllowN(now, 1)
+	if acct != nil {
+		acct.AllowN(now, 1)
+	}
+	return "", true
+}
+
+// Headroom returns the remaining requests in each rate-limit bucket.
+func (r *Router) Headroom() map[string]float64 {
+	out := map[string]float64{}
+	r.do(func() {
+		now := r.d.Now()
+		for k, l := range r.limits {
+			out[k] = l.TokensAt(now)
+		}
+	})
+	return out
 }
 
 // ---- cancel / replace / status ----
@@ -626,6 +769,9 @@ func statusText(s byte) string {
 
 func (r *Router) onCancel(ctx context.Context, c CancelRequest) {
 	o, reason, text := r.findForAmend(c.Session, c.ClOrdID, c.OrigClOrdID)
+	if text == "" && r.fenced.Load() {
+		reason, text = CxlOther, fencedText
+	}
 	if text != "" {
 		r.cxlReject(c.Session, c.OnBehalfOf, c.Account, c.ClOrdID, c.OrigClOrdID, o, RespToCancel, reason, text)
 		return
@@ -639,6 +785,20 @@ func (r *Router) onCancel(ctx context.Context, c CancelRequest) {
 // sendCancel sends cancel-order for o over WS, or REST when no link is
 // ready. The cancel is confirmed only by OKX's orders push (state canceled).
 func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
+	if r.fenced.Load() {
+		return false
+	}
+	if text, ok := r.takeLimit('c', o.ent.Config.Account, o.ent.Config.InstID); !ok {
+		r.stats.RateLimited++
+		if p.kind == 'x' {
+			// Bridge cancels (kill switch, shutdown) must all go out: queue
+			// and send as headroom returns.
+			r.cancelQueue = append(r.cancelQueue, o.okxID+"\x00"+p.clOrdID)
+			return true
+		}
+		r.cxlReject(o.in.Session, o.in.OnBehalfOf, o.in.Account, p.clOrdID, o.in.ClOrdID, o, RespToCancel, CxlOther, text+"; cancel not sent")
+		return false
+	}
 	p.id = r.nextReqID()
 	p.deadline = r.d.Now().Add(r.cfg.PendingTimeout)
 	o.pend = p
@@ -688,6 +848,9 @@ func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
 
 func (r *Router) onReplace(q ReplaceRequest) {
 	o, reason, text := r.findForAmend(q.Session, q.ClOrdID, q.OrigClOrdID)
+	if text == "" && r.fenced.Load() {
+		reason, text = CxlOther, fencedText
+	}
 	fail := func(reason int, text string) {
 		r.cxlReject(q.Session, q.OnBehalfOf, q.Account, q.ClOrdID, q.OrigClOrdID, o, RespToReplace, reason, text)
 	}
@@ -748,6 +911,11 @@ func (r *Router) onReplace(q ReplaceRequest) {
 	}
 	if args.NewSz == "" && args.NewPx == "" {
 		fail(CxlOther, "nothing to amend: quantity and price are unchanged")
+		return
+	}
+	if text, ok := r.takeLimit('a', ent.Config.Account, ent.Config.InstID); !ok {
+		r.stats.RateLimited++
+		fail(CxlOther, text+"; amend not sent")
 		return
 	}
 	gw := r.d.Gateways[ent.Config.Account]
@@ -827,6 +995,9 @@ func (r *Router) onResponse(resp okx.OpResponse) {
 			return
 		}
 		o.acked = true
+		if r.d.Observe != nil {
+			r.d.Observe("okx_ack", r.d.Now().Sub(o.sentAt))
+		}
 		if ok {
 			if res.OrdID != "" {
 				o.ordID = res.OrdID
@@ -1027,7 +1198,7 @@ func (r *Router) finishRejected(o *order, text string) {
 		return
 	}
 	o.status = StatusRejected
-	r.stats.Rejected++
+	r.countReject(text)
 	rep := r.report(o, ExecRejected, StatusRejected, "R-"+o.okxID, text)
 	rep.LeavesQty = "0"
 	r.d.Reporter.Report(rep)
@@ -1097,6 +1268,15 @@ func (r *Router) onFills(fe fillsEvent) {
 // ---- timers: lost acknowledgements and unconfirmed cancels/amends ----
 
 func (r *Router) checkTimers(ctx context.Context) {
+	if q := r.cancelQueue; len(q) > 0 {
+		r.cancelQueue = nil
+		for _, item := range q {
+			id, reason, _ := strings.Cut(item, "\x00")
+			if o, ok := r.byOKX[id]; ok && !o.final && o.pend == nil {
+				r.sendCancel(ctx, o, &pending{kind: 'x', clOrdID: reason})
+			}
+		}
+	}
 	now := r.d.Now()
 	for _, o := range r.byOKX {
 		if o.final || o.lookupBusy || now.Before(o.nextLookup) {

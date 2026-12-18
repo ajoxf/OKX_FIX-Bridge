@@ -3,6 +3,7 @@ package fixserver
 import (
 	"log/slog"
 	"sync/atomic"
+	"time"
 
 	"github.com/quickfixgo/quickfix"
 	"github.com/shopspring/decimal"
@@ -106,7 +107,7 @@ func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.Sessi
 		return quickfix.UnsupportedMessageType()
 	}
 
-	n := orders.NewOrder{Session: id.String()}
+	n := orders.NewOrder{Session: id.String(), Received: time.Now()}
 	var err quickfix.MessageRejectError
 	if n.ClOrdID, err = msg.Body.GetString(tagClOrdID); err != nil {
 		return err

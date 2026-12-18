@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"golang.org/x/time/rate"
 )
 
 // PublicWSConfig configures one public WebSocket feed.
@@ -59,9 +60,10 @@ type PublicWS struct {
 	// OnState is called when the connection goes up or down.
 	OnState func(feed string, up bool)
 
-	mu   sync.Mutex
-	subs map[string]bool
-	conn *websocket.Conn
+	mu     sync.Mutex
+	subs   map[string]bool
+	conn   *websocket.Conn
+	subLim *rate.Limiter // per connection
 }
 
 // NewPublicWS creates a feed. Set OnBook/OnState before calling Run.
@@ -120,6 +122,12 @@ func (w *PublicWS) Unsubscribe(instIDs ...string) error {
 }
 
 func (w *PublicWS) send(conn *websocket.Conn, op string, ids []string) error {
+	w.mu.Lock()
+	lim := w.subLim
+	w.mu.Unlock()
+	if lim != nil && !lim.Allow() {
+		return ErrSubscribeRate
+	}
 	req := opReq{Op: op}
 	for _, id := range ids {
 		req.Args = append(req.Args, subArg{Channel: w.cfg.Channel, InstID: id})
@@ -167,12 +175,16 @@ func (w *PublicWS) Run(ctx context.Context) {
 }
 
 func (w *PublicWS) session(ctx context.Context) error {
+	if err := waitConnect(ctx); err != nil {
+		return err
+	}
 	conn, _, err := w.cfg.Dialer.DialContext(ctx, w.cfg.URL, w.cfg.Header)
 	if err != nil {
 		return err
 	}
 	w.mu.Lock()
 	w.conn = conn
+	w.subLim = newSubscribeLimiter()
 	ids := make([]string, 0, len(w.subs))
 	for id := range w.subs {
 		ids = append(ids, id)

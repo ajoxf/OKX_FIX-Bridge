@@ -94,7 +94,7 @@ func TestOrderIOCPartialThenCanceled(t *testing.T) {
 func TestOrderIOCNoLiquidity(t *testing.T) {
 	e := tradeEnv(t)
 	xs := send(t, e, hubsim.Order{ClOrdID: "o3", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "1", Price: "50000"})
-	if execTypes(xs) != "04" || xs[1].CumQty != "0" || !strings.Contains(xs[1].Text, "no liquidity") {
+	if execTypes(xs) != "04" || xs[1].CumQty != "0" || !strings.Contains(xs[1].Text, "IOC order: unfilled part cancelled") {
 		t.Fatalf("got %+v", xs)
 	}
 }

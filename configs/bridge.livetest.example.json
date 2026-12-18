@@ -23,6 +23,7 @@
   ],
   "market_data": { "channel": "books5", "depth": 5, "throttle": "100ms", "stale_after": "2s", "feeds_per_shard": 2 },
   "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "LT", "queue_size": 1000, "reconcile_every": "5m" },
+  "ha": { "mode": "static", "role": "active" },
   "secrets": { "provider": "env" },
   "admin": { "listen": "127.0.0.1:8081" },
   "storage": { "postgres_dsn_ref": "db/bridge", "jetstream_urls": [] },

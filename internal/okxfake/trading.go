@@ -356,7 +356,7 @@ func (s *Server) match(o *fakeOrder) {
 		s.push(u)
 	}
 	if rem.IsPositive() && (ordType == okx.OrdIOC || ordType == okx.OrdMarket) {
-		s.finish(o, "canceled", "17", "")
+		s.finish(o, "canceled", "14", "")
 	}
 }
 
