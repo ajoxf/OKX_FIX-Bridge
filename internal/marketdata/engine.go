@@ -1,0 +1,332 @@
+// Package marketdata turns OKX order books into Hub quotes.
+//
+// Two independent OKX feeds (A and B) push the same books; the engine keeps
+// whichever update is newest (by OKX seqId, else timestamp) and drops the
+// rest, so one feed dropping causes no gap. Snapshots go to the Hub at most
+// once per throttle interval per symbol, latest value wins (never a growing
+// queue). If no fresh update arrives within StaleAfter, the price is pulled:
+// the Hub gets an empty book until data is fresh again.
+package marketdata
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/instruments"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
+)
+
+// Entry is one side's price level in Hub units.
+type Entry struct {
+	Px  string // formatted to the OKX tick
+	Qty string // Hub quantity (base units / lot multiplier)
+}
+
+// Snapshot is what the Hub receives for one symbol.
+type Snapshot struct {
+	HubSymbol string
+	Bids      []Entry // best first
+	Asks      []Entry
+	Stale     bool // true: price pulled, Bids/Asks empty
+	SourceTs  time.Time
+}
+
+// Subscription identifies a Hub market data request.
+type Subscription struct {
+	Session   string // FIX session ID string
+	MDReqID   string
+	HubSymbol string
+	Depth     int
+}
+
+// Sink receives snapshots for a subscription (the FIX quote session).
+type Sink interface {
+	Publish(sub Subscription, snap Snapshot)
+}
+
+// Errors returned by Subscribe.
+var (
+	ErrUnknownSymbol = errors.New("unknown symbol")
+	ErrDisabled      = errors.New("market data disabled for symbol")
+	ErrDuplicateReq  = errors.New("duplicate MDReqID")
+)
+
+// Config for the engine.
+type Config struct {
+	Depth      int           // max levels per side (1..5)
+	Throttle   time.Duration // min interval between snapshots per symbol
+	StaleAfter time.Duration // pull price after this much silence
+}
+
+type symState struct {
+	inst     string
+	lastSeq  int64
+	lastTs   time.Time
+	lastRecv time.Time
+	book     okx.Book
+	have     bool
+	dirty    bool
+	stalePub bool                    // last thing published was a stale (empty) book
+	subs     map[string]Subscription // key: session|MDReqID
+}
+
+// Engine is safe for concurrent use.
+type Engine struct {
+	cfg  Config
+	inst *instruments.Service
+	sink Sink
+	log  *slog.Logger
+	now  func() time.Time
+
+	// OnSubscribe / OnUnsubscribe are called when a symbol gains its first or
+	// loses its last Hub subscriber (wired to the OKX feeds).
+	OnSubscribe   func(instIDs ...string)
+	OnUnsubscribe func(instIDs ...string)
+
+	mu    sync.Mutex
+	syms  map[string]*symState // by Hub symbol
+	byIns map[string]*symState // by instId
+	stats Stats
+}
+
+// Stats are counters for the console and metrics.
+type Stats struct {
+	BooksIn    uint64
+	Duplicates uint64
+	Crossed    uint64
+	Published  uint64
+	StalePulls uint64
+}
+
+// New creates an engine.
+func New(cfg Config, inst *instruments.Service, sink Sink, log *slog.Logger) *Engine {
+	if log == nil {
+		log = slog.Default()
+	}
+	if cfg.Depth < 1 || cfg.Depth > 5 {
+		cfg.Depth = 5
+	}
+	return &Engine{cfg: cfg, inst: inst, sink: sink, log: log, now: time.Now,
+		syms: map[string]*symState{}, byIns: map[string]*symState{}}
+}
+
+func subKey(s Subscription) string { return s.Session + "|" + s.MDReqID + "|" + s.HubSymbol }
+
+// Subscribe registers a Hub request. The first subscriber of a symbol starts
+// its OKX feed. The current snapshot (or a stale/empty book) is sent at once.
+func (e *Engine) Subscribe(sub Subscription) error {
+	ent, ok := e.inst.ByHub(sub.HubSymbol)
+	if !ok {
+		return ErrUnknownSymbol
+	}
+	if !ent.Config.MarketData {
+		return ErrDisabled
+	}
+	if sub.Depth <= 0 || sub.Depth > e.cfg.Depth {
+		sub.Depth = e.cfg.Depth
+	}
+	e.mu.Lock()
+	for _, st := range e.syms {
+		if _, dup := st.subs[subKey(sub)]; dup {
+			e.mu.Unlock()
+			return ErrDuplicateReq
+		}
+	}
+	st, ok := e.syms[sub.HubSymbol]
+	first := !ok
+	if first {
+		st = &symState{inst: ent.Config.InstID, subs: map[string]Subscription{}}
+		e.syms[sub.HubSymbol] = st
+		e.byIns[ent.Config.InstID] = st
+	}
+	st.subs[subKey(sub)] = sub
+	snap := e.snapshotLocked(sub.HubSymbol, st, ent, e.now())
+	e.mu.Unlock()
+
+	if first && e.OnSubscribe != nil {
+		e.OnSubscribe(ent.Config.InstID)
+	}
+	e.sink.Publish(sub, trim(snap, sub.Depth))
+	return nil
+}
+
+// Unsubscribe removes every symbol of a Hub request (session + MDReqID).
+// The last unsubscribe of a symbol stops its OKX feed.
+func (e *Engine) Unsubscribe(session, mdReqID string) bool {
+	e.mu.Lock()
+	var stop []string
+	found := false
+	for sym, st := range e.syms {
+		for k, s := range st.subs {
+			if s.Session == session && s.MDReqID == mdReqID {
+				found = true
+				delete(st.subs, k)
+			}
+		}
+		if len(st.subs) == 0 {
+			stop = append(stop, st.inst)
+			delete(e.syms, sym)
+			delete(e.byIns, st.inst)
+		}
+	}
+	e.mu.Unlock()
+	if len(stop) > 0 && e.OnUnsubscribe != nil {
+		e.OnUnsubscribe(stop...)
+	}
+	return found
+}
+
+// DropSession removes every subscription of a FIX session (on logout).
+func (e *Engine) DropSession(session string) {
+	e.mu.Lock()
+	var ids []string
+	for _, st := range e.syms {
+		for _, s := range st.subs {
+			if s.Session == session {
+				ids = append(ids, s.MDReqID)
+			}
+		}
+	}
+	e.mu.Unlock()
+	for _, id := range ids {
+		e.Unsubscribe(session, id)
+	}
+}
+
+// OnBook ingests a book from feed A or B. Safe to call from WS goroutines.
+func (e *Engine) OnBook(feed string, b okx.Book) {
+	now := e.now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stats.BooksIn++
+	st, ok := e.byIns[b.InstID]
+	if !ok {
+		return
+	}
+	// Arbitration across feeds A and B: keep only strictly newer data. The
+	// exchange timestamp orders updates; seqId breaks ties within the same
+	// millisecond. Anything older or equal is the other feed's duplicate.
+	switch {
+	case b.Ts.Before(st.lastTs):
+		e.stats.Duplicates++
+		return
+	case b.Ts.Equal(st.lastTs) && (b.SeqID == 0 || b.SeqID <= st.lastSeq):
+		e.stats.Duplicates++
+		return
+	}
+	if b.Crossed() {
+		e.stats.Crossed++
+		e.log.Warn("crossed book from okx ignored", "inst", b.InstID, "feed", feed)
+		return
+	}
+	st.lastSeq, st.lastTs = b.SeqID, b.Ts
+	st.book, st.have, st.dirty, st.lastRecv = b, true, true, now
+}
+
+// Run publishes snapshots on the throttle tick until ctx ends.
+func (e *Engine) Run(ctx context.Context) {
+	tick := e.cfg.Throttle
+	if tick <= 0 {
+		tick = 100 * time.Millisecond
+	}
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			e.flush()
+		}
+	}
+}
+
+type pub struct {
+	sub  Subscription
+	snap Snapshot
+}
+
+// flush publishes every dirty symbol and pulls stale ones.
+func (e *Engine) flush() {
+	now := e.now()
+	var out []pub
+	e.mu.Lock()
+	for sym, st := range e.syms {
+		ent, ok := e.inst.ByHub(sym)
+		if !ok {
+			continue
+		}
+		stale := !st.have || now.Sub(st.lastRecv) > e.cfg.StaleAfter
+		switch {
+		case stale && !st.stalePub:
+			e.stats.StalePulls++
+			e.log.Warn("price pulled: okx feed stale", "symbol", sym, "inst", st.inst, "silence", now.Sub(st.lastRecv).String())
+		case stale, !st.dirty:
+			continue
+		}
+		snap := e.snapshotLocked(sym, st, ent, now)
+		for _, s := range st.subs {
+			out = append(out, pub{s, trim(snap, s.Depth)})
+		}
+		e.stats.Published++
+	}
+	e.mu.Unlock()
+	for _, p := range out {
+		e.sink.Publish(p.sub, p.snap)
+	}
+}
+
+// snapshotLocked builds the Hub view of a symbol and updates publish flags.
+func (e *Engine) snapshotLocked(sym string, st *symState, ent instruments.Entry, now time.Time) Snapshot {
+	stale := !st.have || now.Sub(st.lastRecv) > e.cfg.StaleAfter
+	st.stalePub = stale
+	st.dirty = false
+	if stale {
+		return Snapshot{HubSymbol: sym, Stale: true}
+	}
+	conv := func(ls []okx.Level) []Entry {
+		n := len(ls)
+		if n > e.cfg.Depth {
+			n = e.cfg.Depth
+		}
+		out := make([]Entry, 0, n)
+		for _, l := range ls[:n] {
+			base := ent.Spec.SzToBase(l.Sz)
+			qty := base.Div(ent.Config.LotMultiplier)
+			out = append(out, Entry{Px: formatPx(ent.Spec, l.Px), Qty: qty.String()})
+		}
+		return out
+	}
+	return Snapshot{HubSymbol: sym, Bids: conv(st.book.Bids), Asks: conv(st.book.Asks), SourceTs: st.book.Ts}
+}
+
+func formatPx(sp okx.InstrumentSpec, px decimal.Decimal) string {
+	if s, err := sp.CheckPrice(px); err == nil {
+		return s
+	}
+	return px.String()
+}
+
+func trim(s Snapshot, depth int) Snapshot {
+	if depth > 0 {
+		if len(s.Bids) > depth {
+			s.Bids = s.Bids[:depth]
+		}
+		if len(s.Asks) > depth {
+			s.Asks = s.Asks[:depth]
+		}
+	}
+	return s
+}
+
+// Stats returns a copy of the counters.
+func (e *Engine) Stats() Stats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stats
+}

@@ -23,15 +23,25 @@ scope and rules.
 
 ## Status
 
-Done (milestones 1–2, first part): config + validation, secrets interface
-(env provider for dev/UAT), OKX signing / endpoints / instrument parsing and
-exact size conversion / clOrdId / order-type mapping / cancel reasons, FIX
-acceptor with Quote, Trade and DropCopy sessions and password logon (passwords
-masked in logs), hub-sim, admin status API.
+Done:
+- Milestones 1–2 (first part): config + validation, secrets interface (env
+  provider for dev/UAT), OKX signing / endpoints / instrument parsing and exact
+  size conversion / clOrdId / order-type mapping / cancel reasons, FIX acceptor
+  with Quote, Trade and DropCopy sessions and password logon (passwords masked
+  in logs), hub-sim, admin status API.
+- Milestone 3 (market data), tested against `okx-fake`: instrument cache
+  (REST, hourly refresh, keeps last good), dual OKX public WS feeds (books5 /
+  bbo-tbt, ping/pong, reconnect + resubscribe), market data engine
+  (arbitration, base-unit conversion, 100 ms latest-value-wins throttle, stale
+  pull), Quote session V/W/Y, `internal/bridge` wiring, `cmd/okx-fake`.
 
-Still open from milestones 1–2: Postgres schema and migrations; instrument
-loader calling OKX demo (needs network access to OKX); Heartbeat / TestRequest /
-ResendRequest / sequence conformance against the oneZero spec; TLS test.
+Still open: Postgres schema and migrations; run market data against the real
+OKX demo (needs network access to OKX); Heartbeat / TestRequest /
+ResendRequest / sequence conformance against the oneZero spec; TLS test;
+sharding symbols across WS connections for 500 symbols (currently every feed
+carries every symbol).
+
+Next: milestone 4 (order routing on the Trade session).
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the

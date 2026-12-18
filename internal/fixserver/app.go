@@ -37,11 +37,22 @@ type Handler interface {
 	Register(r *quickfix.MessageRouter, beginString string)
 }
 
+// LogoutObserver is implemented by handlers that keep per-session state.
+type LogoutObserver interface {
+	OnLogout(quickfix.SessionID)
+}
+
+// RoleAware is implemented by handlers that need to know session roles.
+type RoleAware interface {
+	SetRoleLookup(func(quickfix.SessionID) string)
+}
+
 // app implements quickfix.Application.
 type app struct {
-	log      *slog.Logger
-	sessions map[quickfix.SessionID]*sessionInfo
-	router   *quickfix.MessageRouter
+	log       *slog.Logger
+	observers []LogoutObserver
+	sessions  map[quickfix.SessionID]*sessionInfo
+	router    *quickfix.MessageRouter
 
 	mu     sync.Mutex
 	status map[quickfix.SessionID]*SessionStatus
@@ -68,6 +79,9 @@ func (a *app) OnLogon(id quickfix.SessionID) {
 func (a *app) OnLogout(id quickfix.SessionID) {
 	a.setLoggedOn(id, false)
 	a.log.Warn("fix session logged out", "session", id.String(), "role", a.role(id))
+	for _, o := range a.observers {
+		o.OnLogout(id)
+	}
 }
 
 func (a *app) ToAdmin(*quickfix.Message, quickfix.SessionID) {}

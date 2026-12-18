@@ -33,3 +33,33 @@ authoritative where it differs.
 | OrderCancelRequest F | private WS `cancel-order` | 8 Canceled or 9 |
 | OrderCancelReplaceRequest G | private WS `amend-order` | 8 Replaced or 9 |
 | OrderStatusRequest H | orders channel state, REST lookup fallback | 8 (150=I) |
+
+## Market data (implemented, milestone 3)
+
+MarketDataRequest (V) from the Hub, Quote session only:
+
+| Tag | Use |
+| --- | --- |
+| 262 MDReqID | Echoed on every W / Y. One request may list several symbols. |
+| 263 SubscriptionRequestType | `1` subscribe, `2` unsubscribe (all symbols of the MDReqID), `0` snapshot only (current cached book) |
+| 264 MarketDepth | Levels per side, capped at `market_data.depth` (max 5 for books5); 0 = cap |
+| 265 MDUpdateType | Only `0` (full refresh) supported; anything else is rejected |
+| 146 / 55 | Hub symbols, mapped to OKX instId via `instruments` config |
+
+MarketDataSnapshotFullRefresh (W) to the Hub:
+
+| Tag | Source |
+| --- | --- |
+| 262, 55 | Request ID, Hub symbol |
+| 268 NoMDEntries | Bids then offers, best first; `0` when the price is pulled |
+| 269 MDEntryType | `0` bid, `1` offer |
+| 270 MDEntryPx | OKX price, formatted to the OKX tick |
+| 271 MDEntrySize | OKX size → base units (× `ctVal` for SWAP/FUTURES) ÷ `lot_multiplier` |
+| 290 MDEntryPositionNo | 1 = best |
+
+MarketDataRequestReject (Y): 281 = `0` unknown symbol or market data disabled,
+`1` duplicate MDReqID for the same symbol, `4` unsupported subscription type,
+`7` unsupported update type; 58 carries the reason text.
+
+OKX side: channel `books5` (default) or `bbo-tbt` on `/ws/v5/public`, two
+independent connections (feeds A and B) carrying the same subscriptions.

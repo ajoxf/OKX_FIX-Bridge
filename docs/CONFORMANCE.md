@@ -15,8 +15,13 @@ real oneZero UAT Hub.
 
 ## Market data (milestone 3)
 
-- [ ] Subscribe / unsubscribe per symbol; unknown symbol rejected (35=Y)
-- [ ] Stale feed pulls the price within 2 s
+- [x] Subscribe / unsubscribe per symbol; unknown symbol rejected (35=Y) (end-to-end test vs okx-fake)
+- [x] Multi-symbol request under one MDReqID
+- [x] Stale feed pulls the price within `stale_after`, restored on fresh data (end-to-end test)
+- [x] Both OKX connections drop: feeds reconnect, resubscribe, quotes resume (end-to-end test)
+- [x] SWAP sizes converted from contracts to base units (end-to-end test)
+- [ ] Same checks against real OKX demo (BTC-USDT spot) — needs a host that can reach OKX
+- [ ] Confirm with oneZero how a pulled price must be signalled (DEVIATIONS #5)
 
 ## Orders (milestones 4–5)
 
