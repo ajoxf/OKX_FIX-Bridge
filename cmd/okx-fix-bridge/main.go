@@ -46,6 +46,15 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	}
 	log = log.With("node", cfg.NodeID, "env", cfg.Environment)
 
+	if !cfg.OKX.Demo && cfg.Environment != config.EnvProduction {
+		// Live OKX account outside production: require an explicit, typed
+		// confirmation so a test box never trades real funds by accident.
+		if os.Getenv("BRIDGE_CONFIRM_LIVE_FUNDS") != "yes" {
+			return errors.New("config targets a LIVE OKX account (real funds); set BRIDGE_CONFIRM_LIVE_FUNDS=yes to start (see docs/LIVE_TESTING.md)")
+		}
+		log.Warn("LIVE OKX ACCOUNT: real funds at risk; live_test caps apply")
+	}
+
 	store, err := secretStore(cfg)
 	if err != nil {
 		return err
@@ -59,7 +68,7 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 			return errors.New("-okx-base is not allowed in production")
 		}
 		ws := "ws" + strings.TrimPrefix(okxBase, "http") // http->ws, https->wss
-		ep.REST, ep.WSPublic = okxBase, ws+"/ws/v5/public"
+		ep.REST, ep.WSPublic, ep.WSPrivate = okxBase, ws+"/ws/v5/public", ws+"/ws/v5/private"
 	}
 	log.Info("okx endpoints", "rest", ep.REST, "ws_public", ep.WSPublic, "demo", ep.Simulated)
 
@@ -141,6 +150,9 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 	})
 	mux.HandleFunc("GET /api/marketdata", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"feeds": br.FeedStatus(), "stats": br.MarketData.Stats()})
+	})
+	mux.HandleFunc("GET /api/orders", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"links": br.OrderLinksReady(), "stats": br.Orders.Stats()})
 	})
 	return mux
 }

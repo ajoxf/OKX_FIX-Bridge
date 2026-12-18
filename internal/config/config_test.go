@@ -66,3 +66,35 @@ func TestDerivativeCashModeRejected(t *testing.T) {
 		t.Fatalf("expected td_mode error, got %v", err)
 	}
 }
+
+func TestLiveAccountOutsideProductionNeedsLiveTest(t *testing.T) {
+	b := strings.Replace(string(loadExample(t)), `"demo": true`, `"demo": false`, 1)
+	if _, err := Parse([]byte(b)); err == nil || !strings.Contains(err.Error(), "live_test.enabled must be true") {
+		t.Fatalf("expected live_test guard, got %v", err)
+	}
+}
+
+func TestLiveTestExampleIsValid(t *testing.T) {
+	b, err := os.ReadFile("../../configs/bridge.livetest.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Parse(b)
+	if err != nil {
+		t.Fatalf("live-test example should be valid: %v", err)
+	}
+	if c.OKX.Demo || !c.LiveTest.Enabled || !c.LiveTest.MaxOrderNotional.IsPositive() {
+		t.Fatalf("unexpected live-test config: %+v", c.LiveTest)
+	}
+}
+
+func TestLiveTestNotAllowedInProduction(t *testing.T) {
+	b, err := os.ReadFile("../../configs/bridge.livetest.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.Replace(string(b), `"environment": "uat"`, `"environment": "production"`, 1)
+	if _, err := Parse([]byte(s)); err == nil || !strings.Contains(err.Error(), "must not be enabled in production") {
+		t.Fatalf("got %v", err)
+	}
+}

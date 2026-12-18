@@ -20,11 +20,14 @@ cancels.
 | OKX core | `internal/okx`: REST/WS signing, endpoints (port 443), instrument rules, exact size conversion (contracts via `ctVal`), tick checks, clOrdId generator, FIX→OKX order-type mapping, spot/margin request rules, cancel/reject reason text, public WS client (ping/pong, reconnect, resubscribe), book parsing |
 | Instruments | `internal/instruments`: OKX rules for every configured symbol, hourly refresh, last good copy kept on failure |
 | Market data | `internal/marketdata`: dual-feed arbitration, base-unit conversion, 100 ms latest-value-wins throttle, stale-price pull |
-| FIX acceptor | `internal/fixserver`: Quote / Trade / DropCopy sessions, constant-time Logon password check, passwords masked in logs; Quote session serves V → W / Y |
+| Orders | `internal/orders`: single-owner router (IOC / FOK / limit / post-only / market), price collar vs fresh OKX mid, max qty, duplicate ClOrdID, back-pressure, lost-ack lookup, idempotent fills; private WS order links with a link pool |
+| FIX acceptor | `internal/fixserver`: Quote / Trade / DropCopy sessions, constant-time Logon password check, passwords masked in logs; Quote: V → W / Y; Trade: D → 8 (115 echoed as 128) |
+| Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
-| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata` |
+| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders` |
 
-Next: order routing on the Trade session (milestone 4). See "Plan of work" in
+Next: cancel / amend / status, reconciliation, Cancel All After and drop copy
+(milestone 5). See "Plan of work" in
 `CLAUDE.md`.
 
 ## Run locally
@@ -40,11 +43,17 @@ make build
 export BRIDGE_SECRET_FIX_OKX_LIVE_Q=quote-pw
 export BRIDGE_SECRET_FIX_OKX_LIVE_T=trade-pw
 export BRIDGE_SECRET_FIX_OKX_DROPCOPY=dropcopy-pw
+export BRIDGE_SECRET_OKX_UAT_DEMO_API_KEY=fake-key        # okx-fake accepts these;
+export BRIDGE_SECRET_OKX_UAT_DEMO_SECRET_KEY=fake-secret  # use your OKX demo key
+export BRIDGE_SECRET_OKX_UAT_DEMO_PASSPHRASE=fake-pass    # against the real demo
 ./bin/okx-fix-bridge -config configs/bridge.example.json -okx-base http://127.0.0.1:18443
 
 # 3. a Hub-like client that subscribes and prints quotes
 HUBSIM_QUOTE_PASSWORD=quote-pw HUBSIM_TRADE_PASSWORD=trade-pw ./bin/hub-sim -symbols BTCUSD,BTCUSD.perp
 curl -s 127.0.0.1:8080/api/marketdata
+
+# 4. order checks through the bridge (passive orders; -fill adds a round trip)
+HUBSIM_QUOTE_PASSWORD=quote-pw HUBSIM_TRADE_PASSWORD=trade-pw ./bin/live-check -symbol BTCUSD -qty 0.001 -fill
 ```
 
 A secret reference such as `okx/sub-01` maps to `BRIDGE_SECRET_OKX_SUB_01`

@@ -37,6 +37,19 @@ type Config struct {
 	Secrets     SecretsConfig `json:"secrets"`
 	Admin       AdminConfig   `json:"admin"`
 	Storage     StorageConfig `json:"storage"`
+	LiveTest    LiveTest      `json:"live_test"`
+}
+
+// LiveTest caps trading when a non-production bridge talks to a LIVE OKX
+// account (real funds). Required whenever okx.demo is false outside
+// production, so a test setup can never trade large size by mistake.
+type LiveTest struct {
+	Enabled bool `json:"enabled"`
+	// MaxOrderNotional caps each order's value in the quote currency
+	// (e.g. 50 = 50 USDT), using the limit price or the OKX mid.
+	MaxOrderNotional decimal.Decimal `json:"max_order_notional"`
+	// Symbols are the only Hub symbols that may trade.
+	Symbols []string `json:"symbols"`
 }
 
 // FIXConfig describes the acceptor side facing the oneZero Hub.
@@ -124,6 +137,10 @@ type OrderSettings struct {
 	ExpTime      Duration `json:"exp_time"`      // OKX expTime offset
 	AckTimeout   Duration `json:"ack_timeout"`   // wait for WS ack before lookup
 	LookupWindow Duration `json:"lookup_window"` // max time to resolve an unknown order
+	// ClOrdIDPrefix is the 2-character OKX clOrdId prefix of this node
+	// (letter first). Every bridge node must use a different prefix.
+	ClOrdIDPrefix string `json:"clordid_prefix"`
+	QueueSize     int    `json:"queue_size"` // bounded order queue
 }
 
 // SecretsConfig selects the secret provider.
@@ -220,6 +237,9 @@ func (c *Config) applyDefaults() {
 	if c.Orders.AckTimeout.Duration == 0 {
 		c.Orders.AckTimeout.Duration = 500 * time.Millisecond
 	}
+	if c.Orders.QueueSize == 0 {
+		c.Orders.QueueSize = 10000
+	}
 	if c.Orders.LookupWindow.Duration == 0 {
 		c.Orders.LookupWindow.Duration = 5 * time.Second
 	}
@@ -272,6 +292,25 @@ func (c *Config) Validate() error {
 		}
 		if c.OKX.Demo {
 			add("okx.demo must be false in production")
+		}
+	}
+	if c.Environment != EnvProduction && !c.OKX.Demo {
+		if !c.LiveTest.Enabled {
+			add("okx.demo is false (LIVE funds) outside production: live_test.enabled must be true")
+		}
+	}
+	if c.LiveTest.Enabled {
+		if c.Environment == EnvProduction {
+			add("live_test must not be enabled in production")
+		}
+		if c.OKX.Demo {
+			add("live_test.enabled needs okx.demo false (it is for LIVE accounts)")
+		}
+		if !c.LiveTest.MaxOrderNotional.IsPositive() {
+			add("live_test.max_order_notional must be > 0")
+		}
+		if len(c.LiveTest.Symbols) == 0 {
+			add("live_test.symbols must list the symbols allowed to trade")
 		}
 	}
 	if c.FIX.TLS.Enabled && (c.FIX.TLS.CertFile == "" || c.FIX.TLS.KeyFile == "") {
@@ -366,6 +405,14 @@ func (c *Config) Validate() error {
 			add("instruments[%d].price_collar_pct must be > 0", i)
 		}
 	}
+	for _, sym := range c.LiveTest.Symbols {
+		if !symbols[sym] {
+			add("live_test.symbols: %q is not a configured instrument", sym)
+		}
+	}
+	if p := c.Orders.ClOrdIDPrefix; len(p) != 2 || !isAlnum(p) || !(p[0] >= 'A' && p[0] <= 'Z' || p[0] >= 'a' && p[0] <= 'z') {
+		add("orders.clordid_prefix must be 2 alphanumeric characters starting with a letter")
+	}
 	if c.MarketData.Channel != "books5" && c.MarketData.Channel != "bbo-tbt" {
 		add("market_data.channel must be books5 or bbo-tbt")
 	}
@@ -386,4 +433,13 @@ func (c *Config) Session(role string) (FIXSession, bool) {
 		}
 	}
 	return FIXSession{}, false
+}
+
+func isAlnum(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
 }

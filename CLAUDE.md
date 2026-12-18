@@ -35,13 +35,23 @@ Done:
   (arbitration, base-unit conversion, 100 ms latest-value-wins throttle, stale
   pull), Quote session V/W/Y, `internal/bridge` wiring, `cmd/okx-fake`.
 
-Still open: Postgres schema and migrations; run market data against the real
+- Milestone 4 (order routing), tested against `okx-fake`: private WS order
+  links (login, orders channel, order op, reconnect), link pool (never
+  resends after an uncertain write), signed REST order lookup and account
+  config (net mode required), single-owner order router (IOC/FOK/limit/
+  post-only/market, price collar vs fresh mid, max qty, duplicate ClOrdID,
+  back-pressure, lost-ack lookup, idempotent fill accounting), Trade session
+  D → 8 with 115 → 128. Live-test mode for real OKX accounts (config guard,
+  typed confirmation, per-order value cap, symbol allow-list) and
+  `cmd/live-check` (docs/LIVE_TESTING.md).
+
+Still open: Postgres schema and migrations; durable order state (journal); run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
 ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol).
 
-Next: milestone 4 (order routing on the Trade session).
+Next: milestone 5 (cancel/amend/status, reconciliation, Cancel All After, drop copy).
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the

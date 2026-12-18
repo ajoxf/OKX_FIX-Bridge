@@ -330,3 +330,22 @@ func (e *Engine) Stats() Stats {
 	defer e.mu.Unlock()
 	return e.stats
 }
+
+// Mid returns the mid price of a symbol's current OKX book if it is fresh.
+// Orders use it for the price collar; no fresh price means no trading
+// (fail closed). Only symbols the Hub has subscribed to have a book.
+func (e *Engine) Mid(hubSymbol string) (decimal.Decimal, bool) {
+	now := e.now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.syms[hubSymbol]
+	if !ok || !st.have || now.Sub(st.lastRecv) > e.cfg.StaleAfter {
+		return decimal.Zero, false
+	}
+	bb, ok1 := st.book.BestBid()
+	ba, ok2 := st.book.BestAsk()
+	if !ok1 || !ok2 {
+		return decimal.Zero, false
+	}
+	return bb.Px.Add(ba.Px).Div(decimal.NewFromInt(2)), true
+}

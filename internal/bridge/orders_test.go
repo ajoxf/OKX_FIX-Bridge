@@ -1,0 +1,199 @@
+package bridge
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
+)
+
+// tradeEnv is an env with live market data for BTCUSD and BTCUSD.perp, so
+// orders pass the fresh-price check.
+func tradeEnv(t *testing.T) *env {
+	t.Helper()
+	e := setup(t)
+	if err := e.hub.SubscribeMD("quote", "md", "1", 5, "BTCUSD", "BTCUSD.perp"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sym := range []string{"BTCUSD", "BTCUSD.perp"} {
+		waitQuote(t, e.hub, 5*time.Second, "live "+sym, func(q hubsim.Quote) bool { return q.Symbol == sym && len(q.Bids) > 0 })
+	}
+	return e
+}
+
+// execsUntilFinal collects reports for clOrdID until OrdStatus 2, 4 or 8.
+func execsUntilFinal(t *testing.T, hub *hubsim.Client, clOrdID string) []hubsim.Exec {
+	t.Helper()
+	var got []hubsim.Exec
+	deadline := time.After(8 * time.Second)
+	for {
+		select {
+		case x := <-hub.Execs:
+			if x.ClOrdID != clOrdID {
+				continue
+			}
+			got = append(got, x)
+			if x.OrdStatus == "2" || x.OrdStatus == "4" || x.OrdStatus == "8" {
+				return got
+			}
+		case <-deadline:
+			t.Fatalf("no final report for %s; got %+v", clOrdID, got)
+		}
+	}
+}
+
+func execTypes(xs []hubsim.Exec) string {
+	var b strings.Builder
+	for _, x := range xs {
+		b.WriteString(x.ExecType)
+	}
+	return b.String()
+}
+
+func send(t *testing.T, e *env, o hubsim.Order) []hubsim.Exec {
+	t.Helper()
+	if o.Account == "" {
+		o.Account = "book1"
+	}
+	if err := e.hub.SendOrder("trade", o); err != nil {
+		t.Fatal(err)
+	}
+	return execsUntilFinal(t, e.hub, o.ClOrdID)
+}
+
+func TestOrderIOCFullFill(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o1", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.5", Price: "50000.1", OnBehalfOf: "B:42"})
+	if execTypes(xs) != "0F" {
+		t.Fatalf("exec types = %s: %+v", execTypes(xs), xs)
+	}
+	f := xs[1]
+	if f.OrdStatus != "2" || f.CumQty != "0.5" || f.LeavesQty != "0" || f.LastPx != "50000.1" || f.LastQty != "0.5" || f.DeliverTo != "B:42" {
+		t.Fatalf("fill = %+v", f)
+	}
+	if xs[0].OrderID == "" || xs[0].OrderID != f.OrderID {
+		t.Fatalf("OKX ordId not carried: %+v", xs)
+	}
+}
+
+func TestOrderIOCPartialThenCanceled(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o2", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "1", Price: "50000.1"})
+	if execTypes(xs) != "0F4" {
+		t.Fatalf("exec types = %s: %+v", execTypes(xs), xs)
+	}
+	if xs[1].LastQty != "0.75" || xs[1].OrdStatus != "1" || xs[1].LeavesQty != "0.25" {
+		t.Fatalf("partial = %+v", xs[1])
+	}
+	if c := xs[2]; c.CumQty != "0.75" || c.LeavesQty != "0" || !strings.Contains(c.Text, "IOC") {
+		t.Fatalf("cancel = %+v", c)
+	}
+}
+
+func TestOrderIOCNoLiquidity(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o3", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "1", Price: "50000"})
+	if execTypes(xs) != "04" || xs[1].CumQty != "0" || !strings.Contains(xs[1].Text, "no liquidity") {
+		t.Fatalf("got %+v", xs)
+	}
+}
+
+func TestOrderFOKKilled(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o4", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "4", Qty: "1", Price: "50000.1"})
+	if execTypes(xs) != "04" || xs[1].CumQty != "0" || !strings.Contains(xs[1].Text, "FOK") {
+		t.Fatalf("got %+v", xs)
+	}
+}
+
+func TestOrderGTCRests(t *testing.T) {
+	e := tradeEnv(t)
+	if err := e.hub.SendOrder("trade", hubsim.Order{ClOrdID: "o5", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", Qty: "1", Price: "49990"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case x := <-e.hub.Execs:
+		if x.ClOrdID != "o5" || x.ExecType != "0" || x.LeavesQty != "1" {
+			t.Fatalf("got %+v", x)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no New for resting order")
+	}
+	select {
+	case x := <-e.hub.Execs:
+		t.Fatalf("resting order got another report: %+v", x)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestOrderMarketSell(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o6", Symbol: "BTCUSD", Side: "2", OrdType: "1", Qty: "0.5"})
+	if execTypes(xs) != "0F" || xs[1].LastPx != "50000" || xs[1].CumQty != "0.5" {
+		t.Fatalf("got %+v", xs)
+	}
+}
+
+func TestOrderPerpContracts(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o7", Symbol: "BTCUSD.perp", Side: "1", OrdType: "2", TIF: "3", Qty: "0.02", Price: "50010.5"})
+	if execTypes(xs) != "0F" || xs[1].LastQty != "0.02" {
+		t.Fatalf("got %+v", xs)
+	}
+}
+
+func TestOrderOKXReject(t *testing.T) {
+	e := tradeEnv(t)
+	e.fake.RejectOrders("51008", "Order failed. Insufficient USDT balance in account")
+	xs := send(t, e, hubsim.Order{ClOrdID: "o8", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.5", Price: "50000.1"})
+	if execTypes(xs) != "8" || !strings.Contains(xs[0].Text, "51008") {
+		t.Fatalf("got %+v", xs)
+	}
+}
+
+func TestOrderLostIsRejectedAfterLookupWindow(t *testing.T) {
+	e := tradeEnv(t)
+	e.fake.LoseOrders(true)
+	start := time.Now()
+	xs := send(t, e, hubsim.Order{ClOrdID: "o9", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.5", Price: "50000.1"})
+	if execTypes(xs) != "8" || !strings.Contains(xs[0].Text, "no record") {
+		t.Fatalf("got %+v", xs)
+	}
+	if time.Since(start) < e.cfg.Orders.LookupWindow.Duration {
+		t.Fatalf("rejected before the lookup window ended")
+	}
+}
+
+func TestOrderAckLostButFillsPushed(t *testing.T) {
+	e := tradeEnv(t)
+	e.fake.DropAcks(true)
+	xs := send(t, e, hubsim.Order{ClOrdID: "o10", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.5", Price: "50000.1"})
+	if execTypes(xs) != "0F" || xs[1].CumQty != "0.5" {
+		t.Fatalf("got %+v", xs)
+	}
+}
+
+func TestOrderRejectsBeforeOKX(t *testing.T) {
+	e := tradeEnv(t)
+	cases := []struct {
+		o    hubsim.Order
+		want string
+	}{
+		{hubsim.Order{ClOrdID: "r1", Symbol: "ETHUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "1", Price: "3000"}, "no fresh OKX price"},
+		{hubsim.Order{ClOrdID: "r2", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "1", Price: "60000"}, "collar"},
+		{hubsim.Order{ClOrdID: "r3", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "50", Price: "50000.1"}, "exceeds the limit"},
+	}
+	for _, c := range cases {
+		xs := send(t, e, c.o)
+		if execTypes(xs) != "8" || !strings.Contains(xs[0].Text, c.want) {
+			t.Errorf("%s: got %+v", c.o.ClOrdID, xs)
+		}
+	}
+	// Duplicate of an accepted order's ClOrdID.
+	send(t, e, hubsim.Order{ClOrdID: "dup", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.1", Price: "50000.1"})
+	xs := send(t, e, hubsim.Order{ClOrdID: "dup", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.1", Price: "50000.1"})
+	if execTypes(xs) != "8" || !strings.Contains(xs[0].Text, "duplicate") {
+		t.Fatalf("duplicate: %+v", xs)
+	}
+}

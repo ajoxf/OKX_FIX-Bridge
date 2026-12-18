@@ -44,6 +44,14 @@ type Quote struct {
 	Text     string
 }
 
+// Exec is an ExecutionReport (8) received on the trade session.
+type Exec struct {
+	ClOrdID, OrderID, ExecID         string
+	ExecType, OrdStatus              string
+	CumQty, LeavesQty, AvgPx         string
+	LastPx, LastQty, Text, DeliverTo string
+}
+
 // Level is one quote entry.
 type Level struct{ Px, Qty string }
 
@@ -53,6 +61,7 @@ type Client struct {
 	app    *simApp
 	Events chan Event
 	Quotes chan Quote
+	Execs  chan Exec
 }
 
 type simApp struct {
@@ -60,6 +69,7 @@ type simApp struct {
 	byName map[string]quickfix.SessionID
 	events chan Event
 	quotes chan Quote
+	execs  chan Exec
 	log    *slog.Logger
 }
 
@@ -120,6 +130,18 @@ func (a *simApp) FromApp(m *quickfix.Message, id quickfix.SessionID) quickfix.Me
 			}
 		}
 		a.quote(q)
+	case "8":
+		var e Exec
+		get := func(tag quickfix.Tag) string { v, _ := m.Body.GetString(tag); return v }
+		e.ClOrdID, e.OrderID, e.ExecID = get(11), get(37), get(17)
+		e.ExecType, e.OrdStatus = get(150), get(39)
+		e.CumQty, e.LeavesQty, e.AvgPx = get(14), get(151), get(6)
+		e.LastPx, e.LastQty, e.Text = get(31), get(32), get(58)
+		e.DeliverTo, _ = m.Header.GetString(128)
+		select {
+		case a.execs <- e:
+		default:
+		}
 	case "Y":
 		q := Quote{Session: a.byID[id].Name, Rejected: true}
 		q.MDReqID, _ = m.Body.GetString(262)
@@ -154,7 +176,7 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 		g.Set(qcfg.DataDictionary, dataDictionary) // needed to parse repeating groups
 	}
 	app := &simApp{byID: map[quickfix.SessionID]Session{}, byName: map[string]quickfix.SessionID{},
-		events: make(chan Event, 64), quotes: make(chan Quote, 4096), log: log}
+		events: make(chan Event, 64), quotes: make(chan Quote, 4096), execs: make(chan Exec, 4096), log: log}
 	for _, s := range sessions {
 		ss := quickfix.NewSessionSettings()
 		ss.Set(qcfg.SenderCompID, s.SenderCompID)
@@ -175,7 +197,7 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 	if err := in.Start(); err != nil {
 		return nil, err
 	}
-	return &Client{init: in, app: app, Events: app.events, Quotes: app.quotes}, nil
+	return &Client{init: in, app: app, Events: app.events, Quotes: app.quotes, Execs: app.execs}, nil
 }
 
 // Stop disconnects all sessions.
@@ -231,5 +253,46 @@ func (c *Client) SubscribeMD(session, mdReqID, subType string, depth int, symbol
 		syms.Add().SetString(55, s)
 	}
 	m.Body.SetGroup(syms)
+	return quickfix.SendToTarget(m, id)
+}
+
+// Order describes a NewOrderSingle to send.
+type Order struct {
+	ClOrdID, Symbol     string
+	Side, OrdType, TIF  string // FIX codes, e.g. "1", "2", "3"
+	Qty, Price          string // Price empty for market orders
+	Account, OnBehalfOf string
+	ExecInst            string
+}
+
+// SendOrder sends a NewOrderSingle (D) on the named session.
+func (c *Client) SendOrder(session string, o Order) error {
+	id, ok := c.app.byName[session]
+	if !ok {
+		return fmt.Errorf("unknown session %q", session)
+	}
+	m := quickfix.NewMessage()
+	m.Header.SetString(35, "D")
+	if o.OnBehalfOf != "" {
+		m.Header.SetString(115, o.OnBehalfOf)
+	}
+	m.Body.SetString(11, o.ClOrdID)
+	m.Body.SetString(55, o.Symbol)
+	m.Body.SetString(54, o.Side)
+	m.Body.SetString(38, o.Qty)
+	m.Body.SetString(40, o.OrdType)
+	if o.Price != "" {
+		m.Body.SetString(44, o.Price)
+	}
+	if o.TIF != "" {
+		m.Body.SetString(59, o.TIF)
+	}
+	if o.Account != "" {
+		m.Body.SetString(1, o.Account)
+	}
+	if o.ExecInst != "" {
+		m.Body.SetString(18, o.ExecInst)
+	}
+	m.Body.SetString(60, time.Now().UTC().Format("20060102-15:04:05.000"))
 	return quickfix.SendToTarget(m, id)
 }

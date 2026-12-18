@@ -14,3 +14,7 @@ during conformance.
 | 6 | Snapshot-only request (263=0) | Returns the bridge's cached book; empty if the symbol was not already streaming | No synchronous OKX book fetch on the quote path | Confirm |
 | 7 | Incremental refresh (X) | Not supported; full refresh (W) only, max 10/s per symbol | Simpler, and matches books5 snapshots | Confirm |
 | 8 | Feed arbitration | Newest OKX book wins by exchange timestamp, seqId breaks ties within a millisecond | seqId equality across two OKX connections is not documented; to verify on OKX demo | Verify on demo |
+| 9 | Orders without a fresh OKX price | Rejected ("no fresh OKX price"); the Hub must be subscribed to the symbol's market data | Fail closed: no price collar is possible without a fresh mid | Confirm |
+| 10 | Fill learned only from a REST lookup (lost WS push) | Reported with LastPx = OKX fillPx, else avgPx | OKX lookup returns the last fill price, not each fill's | Confirm |
+| 11 | Reports while the Hub session is down | Logged, not yet resent | Reconciliation/resend is milestone 5 | Open |
+| 12 | Order state durability | In memory until the journal (milestone 7) | Staged delivery | Open |
