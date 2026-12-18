@@ -25,9 +25,14 @@ real oneZero UAT Hub.
 
 ## Orders (milestones 4–5)
 
-- [ ] IOC full fill, partial fill, no fill (Canceled with reason)
-- [ ] FOK fill / kill
-- [ ] GTC limit rest, cancel, amend
-- [ ] Rejects: size, price collar, balance, expired (expTime)
-- [ ] No ack from OKX → resolved by clOrdId lookup, never guessed
+- [x] IOC full fill, partial fill, no fill (Canceled with reason) (end-to-end vs okx-fake)
+- [x] FOK kill (end-to-end)
+- [x] GTC limit rests (end-to-end); cancel / amend are milestone 5
+- [x] Market order (end-to-end)
+- [x] SWAP: Hub base units ↔ OKX contracts (end-to-end)
+- [x] Rejects: size, price collar, no fresh price, duplicate ClOrdID, OKX sCode (end-to-end)
+- [x] Lost ack with pushed fills; lost order → Rejected after the lookup window; lookup errors never guessed (unit + end-to-end)
+- [x] Duplicate / out-of-order pushes from several links: LastQty always sums to CumQty (unit)
+- [ ] Same suite on OKX demo, then a LIVE test account (`cmd/live-check`, docs/LIVE_TESTING.md)
+- [ ] Rejects: expired (expTime) on real OKX
 - [ ] Drop copy mirrors every execution report

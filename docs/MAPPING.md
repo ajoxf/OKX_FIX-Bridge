@@ -24,6 +24,38 @@ authoritative where it differs.
 | 1 Market | any of 0,1,3,4 | – | `market` (spot cash: `tgtCcy=base_ccy`) |
 | other | other | – | rejected: unsupported |
 
+## Orders (implemented, milestone 4)
+
+NewOrderSingle (D), Trade session only:
+
+| Tag | Use |
+| --- | --- |
+| 115 OnBehalfOfCompID (header) | Echoed as DeliverToCompID (128) on every report |
+| 1 Account | Echoed |
+| 11 ClOrdID | Duplicate per session rejected |
+| 55 Symbol | Hub symbol → OKX instId |
+| 54 Side | 1 buy, 2 sell |
+| 38 OrderQty | × `lot_multiplier` = base units; ≤ `max_order_qty`; SWAP: ÷ `ctVal` = contracts (exact) |
+| 40 / 59 / 18 | → OKX `ordType` (table above) |
+| 44 Price | On the OKX tick or rejected; within `price_collar_pct` of the fresh OKX mid |
+
+OKX request (private WS `order` op): `instId`, `tdMode`, `clOrdId` (bridge
+generated, prefix per node), `side`, `ordType`, `sz`, `px`, `tgtCcy`/`ccy`
+(spot rules), `expTime` = now + `orders.exp_time`.
+
+ExecutionReport (8):
+
+| Tag | Source |
+| --- | --- |
+| 37 OrderID | OKX `ordId` (bridge clOrdId until OKX assigns one) |
+| 17 ExecID | `N-`/`C-`/`R-` + clOrdId for status events; `T-<clOrdId>-<tradeId>` for fills |
+| 150 / 39 | New 0/0, Trade F/1 or F/2, Canceled 4/4, Rejected 8/8 |
+| 14 CumQty | OKX `accFillSz` (and distinct fills) → Hub units; never decreases |
+| 151 LeavesQty | OrderQty − CumQty; 0 once final |
+| 6 AvgPx | OKX `avgPx` |
+| 31 / 32 LastPx / LastQty | OKX `fillPx`; LastQty = increase in CumQty, so LastQty values always sum to CumQty |
+| 58 Text | OKX `cancelSourceReason` / cancelSource text, or `OKX <sCode>: <sMsg>`, or the bridge's reject reason |
+
 ## Messages (planned)
 
 | Hub → bridge | Bridge → OKX | Bridge → Hub |

@@ -199,6 +199,9 @@ func TestClOrdIDGen(t *testing.T) {
 		}
 		seen[id] = true
 	}
+	if _, err := NewClOrdIDGen("1A", nil); err == nil {
+		t.Fatal("tag must start with a letter")
+	}
 	if _, err := NewClOrdIDGen("B-", nil); err == nil {
 		t.Fatal("expected bad tag error")
 	}

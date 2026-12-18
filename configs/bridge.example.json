@@ -24,7 +24,7 @@
     { "hub_symbol": "BTCUSD.perp", "inst_id": "BTC-USDT-SWAP", "inst_type": "SWAP", "td_mode": "cross", "account": "OKX-UAT", "lot_multiplier": "1", "price_collar_pct": "1.0", "max_order_qty": "5",  "max_net_position": "20",  "market_data": true, "trading": true }
   ],
   "market_data": { "channel": "books5", "depth": 5, "throttle": "100ms", "stale_after": "2s", "feeds_per_shard": 2 },
-  "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s" },
+  "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "BA", "queue_size": 10000 },
   "secrets": { "provider": "env" },
   "admin": { "listen": "127.0.0.1:8080" },
   "storage": { "postgres_dsn_ref": "db/bridge", "jetstream_urls": ["nats://127.0.0.1:4222"] }

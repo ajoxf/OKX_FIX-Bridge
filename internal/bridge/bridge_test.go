@@ -32,9 +32,12 @@ func freePort(t *testing.T) int {
 
 var testSecrets = secrets.EnvStore{Lookup: func(k string) (string, bool) {
 	m := map[string]string{
-		secrets.EnvName("fix/okx_live_q"):   "q",
-		secrets.EnvName("fix/okx_live_t"):   "t",
-		secrets.EnvName("fix/okx_dropcopy"): "d",
+		secrets.EnvName("fix/okx_live_q"):               "q",
+		secrets.EnvName("fix/okx_live_t"):               "t",
+		secrets.EnvName("fix/okx_dropcopy"):             "d",
+		secrets.EnvName("okx/uat-demo") + "_API_KEY":    okxfake.FakeAPIKey,
+		secrets.EnvName("okx/uat-demo") + "_SECRET_KEY": okxfake.FakeSecret,
+		secrets.EnvName("okx/uat-demo") + "_PASSPHRASE": okxfake.FakePassphrase,
 	}
 	v, ok := m[k]
 	return v, ok
@@ -70,8 +73,10 @@ func setup(t *testing.T) *env {
 	}
 	cfg.MarketData.StaleAfter.Duration = 400 * time.Millisecond
 	cfg.MarketData.Throttle.Duration = 50 * time.Millisecond
+	cfg.Orders.LookupWindow.Duration = 1500 * time.Millisecond
 
-	ep := &okx.Endpoints{REST: srv.URL, WSPublic: "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/v5/public", Simulated: true}
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ep := &okx.Endpoints{REST: srv.URL, WSPublic: wsBase + "/ws/v5/public", WSPrivate: wsBase + "/ws/v5/private", Simulated: true}
 	br, err := Start(context.Background(), Options{Config: cfg, Secrets: testSecrets, Logger: quiet(), Endpoints: ep, MemoryStore: true, NullLog: true})
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +95,23 @@ func setup(t *testing.T) *env {
 	t.Cleanup(hub.Stop)
 	if err := hub.WaitLogon(10*time.Second, "quote", "trade"); err != nil {
 		t.Fatal(err)
+	}
+	// Wait for every OKX order link to log in.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ready := true
+		for _, rt := range br.OrderLinksReady() {
+			if rt[0] != rt[1] {
+				ready = false
+			}
+		}
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("order links not ready: %v", br.OrderLinksReady())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	return &env{fake: fake, br: br, hub: hub, cfg: cfg}
 }

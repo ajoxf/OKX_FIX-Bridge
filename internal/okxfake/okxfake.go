@@ -1,7 +1,10 @@
 // Package okxfake is a fake OKX server for tests and local runs. It serves
-// GET /api/v5/public/instruments and the public WebSocket (/ws/v5/public)
-// with books5 / bbo-tbt pushes, answers "ping" with "pong", and can be told
-// to go silent or drop connections to exercise the bridge's failure paths.
+// GET /api/v5/public/instruments, the public WebSocket (/ws/v5/public) with
+// books5 / bbo-tbt pushes, the private WebSocket (/ws/v5/private: login,
+// orders channel, order op with simple matching against the book) and signed
+// REST order lookup / account config. It answers "ping" with "pong" and can
+// go silent, drop connections, drop acks, lose or reject orders to exercise
+// the bridge's failure paths.
 package okxfake
 
 import (
@@ -34,6 +37,7 @@ type Server struct {
 	conns       map[*websocket.Conn]*fakeConn
 	subscribes  int
 	upgrader    websocket.Upgrader
+	tr          *tradingState
 }
 
 type fakeConn struct {
@@ -91,6 +95,9 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v5/public/instruments", s.serveInstruments)
 	mux.HandleFunc("/ws/v5/public", s.serveWS)
+	mux.HandleFunc("/ws/v5/private", s.servePrivateWS)
+	mux.HandleFunc("/api/v5/trade/order", s.serveGetOrder)
+	mux.HandleFunc("/api/v5/account/config", s.serveAccountConfig)
 	return mux
 }
 

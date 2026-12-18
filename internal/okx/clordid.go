@@ -34,8 +34,9 @@ type ClOrdIDGen struct {
 // NewClOrdIDGen returns a generator. nodeTag must be 2 alphanumeric
 // characters and differ per bridge node (e.g. "BA" for bridge-a).
 func NewClOrdIDGen(nodeTag string, now func() time.Time) (*ClOrdIDGen, error) {
-	if len(nodeTag) != 2 || !ValidClOrdID(nodeTag) {
-		return nil, errors.New("node tag must be 2 alphanumeric characters")
+	// OKX's guide asks for client IDs that begin with a letter.
+	if len(nodeTag) != 2 || !ValidClOrdID(nodeTag) || !isLetter(nodeTag[0]) {
+		return nil, errors.New("node tag must be 2 alphanumeric characters starting with a letter")
 	}
 	if now == nil {
 		now = time.Now
@@ -66,3 +67,5 @@ func (g *ClOrdIDGen) Next() string {
 	seq := strconv.FormatInt(g.seq, 36)
 	return g.tag + strconv.FormatInt(ms, 36) + strings.Repeat("0", 4-len(seq)) + seq
 }
+
+func isLetter(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
