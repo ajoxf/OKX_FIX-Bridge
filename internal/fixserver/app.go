@@ -42,6 +42,17 @@ type LogoutObserver interface {
 	OnLogout(quickfix.SessionID)
 }
 
+// LogonObserver is implemented by handlers that track logged-on sessions.
+type LogonObserver interface {
+	OnLogon(quickfix.SessionID)
+}
+
+// SessionsAware is implemented by handlers that send to every configured
+// session of a role (drop copy).
+type SessionsAware interface {
+	SetSessions(func(role string) []quickfix.SessionID)
+}
+
 // RoleAware is implemented by handlers that need to know session roles.
 type RoleAware interface {
 	SetRoleLookup(func(quickfix.SessionID) string)
@@ -51,6 +62,7 @@ type RoleAware interface {
 type app struct {
 	log       *slog.Logger
 	observers []LogoutObserver
+	logons    []LogonObserver
 	sessions  map[quickfix.SessionID]*sessionInfo
 	router    *quickfix.MessageRouter
 
@@ -74,6 +86,9 @@ func (a *app) OnCreate(id quickfix.SessionID) {
 func (a *app) OnLogon(id quickfix.SessionID) {
 	a.setLoggedOn(id, true)
 	a.log.Info("fix session logged on", "session", id.String(), "role", a.role(id))
+	for _, o := range a.logons {
+		o.OnLogon(id)
+	}
 }
 
 func (a *app) OnLogout(id quickfix.SessionID) {
@@ -114,6 +129,16 @@ func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.M
 
 func (a *app) FromApp(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
 	return a.router.Route(msg, id)
+}
+
+func (a *app) sessionsOf(role string) []quickfix.SessionID {
+	var out []quickfix.SessionID
+	for id, s := range a.sessions {
+		if s.role == role {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (a *app) role(id quickfix.SessionID) string {

@@ -35,6 +35,31 @@ func (l restLookup) GetOrder(ctx context.Context, account, instID, clOrdID strin
 	return l.rest.GetOrder(ctx, cr, instID, clOrdID)
 }
 
+// CancelOrder implements orders.RESTCanceler.
+func (l restLookup) CancelOrder(ctx context.Context, account string, a okx.CancelArgs) error {
+	cr, ok := l.creds[account]
+	if !ok {
+		return fmt.Errorf("no credentials for account %s", account)
+	}
+	return l.rest.CancelOrder(ctx, cr, a)
+}
+
+// reporter sends reports to the Trade session and mirrors them to the drop
+// copy.
+type reporter struct {
+	trade *fixserver.TradeHandler
+	dc    *fixserver.DropCopyHandler
+}
+
+func (r reporter) Report(e orders.ExecReport) {
+	r.trade.Report(e)
+	r.dc.Mirror(e)
+}
+
+func (r reporter) CancelReject(c orders.CancelReject) { r.trade.CancelReject(c) }
+
+func (r reporter) Unexplained(u orders.UnexplainedFill) { r.dc.Unexplained(u) }
+
 // Options for Start.
 type Options struct {
 	Config  *config.Config
@@ -48,6 +73,8 @@ type Options struct {
 	MemoryStore, NullLog bool
 	// InstrumentRefresh interval (default 1 h).
 	InstrumentRefresh time.Duration
+	// CAAEvery: Cancel All After renewal interval (default 5 s; tests).
+	CAAEvery time.Duration
 }
 
 // Bridge is a running instance.
@@ -58,10 +85,17 @@ type Bridge struct {
 	Feeds       []*okx.PublicWS
 	Orders      *orders.Router
 	Links       map[string]*okx.LinkPool // by account
+	Trades      *fixserver.TradeHandler
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	log    *slog.Logger
+	rest     *okx.RESTClient
+	creds    map[string]okx.Credentials
+	accounts []config.Account
+	recon    map[string]chan struct{} // reconciliation triggers by account
+
+	cancel   context.CancelFunc
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	log      *slog.Logger
 
 	mu        sync.Mutex
 	feedState map[string]bool
@@ -182,26 +216,46 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			"max_order_notional", c.LiveTest.MaxOrderNotional.String(), "symbols", c.LiveTest.Symbols)
 	}
 	trades := &fixserver.TradeHandler{Log: o.Logger}
+	dropCopy := &fixserver.DropCopyHandler{Log: o.Logger}
+	lk := restLookup{rest: rest, creds: creds}
 	router := orders.New(orders.Config{
 		QueueSize: c.Orders.QueueSize, ExpTime: c.Orders.ExpTime.Duration,
 		AckTimeout: c.Orders.AckTimeout.Duration, LookupWindow: c.Orders.LookupWindow.Duration,
 	}, orders.Deps{
 		Instruments: inst, Prices: eng, Gateways: gateways,
-		PosMode:  func(acct string) string { return posModes[acct] },
-		Lookup:   restLookup{rest: rest, creds: creds},
-		Reporter: trades, IDs: ids, Log: o.Logger, LiveTest: liveCap,
+		PosMode: func(acct string) string { return posModes[acct] },
+		Lookup:  lk, RESTCancel: lk,
+		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
 	})
 	trades.Orders = router
-	b.Orders = router
-	for _, pool := range b.Links {
+	b.Orders, b.Trades, b.rest, b.creds = router, trades, rest, creds
+	b.recon = map[string]chan struct{}{}
+	for _, a := range c.Accounts {
+		if a.Enabled {
+			b.accounts = append(b.accounts, a)
+			b.recon[a.Name] = make(chan struct{}, 1)
+		}
+	}
+	for name, pool := range b.Links {
+		trigger := b.recon[name]
 		for _, l := range pool.Links() {
 			l.OnResponse, l.OnOrder = router.OnResponse, router.OnOrder
+			// Every (re)connect may have missed pushes: reconcile.
+			l.OnState = func(_ string, ready bool) {
+				if ready {
+					select {
+					case trigger <- struct{}{}:
+					default:
+					}
+				}
+			}
 		}
 	}
 
 	srv, err := fixserver.New(fixserver.Options{
 		Config: c, Secrets: o.Secrets, Logger: o.Logger,
-		Handlers:    map[string]fixserver.Handler{config.RoleQuote: quotes, config.RoleTrade: trades},
+		Handlers: map[string]fixserver.Handler{config.RoleQuote: quotes, config.RoleTrade: trades,
+			config.RoleDropCopy: dropCopy},
 		MemoryStore: o.MemoryStore, NullLog: o.NullLog,
 	})
 	if err != nil {
@@ -225,6 +279,14 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		every = time.Hour
 	}
 	b.goRun(func() { inst.Refresh(runCtx, every) })
+	caaEvery := o.CAAEvery
+	if caaEvery == 0 {
+		caaEvery = 5 * time.Second
+	}
+	for _, a := range b.accounts {
+		b.goRun(func() { b.cancelAllAfterLoop(runCtx, a, caaEvery) })
+		b.goRun(func() { b.reconcileLoop(runCtx, a.Name, c.Orders.ReconcileEvery.Duration) })
+	}
 
 	if err := srv.Start(); err != nil {
 		b.Stop()
@@ -255,9 +317,139 @@ func (b *Bridge) FeedStatus() map[string]bool {
 	return out
 }
 
-// Stop shuts down in order: FIX sessions log out first (the Hub stops using
-// our prices), then feeds and background loops.
-func (b *Bridge) Stop() {
+// cancelAllAfterLoop keeps OKX's dead-man switch armed while a Trade
+// session is logged on. If the Hub disconnects, or the bridge dies, renewals
+// stop and OKX cancels every open order of the account after the timeout.
+func (b *Bridge) cancelAllAfterLoop(ctx context.Context, a config.Account, every time.Duration) {
+	// Poll the session state often so the switch is armed within moments of
+	// the Hub logging on; renew every `every`.
+	poll := every / 5
+	if poll > time.Second {
+		poll = time.Second
+	}
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	var last time.Time
+	armed, failing := false, false
+	for {
+		if b.Trades.Up() {
+			if !armed || failing || time.Since(last) >= every {
+				cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				err := b.rest.CancelAllAfter(cctx, b.creds[a.Name], a.CancelAllAfterS)
+				cancel()
+				last = time.Now()
+				switch {
+				case err != nil && ctx.Err() == nil:
+					if !failing {
+						b.log.Error("cancel all after renewal failed: OKX will cancel open orders when the timer runs out",
+							"account", a.Name, "err", err)
+					}
+					failing = true
+				case err == nil:
+					if !armed || failing {
+						b.log.Info("cancel all after armed", "account", a.Name, "timeout_s", a.CancelAllAfterS)
+					}
+					armed, failing = true, false
+				}
+			}
+		} else if armed {
+			b.log.Warn("trade session down: cancel all after no longer renewed; OKX cancels open orders after the timeout",
+				"account", a.Name, "timeout_s", a.CancelAllAfterS)
+			armed = false
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// reconcileLoop compares the bridge's orders with OKX on every order-link
+// (re)connect and every interval: working orders are looked up by clOrdId,
+// fills of the last 3 days are matched by tradeId. Missed reports are sent
+// with PossResend=Y; fills the bridge did not cause are reported to the
+// drop copy and logged as alerts.
+func (b *Bridge) reconcileLoop(ctx context.Context, account string, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-b.recon[account]:
+			// Let the link settle and pushes in flight arrive first.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		if err := b.Reconcile(ctx, account); err != nil && ctx.Err() == nil {
+			b.log.Error("reconciliation failed; will retry", "account", account, "err", err)
+		}
+	}
+}
+
+// Reconcile runs one reconciliation pass for an account.
+func (b *Bridge) Reconcile(ctx context.Context, account string) error {
+	cr, ok := b.creds[account]
+	if !ok {
+		return fmt.Errorf("unknown account %s", account)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for _, ref := range b.Orders.Working() {
+		if ref.Account != account {
+			continue
+		}
+		u, err := b.rest.GetOrder(rctx, cr, ref.InstID, ref.ClOrdID)
+		switch {
+		case errors.Is(err, okx.ErrOrderNotFound):
+			continue // the router's own lookup decides an unacked order
+		case err != nil:
+			return fmt.Errorf("order %s: %w", ref.ClOrdID, err)
+		}
+		b.Orders.OnReconciled(u)
+	}
+	open, err := b.rest.PendingOrders(rctx, cr)
+	if err != nil {
+		return fmt.Errorf("open orders: %w", err)
+	}
+	b.Orders.OnOpenOrders(account, open)
+	fills, err := b.rest.Fills(rctx, cr, time.Now().Add(-72*time.Hour))
+	if err != nil {
+		return fmt.Errorf("fills: %w", err)
+	}
+	b.Orders.OnFills(account, fills)
+	return nil
+}
+
+// Stop shuts down in order: reject new orders and cancel working orders at
+// OKX, give OKX a moment to confirm (so the Hub gets the cancels), disarm
+// Cancel All After, log out the FIX sessions, then stop background loops.
+func (b *Bridge) Stop() { b.stopOnce.Do(b.stop) }
+
+func (b *Bridge) stop() {
+	if b.Orders != nil {
+		if n := b.Orders.Drain(); n > 0 {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) && b.Orders.Stats().Open > 0 {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if open := b.Orders.Stats().Open; open > 0 {
+				b.log.Error("orders still working at OKX after shutdown cancel", "count", open)
+			}
+		}
+		for _, a := range b.accounts {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := b.rest.CancelAllAfter(ctx, b.creds[a.Name], 0); err != nil {
+				b.log.Warn("could not disarm cancel all after", "account", a.Name, "err", err)
+			}
+			cancel()
+		}
+	}
 	if b.FIX != nil {
 		b.FIX.Stop()
 	}

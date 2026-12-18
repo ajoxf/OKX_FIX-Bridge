@@ -141,6 +141,9 @@ type OrderSettings struct {
 	// (letter first). Every bridge node must use a different prefix.
 	ClOrdIDPrefix string `json:"clordid_prefix"`
 	QueueSize     int    `json:"queue_size"` // bounded order queue
+	// ReconcileEvery: full reconciliation with OKX (open orders, fills of
+	// the last 3 days). Also runs on every order-link reconnect.
+	ReconcileEvery Duration `json:"reconcile_every"`
 }
 
 // SecretsConfig selects the secret provider.
@@ -239,6 +242,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Orders.QueueSize == 0 {
 		c.Orders.QueueSize = 10000
+	}
+	if c.Orders.ReconcileEvery.Duration == 0 {
+		c.Orders.ReconcileEvery.Duration = 5 * time.Minute
 	}
 	if c.Orders.LookupWindow.Duration == 0 {
 		c.Orders.LookupWindow.Duration = 5 * time.Second

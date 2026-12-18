@@ -44,6 +44,14 @@ Done:
   D → 8 with 115 → 128. Live-test mode for real OKX accounts (config guard,
   typed confirmation, per-order value cap, symbol allow-list) and
   `cmd/live-check` (docs/LIVE_TESTING.md).
+- Milestone 5, tested against `okx-fake`: Cancel (F → WS cancel-order, REST
+  fallback), Replace (G → native amend-order), Status (H → 150=I),
+  OrderCancelReject (9), Cancel All After heartbeat tied to the Trade session,
+  reconciliation on every link reconnect and every 5 min (lookups, open
+  orders, 3-day fills; PossResend; unexplained-fill alerts), drop copy session
+  (mirror + custom tags 20001/20002 in spec/ONEZERO44.xml), ordered shutdown
+  (reject new → cancel working → CAA 0 → Logout), admin open orders and
+  cancel-all.
 
 Still open: Postgres schema and migrations; durable order state (journal); run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
@@ -51,7 +59,7 @@ ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol).
 
-Next: milestone 5 (cancel/amend/status, reconciliation, Cancel All After, drop copy).
+Next: milestone 6 (SWAP support + conversion review, rate limiters, active/standby, metrics).
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the

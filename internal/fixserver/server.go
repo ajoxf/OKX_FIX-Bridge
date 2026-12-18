@@ -63,8 +63,14 @@ func New(o Options) (*Server, error) {
 		if ra, ok := h.(RoleAware); ok {
 			ra.SetRoleLookup(a.role)
 		}
+		if sa, ok := h.(SessionsAware); ok {
+			sa.SetSessions(a.sessionsOf)
+		}
 		if lo, ok := h.(LogoutObserver); ok {
 			a.observers = append(a.observers, lo)
+		}
+		if lo, ok := h.(LogonObserver); ok {
+			a.logons = append(a.logons, lo)
 		}
 	}
 

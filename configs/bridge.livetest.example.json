@@ -3,7 +3,7 @@
   "node_id": "bridge-livetest",
   "fix": {
     "begin_string": "FIX.4.4",
-    "data_dictionary": "spec/FIX44.xml",
+    "data_dictionary": "spec/ONEZERO44.xml",
     "store_dir": "var/livetest/fix/store",
     "log_dir": "var/livetest/fix/log",
     "heartbeat_int": 30,
@@ -22,7 +22,7 @@
     { "hub_symbol": "BTCUSD.perp", "inst_id": "BTC-USDT-SWAP", "inst_type": "SWAP", "td_mode": "cross", "account": "OKX-LIVE-TEST", "lot_multiplier": "1", "price_collar_pct": "0.5", "max_order_qty": "0.001", "max_net_position": "0.005", "market_data": true, "trading": false }
   ],
   "market_data": { "channel": "books5", "depth": 5, "throttle": "100ms", "stale_after": "2s", "feeds_per_shard": 2 },
-  "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "LT", "queue_size": 1000 },
+  "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "LT", "queue_size": 1000, "reconcile_every": "5m" },
   "secrets": { "provider": "env" },
   "admin": { "listen": "127.0.0.1:8081" },
   "storage": { "postgres_dsn_ref": "db/bridge", "jetstream_urls": [] },

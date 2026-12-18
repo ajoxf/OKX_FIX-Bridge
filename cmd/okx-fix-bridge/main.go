@@ -154,5 +154,16 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 	mux.HandleFunc("GET /api/orders", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"links": br.OrderLinksReady(), "stats": br.Orders.Stats()})
 	})
+	mux.HandleFunc("GET /api/orders/open", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, br.Orders.OpenOrders())
+	})
+	// Kill switch: cancel every working order at OKX. POST only; the admin
+	// API listens on localhost / the admin network (login and roles come
+	// with the operations console).
+	mux.HandleFunc("POST /api/orders/cancel-all", func(w http.ResponseWriter, _ *http.Request) {
+		n := br.Orders.CancelAll("cancel-all from the admin console")
+		slog.Warn("admin cancel-all", "orders", n)
+		writeJSON(w, map[string]int{"cancels_sent": n})
+	})
 	return mux
 }

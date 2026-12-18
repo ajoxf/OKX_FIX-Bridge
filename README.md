@@ -21,13 +21,13 @@ cancels.
 | Instruments | `internal/instruments`: OKX rules for every configured symbol, hourly refresh, last good copy kept on failure |
 | Market data | `internal/marketdata`: dual-feed arbitration, base-unit conversion, 100 ms latest-value-wins throttle, stale-price pull |
 | Orders | `internal/orders`: single-owner router (IOC / FOK / limit / post-only / market), price collar vs fresh OKX mid, max qty, duplicate ClOrdID, back-pressure, lost-ack lookup, idempotent fills; private WS order links with a link pool |
-| FIX acceptor | `internal/fixserver`: Quote / Trade / DropCopy sessions, constant-time Logon password check, passwords masked in logs; Quote: V → W / Y; Trade: D → 8 (115 echoed as 128) |
+| FIX acceptor | `internal/fixserver`: Quote / Trade / DropCopy sessions, constant-time Logon password check, passwords masked in logs; Quote: V → W / Y; Trade: D / F / G / H → 8 / 9 (115 echoed as 128); DropCopy mirrors every 8 |
+| Lifecycle | Cancel (WS, REST fallback), native amend, status; Cancel All After while the Trade session is up; reconciliation on reconnect and every 5 min; ordered shutdown |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
-| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders` |
+| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all` |
 
-Next: cancel / amend / status, reconciliation, Cancel All After and drop copy
-(milestone 5). See "Plan of work" in
+Next: rate limiters, active/standby, metrics (milestone 6). See "Plan of work" in
 `CLAUDE.md`.
 
 ## Run locally

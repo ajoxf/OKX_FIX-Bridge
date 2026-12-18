@@ -25,7 +25,7 @@ func main() {
 	hubT := flag.String("hub-trade-compid", "API-MentoMarkets_OKX_T", "Hub CompID on the trade session")
 	brQ := flag.String("bridge-quote-compid", "OKXBridge_Q", "bridge CompID on the quote session")
 	brT := flag.String("bridge-trade-compid", "OKXBridge_T", "bridge CompID on the trade session")
-	dict := flag.String("dict", "spec/FIX44.xml", "FIX data dictionary")
+	dict := flag.String("dict", "spec/ONEZERO44.xml", "FIX data dictionary")
 	symbols := flag.String("symbols", "BTCUSD", "comma-separated Hub symbols to subscribe (empty: none)")
 	depth := flag.Int("depth", 5, "market depth to request")
 	flag.Parse()
