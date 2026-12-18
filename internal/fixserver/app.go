@@ -1,0 +1,129 @@
+package fixserver
+
+import (
+	"crypto/subtle"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/quickfixgo/quickfix"
+)
+
+const (
+	tagMsgType   quickfix.Tag = 35
+	tagPassword  quickfix.Tag = 554
+	msgTypeLogon              = "A"
+)
+
+// sessionInfo is what the application knows about each configured session.
+type sessionInfo struct {
+	role     string
+	password string
+}
+
+// SessionStatus is a snapshot for the operations console.
+type SessionStatus struct {
+	Role         string    `json:"role"`
+	SessionID    string    `json:"session_id"`
+	LoggedOn     bool      `json:"logged_on"`
+	LastChange   time.Time `json:"last_change"`
+	LogonRejects int       `json:"logon_rejects"`
+}
+
+// Handler receives application messages for a role. Implementations come in
+// later milestones (market data, order router); until then the router rejects
+// every application message with BusinessMessageReject "unsupported".
+type Handler interface {
+	Register(r *quickfix.MessageRouter, beginString string)
+}
+
+// app implements quickfix.Application.
+type app struct {
+	log      *slog.Logger
+	sessions map[quickfix.SessionID]*sessionInfo
+	router   *quickfix.MessageRouter
+
+	mu     sync.Mutex
+	status map[quickfix.SessionID]*SessionStatus
+	now    func() time.Time
+}
+
+func newApp(log *slog.Logger, sessions map[quickfix.SessionID]*sessionInfo, router *quickfix.MessageRouter) *app {
+	a := &app{log: log, sessions: sessions, router: router, status: map[quickfix.SessionID]*SessionStatus{}, now: time.Now}
+	for id, s := range sessions {
+		a.status[id] = &SessionStatus{Role: s.role, SessionID: id.String()}
+	}
+	return a
+}
+
+func (a *app) OnCreate(id quickfix.SessionID) {
+	a.log.Info("fix session created", "session", id.String())
+}
+
+func (a *app) OnLogon(id quickfix.SessionID) {
+	a.setLoggedOn(id, true)
+	a.log.Info("fix session logged on", "session", id.String(), "role", a.role(id))
+}
+
+func (a *app) OnLogout(id quickfix.SessionID) {
+	a.setLoggedOn(id, false)
+	a.log.Warn("fix session logged out", "session", id.String(), "role", a.role(id))
+}
+
+func (a *app) ToAdmin(*quickfix.Message, quickfix.SessionID) {}
+
+func (a *app) ToApp(*quickfix.Message, quickfix.SessionID) error { return nil }
+
+// FromAdmin authenticates Logon messages against the session's password
+// (tag 554). The comparison is constant-time and the password is never logged.
+func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	mt, err := msg.Header.GetString(tagMsgType)
+	if err != nil || mt != msgTypeLogon {
+		return nil
+	}
+	s, ok := a.sessions[id]
+	if !ok {
+		return quickfix.RejectLogon{Text: "unknown session"}
+	}
+	got, _ := msg.Body.GetString(tagPassword)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.password)) != 1 {
+		a.mu.Lock()
+		if st := a.status[id]; st != nil {
+			st.LogonRejects++
+		}
+		a.mu.Unlock()
+		a.log.Warn("fix logon rejected: bad password", "session", id.String(), "role", s.role)
+		return quickfix.RejectLogon{Text: "invalid credentials"}
+	}
+	return nil
+}
+
+func (a *app) FromApp(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	return a.router.Route(msg, id)
+}
+
+func (a *app) role(id quickfix.SessionID) string {
+	if s, ok := a.sessions[id]; ok {
+		return s.role
+	}
+	return ""
+}
+
+func (a *app) setLoggedOn(id quickfix.SessionID, on bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if st := a.status[id]; st != nil {
+		st.LoggedOn = on
+		st.LastChange = a.now()
+	}
+}
+
+func (a *app) snapshot() []SessionStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]SessionStatus, 0, len(a.status))
+	for _, st := range a.status {
+		out = append(out, *st)
+	}
+	return out
+}
