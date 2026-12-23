@@ -121,18 +121,22 @@ Done:
   `-check` healthcheck) + deploy/compose (3 JetStream, Postgres, okx-fake,
   two lease bridges, hub-sim); `cmd/soak` + scripts/soak.sh (`make
   soak-short` in CI); pprof on the admin port; docs/DRILLS.md.
+- AWS Secrets Manager provider (`secrets.provider: aws`, required in
+  production): stdlib SigV4 client checked against botocore, credentials
+  from env or the EC2 instance role (IMDSv2, refreshed before expiry),
+  prefix + reference naming, OKX keys as JSON, retries on throttling/5xx,
+  errors never contain secret text; IAM policy and rotation in
+  docs/OPERATIONS.md "Secrets".
 
-Still open: the vault secrets provider (production config cannot start
-without it; AWS Secrets Manager or Google Secret Manager, waiting for the
-business); the 72 h soak on the business's server; run market data against the real
+Still open: hot key rotation without a restart (today: update the
+secret, restart the standby, switch over); the 72 h soak on the business's server; run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
 ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol); proving 5,000 orders/s in lease mode on
 production-class hosts (the sandbox has 2 vCPUs).
 
-Next: the vault secrets provider, then the operations
-console. Also open from the brief: the operations
+Next: the operations console. Also open from the brief: the operations
 console with login/roles (admin API has no auth yet), WORM audit shipping,
 TLS, oneZero spec conformance.
 
@@ -169,6 +173,10 @@ Decisions taken (change if you disagree):
 - FXCubic choices (agreed): fill-or-kill for every FXCubic order; market
   orders without 44 rejected; client = 583 account, limits by 583 group.
   Open with FXCubic: docs/FXCUBIC.md "Open questions" (DEVIATIONS F1–F12).
+- Secrets in production come from AWS Secrets Manager (agreed with the
+  business; Nexus runs on EC2). The client is written on the standard
+  library (SigV4 + IMDSv2) because the AWS SDK was not reachable from the
+  build environment; HashiCorp Vault / Google are not implemented.
 - Journal records are grouped: one JetStream message (kind `batch`) per
   router batch; `journal.Decode` / `Replay` expand it.
 

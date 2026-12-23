@@ -1,9 +1,8 @@
 // Package secrets resolves vault references (FIX passwords, OKX API keys)
 // into values held only in memory.
 //
-// Production uses a vault provider (HashiCorp Vault / cloud secrets manager,
-// to be implemented in a later milestone). The env provider exists for local
-// development and UAT only; config validation refuses it in production.
+// Production uses AWS Secrets Manager (AWSStore). The env provider exists for
+// local development and UAT only; config validation refuses it in production.
 package secrets
 
 import (

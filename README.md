@@ -19,7 +19,7 @@ cancels.
 | Area | What exists |
 | --- | --- |
 | Config | `internal/config`: JSON config, strict parsing (unknown fields rejected), validation incl. production guards (TLS on, vault secrets, no demo) |
-| Secrets | `internal/secrets`: vault-reference interface; env provider for dev/UAT only; credentials redact themselves when printed |
+| Secrets | `internal/secrets`: AWS Secrets Manager (instance role via IMDSv2, SigV4, no SDK) for production; env provider for dev/UAT only; credentials redact themselves when printed |
 | OKX core | `internal/okx`: REST/WS signing, endpoints (port 443), instrument rules, exact size conversion (contracts via `ctVal`), tick checks, clOrdId generator, FIX→OKX order-type mapping, spot/margin request rules, cancel/reject reason text, public WS client (ping/pong, reconnect, resubscribe), book parsing |
 | Instruments | `internal/instruments`: OKX rules for every configured symbol, hourly refresh, last good copy kept on failure |
 | Market data | `internal/marketdata`: dual-feed arbitration, base-unit conversion, 100 ms latest-value-wins throttle, stale-price pull |
@@ -37,8 +37,7 @@ cancels.
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
 | Binary | `cmd/nexus-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
 
-Next: the vault secrets provider (needed for production), then the
-operations console with login and roles. See "Status" in `CLAUDE.md`.
+Next: the operations console with login and roles. See "Status" in `CLAUDE.md`.
 
 FIX engine: quickfixgo v0.9.13, vendored with one patch in
 [`third_party/quickfix`](third_party/quickfix/PATCHES.md).
@@ -77,7 +76,8 @@ HUBSIM_QUOTE_PASSWORD=quote-pw HUBSIM_TRADE_PASSWORD=trade-pw ./bin/live-check -
 
 A secret reference such as `okx/sub-01` maps to `BRIDGE_SECRET_OKX_SUB_01`
 (single values) or `BRIDGE_SECRET_OKX_SUB_01_API_KEY` / `_SECRET_KEY` /
-`_PASSPHRASE` (OKX keys). Production uses the vault provider only.
+`_PASSPHRASE` (OKX keys). Production reads them from AWS Secrets Manager
+with the EC2 instance role: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) "Secrets".
 
 ## Security notes
 

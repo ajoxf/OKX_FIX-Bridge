@@ -40,6 +40,58 @@ Journal unavailable (no JetStream majority): new orders, cancels and amends
 are rejected with "journal unavailable"; OKX events are still applied and
 reported; the node fences itself within TTL/2 because it cannot renew.
 
+## Secrets (AWS Secrets Manager)
+
+Production reads every secret from AWS Secrets Manager with the EC2
+instance role; no key file or `.env` exists on the servers.
+
+```json
+"secrets": { "provider": "aws", "region": "ap-south-1", "prefix": "nexus/prod/" }
+```
+
+`endpoint` is optional (a VPC endpoint URL, https). Each reference in the
+config is read as `prefix + reference`:
+
+| Config reference | Secret name | Secret text |
+| --- | --- | --- |
+| `password_ref` of each FIX session, e.g. `fix/fxcubic_t` | `nexus/prod/fix/fxcubic_t` | the password, or `{"value": "..."}` |
+| `vault_ref` of each OKX account, e.g. `okx/sub-01` | `nexus/prod/okx/sub-01` | `{"api_key": "...", "secret_key": "...", "passphrase": "..."}` |
+| `storage.postgres_dsn_ref`, e.g. `db/bridge` | `nexus/prod/db/bridge` | the Postgres connection string |
+
+Instance role policy (replace the account id; add `kms:Decrypt` on the key
+if the secrets use a customer-managed KMS key):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "secretsmanager:GetSecretValue",
+    "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/*"
+  }]
+}
+```
+
+Notes:
+
+- Credentials come from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` if
+  set, else the instance role (IMDSv2). Do not set those variables in
+  production; role credentials rotate by themselves and are refreshed
+  5 minutes before they expire.
+- In Docker on EC2, IMDSv2 needs one extra network hop:
+  `aws ec2 modify-instance-metadata-options --instance-id <id>
+  --http-put-response-hop-limit 2 --http-tokens required`.
+- Secrets are read once at start and held in memory; error messages name
+  the secret but never contain its text. A missing secret stops the start
+  with "secret not found"; a policy problem says "access denied".
+- Rotating an OKX key or FIX password: create the new key at OKX (trade
+  only, IP-bound to the Elastic IPs), update the secret, restart the
+  standby, switch over (`POST /api/ha/demote` on the active node), restart
+  the old active node, then delete the old key at OKX. FIX passwords are
+  agreed with the counterparty first.
+- Dev and UAT may keep `"provider": "env"` (README "Run locally");
+  production refuses it.
+
 ## Static mode (dev, single node)
 
 `ha.mode: static` has no journal and no automatic failover. The sections
