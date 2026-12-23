@@ -9,3 +9,5 @@
 docs/oneZero_LP_FIX_spec.pdf
 docs/*ATFX*.json
 deploy/compose/dev.env
+deploy/livetest/live.env
+deploy/livetest/tls/

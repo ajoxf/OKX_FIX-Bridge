@@ -128,6 +128,27 @@ func TestLiveTestNotAllowedInProduction(t *testing.T) {
 	}
 }
 
+// The one-server live-test kit (deploy/livetest) must stay valid: live
+// caps on, console on, FXCubic sessions present.
+func TestLiveTestKitIsValid(t *testing.T) {
+	c, err := Load("../../deploy/livetest/bridge.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.OKX.Demo || !c.LiveTest.Enabled || c.Console.Listen == "" || c.Console.TLSCertFile == "" || c.Environment == EnvProduction {
+		t.Fatalf("live-test kit config = okx %+v live %+v console %+v env %s", c.OKX, c.LiveTest, c.Console, c.Environment)
+	}
+	fx := 0
+	for _, s := range c.FIX.Sessions {
+		if s.Dialect == "fxcubic" {
+			fx++
+		}
+	}
+	if fx != 2 {
+		t.Fatalf("want the 2 FXCubic sessions, got %d", fx)
+	}
+}
+
 func TestLeaseExampleIsValid(t *testing.T) {
 	c, err := Load("../../configs/bridge.lease.example.json")
 	if err != nil {

@@ -1,0 +1,46 @@
+# Nexus FIX Bridge on ONE server with a LIVE OKX account, in live-test mode
+# (real funds, hard caps). Guide: deploy/livetest/README.md.
+#
+#   cp live.env.example live.env      # fill in, chmod 600
+#   # put console.crt and console.key in ./tls
+#   docker compose up --build -d
+#
+# Ports: 8443 console (HTTPS), 10538-10539 FXCubic, 10528-10529 oneZero /
+# live-check. Open them in the firewall only to the addresses that need them.
+
+name: nexus-livetest
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: live.env
+    environment: { POSTGRES_USER: nexus, POSTGRES_DB: nexus }
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "nexus"]
+      interval: 3s
+      retries: 30
+    volumes: ["pg:/var/lib/postgresql/data"]
+
+  bridge:
+    build: { context: ../.., dockerfile: Dockerfile }
+    image: nexus-fix-bridge:livetest
+    restart: unless-stopped
+    env_file: live.env
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes:
+      - ./bridge.json:/etc/nexus/bridge.json:ro
+      - ./tls:/etc/nexus/tls:ro
+      - data:/var/lib/nexus
+    ports:
+      - "8443:8443"
+      - "10528:10528"
+      - "10529:10529"
+      - "10538:10538"
+      - "10539:10539"
+    stop_grace_period: 30s
+
+volumes:
+  pg: {}
+  data: {}
