@@ -28,8 +28,21 @@ type sessionInfo struct {
 
 // Dialect is the counterparty's FIX flavour for one session.
 type Dialect struct {
-	Name    string // config.DialectOneZero or config.DialectFXCubic
-	FXCubic config.FXCubicFIX
+	Name       string // config.DialectOneZero or config.DialectFXCubic
+	FXCubic    config.FXCubicFIX
+	HeartBtInt int // seconds
+}
+
+// resendWindow is FXCubicFIX.ResendWindow with its default.
+func (d Dialect) resendWindow() time.Duration {
+	w := d.FXCubic.ResendWindow.Duration
+	switch {
+	case w < 0:
+		return 0
+	case w == 0:
+		return time.Duration(2*d.HeartBtInt+5) * time.Second
+	}
+	return w
 }
 
 // IsFXCubic reports whether the session speaks the FXCubic FIX API.

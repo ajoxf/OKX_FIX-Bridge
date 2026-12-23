@@ -109,16 +109,30 @@ Done:
   (binary cmd/nexus-fix-bridge; repo, module and `okxbridge_` metrics
   unchanged).
 
-Still open: run market data against the real
+- Milestone 8b: independent review of the order path (11 findings, all
+  fixed; docs/REVIEW.md is the pack for a human reviewer): LastPx from
+  avgPx deltas when pushes are missed, state snapshots in the journal
+  (kills and resting orders outlive retention), Reset rebuilds risk, fill
+  reports wait for the journal (backlog retried; DEVIATIONS #34), kill
+  switch applies with the journal down, FXCubic hold queue cleared on
+  demote and recent reports re-held on logout, fenced node does no
+  lookups, client state pruned, incremental reconciliation fills window;
+  journal connect retry at start; Dockerfile (distroless, non-root,
+  `-check` healthcheck) + deploy/compose (3 JetStream, Postgres, okx-fake,
+  two lease bridges, hub-sim); `cmd/soak` + scripts/soak.sh (`make
+  soak-short` in CI); pprof on the admin port; docs/DRILLS.md.
+
+Still open: the vault secrets provider (production config cannot start
+without it; AWS Secrets Manager or Google Secret Manager, waiting for the
+business); the 72 h soak on the business's server; run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
 ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol); proving 5,000 orders/s in lease mode on
 production-class hosts (the sandbox has 2 vCPUs).
 
-Next: milestone 8b (independent review of the order path + review pack,
-fixes, Dockerfile + docker-compose, soak tool with a short soak in CI,
-failover and DR drill runbook). Also open from the brief: the operations
+Next: the vault secrets provider, then the operations
+console. Also open from the brief: the operations
 console with login/roles (admin API has no auth yet), WORM audit shipping,
 TLS, oneZero spec conformance.
 
@@ -142,7 +156,8 @@ Decisions taken (change if you disagree):
 - Migrations use goose's file format with a small built-in runner (goose's
   dependencies were not reachable from the build environment).
 - Journal replay reads the whole retention window (72 h) on every
-  promotion; snapshots are a milestone 8 item if replay time grows.
+  promotion, starting from the newest state snapshot (written every
+  `snapshot_every`, default 1 h, so kills and resting orders outlive it).
 - Tests that need Postgres read `OKXBRIDGE_TEST_PG_DSN` and skip without it;
   CI runs a Postgres service.
 - quickfixgo is vendored in `third_party/quickfix` (v0.9.13 + a buffered

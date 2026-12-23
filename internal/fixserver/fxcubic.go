@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/quickfixgo/quickfix"
 
@@ -129,11 +130,56 @@ type holdQueue struct {
 	mu      sync.Mutex
 	up      map[string]bool
 	held    map[string][]orders.ExecReport
+	recent  map[string][]sentReport // last reports sent, for the resend window
 	dropped uint64
 }
 
+type sentReport struct {
+	at time.Time
+	r  orders.ExecReport
+}
+
+// maxRecent bounds the per-session list of recently sent reports.
+const maxRecent = 4096
+
 func (q *holdQueue) init() {
 	if q.up == nil {
-		q.up, q.held = map[string]bool{}, map[string][]orders.ExecReport{}
+		q.up, q.held, q.recent = map[string]bool{}, map[string][]orders.ExecReport{}, map[string][]sentReport{}
 	}
+}
+
+// sent records a report written to a session (lock held).
+func (q *holdQueue) sent(session string, r orders.ExecReport, now time.Time) {
+	rs := append(q.recent[session], sentReport{at: now, r: r})
+	if len(rs) > maxRecent {
+		rs = rs[len(rs)-maxRecent:]
+	}
+	q.recent[session] = rs
+}
+
+// down marks a session down and re-holds the reports sent to it within w
+// before now, ahead of anything held since (lock held).
+func (q *holdQueue) down(session string, w time.Duration, now time.Time) int {
+	q.up[session] = false
+	var again []orders.ExecReport
+	if w > 0 {
+		for _, s := range q.recent[session] {
+			if now.Sub(s.at) <= w {
+				again = append(again, s.r)
+			}
+		}
+	}
+	delete(q.recent, session)
+	if len(again) > 0 {
+		q.held[session] = append(again, q.held[session]...)
+	}
+	return len(again)
+}
+
+// clear forgets everything held (the node is no longer active: in lease
+// mode the journal, not this memory, decides what is resent).
+func (q *holdQueue) clear() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.held, q.recent = map[string][]orders.ExecReport{}, map[string][]sentReport{}
 }

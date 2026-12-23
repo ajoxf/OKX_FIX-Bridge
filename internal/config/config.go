@@ -139,6 +139,12 @@ type FXCubicFIX struct {
 	// (default 100000). Sequence numbers reset at every Logon, so FXCubic
 	// cannot ask for them.
 	HoldReports int `json:"hold_reports"`
+	// ResendWindow: when an FXCubic trade session drops, reports sent to it
+	// in this window before the drop may never have left the machine
+	// (FIX 4.3 without resends cannot tell). They are sent again after the
+	// next Logon, flagged PossResend (97=Y), for FXCubic to dedupe by
+	// ExecID. Default 2 x heartbeat + 5 s; "-1s" turns it off.
+	ResendWindow Duration `json:"resend_window"`
 }
 
 // Session dialects.
@@ -250,6 +256,16 @@ type OrderSettings struct {
 	// ReconcileEvery: full reconciliation with OKX (open orders, fills of
 	// the last 3 days). Also runs on every order-link reconnect.
 	ReconcileEvery Duration `json:"reconcile_every"`
+	// SnapshotEvery: the active node journals its live orders and kill
+	// switches this often, so they outlive the journal's retention
+	// (default 1h; must be well under storage.journal_max_age).
+	SnapshotEvery Duration `json:"snapshot_every"`
+	// Retain keeps finished orders in memory for status requests and
+	// duplicate ClOrdID checks (default 24h: ClOrdIDs are unique per day).
+	Retain Duration `json:"retain"`
+	// FillsLookback: how far back reconciliation reads OKX fills after a
+	// start or takeover (default 72h, OKX's fills endpoint limit).
+	FillsLookback Duration `json:"reconcile_fills_lookback"`
 }
 
 // SecretsConfig selects the secret provider.
@@ -387,6 +403,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Storage.JournalMaxAge.Duration == 0 {
 		c.Storage.JournalMaxAge.Duration = 72 * time.Hour
+	}
+	if c.Orders.Retain.Duration == 0 {
+		c.Orders.Retain.Duration = 24 * time.Hour
+	}
+	if c.Orders.FillsLookback.Duration == 0 {
+		c.Orders.FillsLookback.Duration = 72 * time.Hour
+	}
+	if c.Orders.SnapshotEvery.Duration == 0 {
+		c.Orders.SnapshotEvery.Duration = time.Hour
 	}
 	if c.Orders.ReconcileEvery.Duration == 0 {
 		c.Orders.ReconcileEvery.Duration = 5 * time.Minute
@@ -531,6 +556,9 @@ func (c *Config) Validate() error {
 	}
 	if roles[RoleQuote] < 1 || roles[RoleTrade] < 1 {
 		add("at least one quote and one trade session are required")
+	}
+	if m := c.Storage.JournalMaxAge.Duration; m > 0 && 4*c.Orders.SnapshotEvery.Duration > m {
+		add("orders.snapshot_every must be at most a quarter of storage.journal_max_age")
 	}
 	if f := c.FIX.FXCubic.FillExecType; f != "2" && f != "F" {
 		add("fix.fxcubic.fill_exec_type must be \"2\" or \"F\"")

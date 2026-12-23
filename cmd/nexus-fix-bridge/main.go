@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -34,7 +35,11 @@ import (
 func main() {
 	cfgPath := flag.String("config", "configs/bridge.example.json", "path to the bridge config")
 	okxBase := flag.String("okx-base", "", "dev only: OKX base URL override, e.g. http://127.0.0.1:8443 for okx-fake")
+	check := flag.String("check", "", "health check: GET this URL (e.g. http://127.0.0.1:8080/healthz), exit 0 on HTTP 200, else 1; for container health checks")
 	flag.Parse()
+	if *check != "" {
+		os.Exit(healthCheck(*check))
+	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if err := run(*cfgPath, *okxBase, log); err != nil {
@@ -128,6 +133,22 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	return nil
 }
 
+// healthCheck is for images without a shell or curl (distroless).
+func healthCheck(url string) int {
+	c := &http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get(url)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, resp.Status)
+		return 1
+	}
+	return 0
+}
+
 func secretStore(cfg *config.Config) (secrets.Store, error) {
 	switch cfg.Secrets.Provider {
 	case "env":
@@ -144,6 +165,10 @@ func secretStore(cfg *config.Config) (secrets.Store, error) {
 
 func adminMux(br *bridge.Bridge) *http.ServeMux {
 	mux := http.NewServeMux()
+	// Profiling (admin network only, like the rest of this API).
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)

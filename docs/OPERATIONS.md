@@ -259,3 +259,41 @@ Automated (`go test ./internal/bridge/`):
 | All OKX order links die mid-order, ack and push lost | `TestChaosOrderLinksDieMidOrder` | order resolved by lookup/reconciliation, fill reported once |
 | Clock skew 45 s at start / 40 s jump mid-run | `TestClockSkewSyncedAtStart`, `TestClockSkewResync` | sync before login; expired orders rejected until resync |
 | Journal disk full | `TestChaosJournalDiskFull` | orders rejected "journal unavailable"; nothing reaches OKX |
+
+## State snapshots
+
+The journal keeps 72 h (`storage.journal_max_age`). Kill switches and
+resting orders can live longer, so the active node journals a snapshot of
+its live orders and kill switches every `orders.snapshot_every` (default
+1 h, at most a quarter of the retention) and right after each takeover. A
+replay rebuilds them from the latest snapshot plus everything after it.
+
+## Soak test
+
+`scripts/soak.sh DURATION [RATE]` builds the binaries, starts okx-fake and
+a bridge with `configs/bridge.soak.json` (short retention, so memory must
+level off within minutes), drives orders through the oneZero sessions with
+`cmd/soak`, samples the bridge's `/metrics` and prints a verdict: heap and
+RSS after warm-up may grow at most 20 % + 16 MB, goroutines 10 % + 10,
+every order must get a final report. CI runs 3 minutes (`make
+soak-short`).
+
+72-hour soak on a server: `scripts/soak.sh 72h 20` (20 orders/s stays
+inside OKX's per-instrument limit for one symbol), or run `cmd/soak` against
+any running bridge (`-metrics`, `-host`, ports and CompIDs as flags,
+passwords in `HUBSIM_QUOTE_PASSWORD` / `HUBSIM_TRADE_PASSWORD`). The CSV
+(`var/soak/soak.csv`) has one row per sample for a chart.
+
+## Profiling
+
+The admin API serves Go's profiler at `/debug/pprof/` (admin network
+only), e.g. `go tool pprof http://127.0.0.1:8080/debug/pprof/heap`.
+
+## Packaging
+
+`Dockerfile` builds one image with `nexus-fix-bridge`, `okx-fake`,
+`hub-sim` and `live-check` (static binaries, distroless base, non-root
+user 65532, health check built into the binary: `nexus-fix-bridge -check
+URL`). `deploy/compose/` runs a full trial: 3 JetStream nodes, Postgres,
+two bridge nodes (active + standby), okx-fake and hub-sim. Deployment
+guide: `docs/DEPLOYMENT.md`. Drills: `docs/DRILLS.md`.

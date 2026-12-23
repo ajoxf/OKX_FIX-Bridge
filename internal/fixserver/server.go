@@ -70,7 +70,7 @@ func New(o Options) (*Server, error) {
 		}
 		id := quickfix.SessionID{BeginString: o.Config.FIX.BeginStringOf(s), SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
 		sessions[id] = &sessionInfo{role: s.Role, password: pw, username: s.Username,
-			dialect: Dialect{Name: s.Dialect, FXCubic: o.Config.FIX.FXCubic}}
+			dialect: Dialect{Name: s.Dialect, FXCubic: o.Config.FIX.FXCubic, HeartBtInt: o.Config.FIX.HeartBtInt}}
 	}
 	a := newApp(o.Logger, sessions, router)
 	a.acceptLogon = o.AcceptLogon

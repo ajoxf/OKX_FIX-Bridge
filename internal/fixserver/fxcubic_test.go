@@ -82,3 +82,30 @@ func TestFXCubicExecReportMapping(t *testing.T) {
 		})
 	}
 }
+
+// Reports sent just before a drop are held again (they may never have left
+// the machine); older ones are not. Demotion clears everything held.
+func TestFXCubicHoldQueueResendWindow(t *testing.T) {
+	var q holdQueue
+	q.init()
+	t0 := time.Now()
+	q.up["s"] = true
+	q.sent("s", orders.ExecReport{ExecID: "old"}, t0.Add(-time.Minute))
+	q.sent("s", orders.ExecReport{ExecID: "recent"}, t0.Add(-2*time.Second))
+	q.held["s"] = nil
+	if n := q.down("s", 10*time.Second, t0); n != 1 {
+		t.Fatalf("re-held %d, want 1", n)
+	}
+	q.held["s"] = append(q.held["s"], orders.ExecReport{ExecID: "while-down"})
+	if got := q.held["s"]; len(got) != 2 || got[0].ExecID != "recent" || got[1].ExecID != "while-down" {
+		t.Fatalf("held = %+v", got)
+	}
+	q.clear()
+	if len(q.held) != 0 || len(q.recent) != 0 {
+		t.Fatal("clear left reports")
+	}
+	d := Dialect{Name: "fxcubic", HeartBtInt: 30}
+	if d.resendWindow() != 65*time.Second {
+		t.Fatalf("default window = %s", d.resendWindow())
+	}
+}

@@ -109,7 +109,8 @@ type riskState struct {
 	fills     map[string]*series       // account|instId -> signed base fills since the oldest snapshot
 	rates     map[string]*rate.Limiter // client -> orders/s
 	rateLimit map[string]int
-	notional  map[string]*series // client -> accepted notional, last 60 s
+	notional  map[string]*series   // client -> accepted notional, last 60 s
+	seen      map[string]time.Time // client -> last order (rate limiter pruning)
 	// working holds the leaves of live orders by account|instId (buy, sell),
 	// kept current on every change so the position check is O(1).
 	working map[string]*[2]decimal.Decimal
@@ -117,7 +118,7 @@ type riskState struct {
 
 func newRiskState() riskState {
 	return riskState{kills: map[string]KillSwitch{}, snaps: map[string]AccountSnapshot{},
-		rates: map[string]*rate.Limiter{}, rateLimit: map[string]int{}, notional: map[string]*series{}, fills: map[string]*series{},
+		rates: map[string]*rate.Limiter{}, rateLimit: map[string]int{}, notional: map[string]*series{}, fills: map[string]*series{}, seen: map[string]time.Time{},
 		working: map[string]*[2]decimal.Decimal{}}
 }
 
@@ -186,9 +187,15 @@ func (r *Router) SetKillSwitch(k KillSwitch) (int, error) {
 }
 
 // setKill journals and applies a kill switch change (Run goroutine).
+//
+// A kill switch fails closed: if the journal is down it is applied on this
+// node at once (orders blocked, working orders cancelled) and journaled as
+// soon as the journal is back; the error tells the operator it will not
+// survive a failover until then.
 func (r *Router) setKill(k KillSwitch) (int, error) {
 	if err := r.journalNow(jKill, k); err != nil {
-		return 0, err
+		r.journalLater(jKill, k, nil, "kill switch "+k.key())
+		return r.applyKill(k, true), fmt.Errorf("kill switch applied on this node but not yet journaled (%v): it is retried; until then it would not survive a failover", err)
 	}
 	return r.applyKill(k, true), nil
 }
@@ -308,7 +315,7 @@ func (r *Router) cancelScope(k KillSwitch) int {
 	if k.Reason != "" {
 		reason += ": " + k.Reason
 	}
-	for _, o := range r.byOKX {
+	for _, o := range r.live {
 		if o.final || !k.covers(o) || (o.pend != nil && o.pend.kind != 'r') {
 			continue
 		}
@@ -345,12 +352,36 @@ func (r *Router) position(acct string, e instruments.Entry) PositionView {
 	return pv
 }
 
+// pruneClients drops per-client state that no longer matters: rate
+// limiters idle long enough to be full again, and notional windows with
+// nothing in the last minute (FXCubic clients are retail accounts: many).
+func (r *Router) pruneClients(now time.Time) {
+	for c, t := range r.risk.seen {
+		if now.Sub(t) > 10*time.Second {
+			delete(r.risk.seen, c)
+			delete(r.risk.rates, c)
+			delete(r.risk.rateLimit, c)
+		}
+	}
+	for c, sr := range r.risk.notional {
+		sr.prune(now.Add(-time.Minute))
+		if len(sr.at) == 0 {
+			delete(r.risk.notional, c)
+		}
+	}
+}
+
 // addWorking counts a newly registered order in the working totals.
 func (r *Router) addWorking(o *order) { r.syncWorking(o) }
 
 // syncWorking brings the working totals in line with o's leaves (zero once
 // final). Call after every change to baseQty, cumBase or final.
 func (r *Router) syncWorking(o *order) {
+	if o.final {
+		delete(r.live, o.okxID)
+	} else {
+		r.live[o.okxID] = o
+	}
 	leaves := decimal.Zero
 	if !o.final {
 		if l := o.baseQty.Sub(o.cumBase); l.IsPositive() {
@@ -393,7 +424,11 @@ func (r *Router) recordFill(o *order, base decimal.Decimal) {
 		sr = &series{}
 		r.risk.fills[k] = sr
 	}
-	sr.add(r.d.Now(), base)
+	at := r.d.Now()
+	if r.replaying && !r.replayAt.IsZero() {
+		at = r.replayAt // a replayed fill happened when it was journaled
+	}
+	sr.add(at, base)
 }
 
 // preTrade runs the risk checks for a new order (or the increase of an
@@ -446,6 +481,7 @@ func (r *Router) preTrade(acct string, e instruments.Entry, client, group string
 			lim = okx.WindowLimiter(cl.OrdersPerSecond, time.Second)
 			r.risk.rates[client], r.risk.rateLimit[client] = lim, cl.OrdersPerSecond
 		}
+		r.risk.seen[client] = now
 		if !lim.AllowN(now, 1) {
 			return fmt.Sprintf("client limit: more than %d orders per second", cl.OrdersPerSecond)
 		}

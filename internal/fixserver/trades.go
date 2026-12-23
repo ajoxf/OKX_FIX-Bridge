@@ -140,6 +140,7 @@ func (h *TradeHandler) OnLogon(id quickfix.SessionID) {
 			if err := quickfix.SendToTarget(fxcubicExecReport(r, d), id); err != nil {
 				h.log().Error("send held execution report failed", "err", err, "clOrdId", r.ClOrdID, "execId", r.ExecID)
 			}
+			h.hold.sent(id.String(), r, time.Now())
 		}
 		h.hold.mu.Unlock()
 		if len(held) > 0 {
@@ -156,9 +157,16 @@ func (h *TradeHandler) OnLogout(id quickfix.SessionID) {
 	}
 	h.hold.mu.Lock()
 	h.hold.init()
-	h.hold.up[id.String()] = false
+	n := h.hold.down(id.String(), h.dialect(id).resendWindow(), time.Now())
 	h.hold.mu.Unlock()
+	if n > 0 {
+		h.log().Warn("session dropped: reports sent just before will be sent again after Logon (PossResend)", "session", id.String(), "count", n)
+	}
 }
+
+// DropHeld forgets reports held for down FXCubic sessions (the node is no
+// longer active; the journal decides what the next active node resends).
+func (h *TradeHandler) DropHeld() { h.hold.clear() }
 
 // Up reports whether a Trade session is logged on (drives Cancel All After).
 func (h *TradeHandler) Up() bool { return h.up.Load() > 0 }
@@ -342,6 +350,7 @@ func (h *TradeHandler) Report(r orders.ExecReport) {
 		if err := quickfix.SendToTarget(fxcubicExecReport(r, d), id); err != nil {
 			h.log().Error("send execution report failed", "err", err, "clOrdId", r.ClOrdID, "execId", r.ExecID)
 		}
+		h.hold.sent(id.String(), r, time.Now())
 		return
 	}
 	// If the session is down the message is stored with its sequence

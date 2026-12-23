@@ -1,0 +1,8 @@
+.git
+bin/
+var/
+*.log
+.env
+.env.*
+deploy/compose/dev.env
+docs/oneZero_LP_FIX_spec.pdf

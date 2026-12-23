@@ -31,12 +31,14 @@ cancels.
 | Sharding & risk | Sub-accounts routed by client (115) / symbol, each with its own key, limits and Cancel All After; pre-trade risk (kill switches, notional, client rate, net position, free-margin floor), hot reload, positions report: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Performance & chaos | Group-commit journal writes, OKX clock sync, `cmd/loadtest` (+ short run in CI), chaos suite: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) ("Performance", "Chaos suite") |
 | FXCubic dialect | FIX 4.3 sessions with Username + Password, reset on Logon, fill-or-kill all-or-nothing orders, client from tag 583, reports held across disconnects: see [`docs/FXCUBIC.md`](docs/FXCUBIC.md) |
+| Hardening | Independent review and fixes ([`docs/REVIEW.md`](docs/REVIEW.md)), state snapshots, soak tool (`cmd/soak`, `make soak-short`), pprof, failover and DR drills ([`docs/DRILLS.md`](docs/DRILLS.md)) |
+| Packaging | `Dockerfile` (distroless, non-root) and a full dev stack in [`deploy/compose`](deploy/compose/README.md) |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
 | Binary | `cmd/nexus-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
 
-Next: independent review of the order path, Docker packaging, soak tool,
-failover and DR drill runbook (milestone 8b). See "Plan of work" in `CLAUDE.md`.
+Next: the vault secrets provider (needed for production), then the
+operations console with login and roles. See "Status" in `CLAUDE.md`.
 
 FIX engine: quickfixgo v0.9.13, vendored with one patch in
 [`third_party/quickfix`](third_party/quickfix/PATCHES.md).
