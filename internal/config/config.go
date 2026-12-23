@@ -270,9 +270,17 @@ type OrderSettings struct {
 
 // SecretsConfig selects the secret provider.
 type SecretsConfig struct {
-	Provider string `json:"provider"` // "vault" (production) or "env" (dev/uat only)
-	Address  string `json:"address"`
-	Mount    string `json:"mount"`
+	// Provider: "aws" (AWS Secrets Manager; required in production) or
+	// "env" (environment variables; dev/uat only).
+	Provider string `json:"provider"`
+	// Region of the AWS secrets, e.g. "ap-south-1" (aws only).
+	Region string `json:"region"`
+	// Prefix put in front of every reference (aws only): "nexus/prod/" +
+	// "okx/sub-01" reads the secret "nexus/prod/okx/sub-01".
+	Prefix string `json:"prefix"`
+	// Endpoint overrides the regional Secrets Manager URL, e.g. a VPC
+	// endpoint (aws only; https).
+	Endpoint string `json:"endpoint"`
 }
 
 // AdminConfig for the operations console API.
@@ -474,12 +482,28 @@ func (c *Config) Validate() error {
 	if c.FIX.StoreDir == "" || c.FIX.LogDir == "" {
 		add("fix.store_dir and fix.log_dir are required")
 	}
+	switch c.Secrets.Provider {
+	case "env":
+	case "aws":
+		if c.Secrets.Region == "" {
+			add("secrets.region is required with provider aws")
+		}
+		if e := c.Secrets.Endpoint; e != "" && !strings.HasPrefix(e, "https://") &&
+			!strings.HasPrefix(e, "http://127.0.0.1:") && !strings.HasPrefix(e, "http://localhost:") {
+			add("secrets.endpoint must be an https URL (plain http only on loopback, for tests)")
+		}
+		if c.Secrets.Prefix != "" && !strings.HasSuffix(c.Secrets.Prefix, "/") {
+			add("secrets.prefix must end with \"/\" (e.g. \"nexus/prod/\")")
+		}
+	default:
+		add("secrets.provider must be \"aws\" or \"env\"")
+	}
 	if c.Environment == EnvProduction {
 		if !c.FIX.TLS.Enabled {
 			add("fix.tls.enabled must be true in production")
 		}
-		if c.Secrets.Provider != "vault" {
-			add("secrets.provider must be \"vault\" in production (env secrets are for dev/uat only)")
+		if c.Secrets.Provider != "aws" {
+			add("secrets.provider must be \"aws\" in production (env secrets are for dev/uat only)")
 		}
 		if c.OKX.Demo {
 			add("okx.demo must be false in production")

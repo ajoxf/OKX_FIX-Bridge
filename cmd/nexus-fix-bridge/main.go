@@ -156,8 +156,12 @@ func secretStore(cfg *config.Config) (secrets.Store, error) {
 			return nil, errors.New("env secrets are not allowed in production")
 		}
 		return secrets.EnvStore{}, nil
-	case "vault":
-		return nil, errors.New("vault secrets provider is not implemented yet (milestone 6)")
+	case "aws":
+		return secrets.NewAWSStore(secrets.AWSConfig{
+			Region:   cfg.Secrets.Region,
+			Prefix:   cfg.Secrets.Prefix,
+			Endpoint: cfg.Secrets.Endpoint,
+		})
 	default:
 		return nil, fmt.Errorf("unknown secrets provider %q", cfg.Secrets.Provider)
 	}

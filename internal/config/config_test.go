@@ -53,6 +53,35 @@ func TestProductionGuards(t *testing.T) {
 	}
 }
 
+func TestAWSSecretsConfig(t *testing.T) {
+	base := string(loadExample(t))
+	ok := strings.Replace(base, `"secrets": { "provider": "env" }`,
+		`"secrets": { "provider": "aws", "region": "ap-south-1", "prefix": "nexus/uat/" }`, 1)
+	c, err := Parse([]byte(ok))
+	if err != nil {
+		t.Fatalf("aws secrets config rejected: %v", err)
+	}
+	if c.Secrets.Region != "ap-south-1" || c.Secrets.Prefix != "nexus/uat/" {
+		t.Fatalf("not loaded: %+v", c.Secrets)
+	}
+	for bad, want := range map[string]string{
+		`"secrets": { "provider": "aws" }`:                                                 "secrets.region",
+		`"secrets": { "provider": "aws", "region": "ap-south-1", "endpoint": "http://x" }`: "https",
+		`"secrets": { "provider": "aws", "region": "ap-south-1", "prefix": "nexus" }`:      "prefix",
+		`"secrets": { "provider": "vault" }`:                                               `"aws" or "env"`,
+	} {
+		_, err := Parse([]byte(strings.Replace(base, `"secrets": { "provider": "env" }`, bad, 1)))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want error about %s, got %v", bad, want, err)
+		}
+	}
+	// In production, aws satisfies the secrets guard.
+	prod := strings.Replace(ok, `"environment": "uat"`, `"environment": "production"`, 1)
+	if _, err := Parse([]byte(prod)); err != nil && strings.Contains(err.Error(), "secrets.provider") {
+		t.Fatalf("aws refused in production: %v", err)
+	}
+}
+
 func TestCancelAllAfterRange(t *testing.T) {
 	b := strings.Replace(string(loadExample(t)), `"cancel_all_after_s": 15`, `"cancel_all_after_s": 5`, 1)
 	if _, err := Parse([]byte(b)); err == nil || !strings.Contains(err.Error(), "10..120") {
