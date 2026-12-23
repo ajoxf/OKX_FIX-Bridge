@@ -1,21 +1,20 @@
 // Command nexus-fix-bridge runs Nexus FIX Bridge: OKX as a FIX liquidity
-// provider for the oneZero Hub and FXCubic.
+// provider for the oneZero Hub and FXCubic, with its operations console.
 //
-// Implemented so far: FIX acceptor (Quote, Trade, DropCopy sessions with
-// password logon), OKX instrument cache, dual OKX public feeds, market data
-// (MarketDataRequest -> MarketDataSnapshotFullRefresh with stale-price pull)
-// and the admin status API. Order routing, the journal and failover land in
-// later milestones (see CLAUDE.md, "Plan of work").
+// -create-user NAME -role ROLE adds a console user (prints a one-time
+// password) and exits.
 package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -24,11 +23,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/bridge"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/console"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/pgstore"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
@@ -36,12 +40,21 @@ func main() {
 	cfgPath := flag.String("config", "configs/bridge.example.json", "path to the bridge config")
 	okxBase := flag.String("okx-base", "", "dev only: OKX base URL override, e.g. http://127.0.0.1:8443 for okx-fake")
 	check := flag.String("check", "", "health check: GET this URL (e.g. http://127.0.0.1:8080/healthz), exit 0 on HTTP 200, else 1; for container health checks")
+	newUser := flag.String("create-user", "", "add a console user with this name, print a one-time password, and exit")
+	newRole := flag.String("role", "viewer", "role for -create-user: viewer, dealer, risk or admin")
 	flag.Parse()
 	if *check != "" {
 		os.Exit(healthCheck(*check))
 	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if *newUser != "" {
+		if err := createUser(*cfgPath, *newUser, *newRole, log); err != nil {
+			fmt.Fprintln(os.Stderr, "create-user:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(*cfgPath, *okxBase, log); err != nil {
 		log.Error("bridge stopped with error", "err", err)
 		os.Exit(1)
@@ -89,13 +102,46 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	br, err := bridge.Start(ctx, bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep, ConfigPath: cfgPath})
+	// The console's settings (accounts added and limits changed in the
+	// console) apply on top of the config file, from the start.
+	cs, err := openConsoleStore(ctx, cfg, store, log)
+	if err != nil {
+		return err
+	}
+	defer cs.close()
+	opts := bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep, ConfigPath: cfgPath}
+	if cs != nil && cs.store != nil {
+		if cs.start, err = console.LoadStartAccounts(ctx, cs.store); err != nil {
+			return fmt.Errorf("console accounts: %w", err)
+		}
+		if err := console.ApplyConsoleSettings(cs.store, cs.start, cfg, log); err != nil {
+			return fmt.Errorf("console settings: %w", err)
+		}
+		start := cs.start
+		opts.ConfigHook = func(c *config.Config) error { return console.ApplyConsoleSettings(cs.store, start, c, log) }
+		size := cfg.Console.MessageLogSize
+		if size == 0 {
+			size = 20000
+		}
+		opts.MsgLog = msglog.New(size)
+	}
+
+	br, err := bridge.Start(ctx, opts)
 	if err != nil {
 		return err
 	}
 	log.Info("bridge started", "fix_sessions", len(cfg.FIX.Sessions), "instruments", len(cfg.Instruments))
 
-	admin := &http.Server{Addr: cfg.Admin.Listen, Handler: adminMux(br), ReadHeaderTimeout: 5 * time.Second}
+	consoleErr := make(chan error, 1)
+	var consoleSrv *http.Server
+	if cfg.Console.Listen != "" {
+		if consoleSrv, err = startConsole(ctx, cfg, cfgPath, cs, br, opts.MsgLog, log, consoleErr); err != nil {
+			br.Stop()
+			return err
+		}
+	}
+
+	admin := &http.Server{Addr: cfg.Admin.Listen, Handler: adminMux(br, cfg.Environment != config.EnvProduction), ReadHeaderTimeout: 5 * time.Second}
 	adminErr := make(chan error, 1)
 	go func() {
 		if err := admin.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -121,6 +167,8 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 		log.Info("shutdown requested")
 	case err := <-adminErr:
 		log.Error("admin api failed", "err", err)
+	case err := <-consoleErr:
+		log.Error("console failed", "err", err)
 	}
 
 	// Shutdown order: reject new orders -> cancel open orders -> Cancel All
@@ -128,6 +176,9 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = admin.Shutdown(shCtx)
+	if consoleSrv != nil {
+		_ = consoleSrv.Shutdown(shCtx)
+	}
 	br.Stop()
 	log.Info("bridge stopped")
 	return nil
@@ -167,7 +218,11 @@ func secretStore(cfg *config.Config) (secrets.Store, error) {
 	}
 }
 
-func adminMux(br *bridge.Bridge) *http.ServeMux {
+// adminMux serves the internal admin listener: health, readiness, metrics
+// and profiling; with legacyAPI (outside production) also the
+// unauthenticated /api/* used by local tools. In production every action
+// goes through the console (login, roles, audit).
+func adminMux(br *bridge.Bridge, legacyAPI bool) *http.ServeMux {
 	mux := http.NewServeMux()
 	// Profiling (admin network only, like the rest of this API).
 	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
@@ -195,6 +250,10 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 		}
 		http.Error(w, "no okx feed connected", http.StatusServiceUnavailable)
 	})
+	mux.Handle("GET /metrics", br.MetricsHandler())
+	if !legacyAPI {
+		return mux
+	}
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, br.Sessions())
 	})
@@ -207,18 +266,13 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 	mux.HandleFunc("GET /api/orders/open", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, br.Orders.OpenOrders())
 	})
-	// Kill switch: cancel every working order at OKX. POST only; the admin
-	// API listens on localhost / the admin network (login and roles come
-	// with the operations console).
+	// Legacy, unauthenticated (dev / UAT only): cancel every working order.
 	mux.HandleFunc("POST /api/orders/cancel-all", func(w http.ResponseWriter, _ *http.Request) {
 		n := br.Orders.CancelAll("cancel-all from the admin console")
 		slog.Warn("admin cancel-all", "orders", n)
 		writeJSON(w, map[string]int{"cancels_sent": n})
 	})
-	mux.Handle("GET /metrics", br.MetricsHandler())
-	// Risk. These change trading: POST only, admin network only; every
-	// change is logged as AUDIT and journaled. (Login and roles arrive with
-	// the operations console.)
+	// Risk (legacy API, dev / UAT only): logged as AUDIT and journaled.
 	mux.HandleFunc("GET /api/risk", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"kill_switches": br.Orders.KillSwitches(), "accounts": br.AccountSnapshots()})
 	})
@@ -277,4 +331,154 @@ func adminMux(br *bridge.Bridge) *http.ServeMux {
 		writeJSON(w, map[string]any{"role": br.HA.Role(), "changed": changed})
 	})
 	return mux
+}
+
+// consoleStore is the console's state store and the database pool it uses.
+type consoleStore struct {
+	store console.Store
+	pool  *pgxpool.Pool
+	start console.AccountsOverlay
+	seal  *console.Sealer
+}
+
+func (c *consoleStore) close() {
+	if c != nil && c.pool != nil {
+		c.pool.Close()
+	}
+}
+
+// openConsoleStore opens Postgres for the console (with migrations) and the
+// encryption key. Without a console it returns nil. Outside production a
+// missing database gives an in-memory store (users vanish on restart).
+func openConsoleStore(ctx context.Context, cfg *config.Config, sec secrets.Store, log *slog.Logger) (*consoleStore, error) {
+	if cfg.Console.Listen == "" {
+		return nil, nil
+	}
+	cs := &consoleStore{}
+	var dsn string
+	if cfg.Storage.PostgresDSNRef != "" {
+		d, err := sec.Secret(cfg.Storage.PostgresDSNRef)
+		if err != nil && cfg.Environment == config.EnvProduction {
+			return nil, fmt.Errorf("console database: %w", err)
+		}
+		dsn = d
+	}
+	if dsn != "" {
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			return nil, fmt.Errorf("console database: %w", err)
+		}
+		mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err = pgstore.Migrate(mctx, pool)
+		cancel()
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("console database migrations: %w", err)
+		}
+		cs.pool, cs.store = pool, &console.PGStore{Pool: pool}
+	} else {
+		log.Warn("CONSOLE USES AN IN-MEMORY STORE: users, audit and settings are lost on restart (dev only)")
+		cs.store = console.NewMemStore()
+	}
+	key := ""
+	if cfg.Console.EncryptionKeyRef != "" {
+		k, err := sec.Secret(cfg.Console.EncryptionKeyRef)
+		if err != nil {
+			cs.close()
+			return nil, fmt.Errorf("console encryption key: %w", err)
+		}
+		key = k
+	} else {
+		if cs.pool != nil {
+			cs.close()
+			return nil, errors.New("console.encryption_key_ref is required when the console uses a database")
+		}
+		key = base64.StdEncoding.EncodeToString([]byte(console.RandomToken(24))[:32])
+	}
+	seal, err := console.NewSealer(key)
+	if err != nil {
+		cs.close()
+		return nil, err
+	}
+	cs.seal = seal
+	return cs, nil
+}
+
+// startConsole serves the console (HTTPS when a certificate is configured).
+func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *consoleStore, br *bridge.Bridge,
+	ml *msglog.Log, log *slog.Logger, errc chan<- error) (*http.Server, error) {
+	var nets []*net.IPNet
+	for _, n := range cfg.Console.AllowedNetworks {
+		_, ipn, _ := net.ParseCIDR(n)
+		nets = append(nets, ipn)
+	}
+	tls := cfg.Console.TLSCertFile != ""
+	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: bridge.ConsoleBackend{B: br}, MsgLog: ml,
+		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, StartAccounts: cs.start, SecureCookies: tls,
+		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets})
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := cs.store.(*console.MemStore); ok {
+		u, temp, err := console.CreateUser(ctx, cs.store, "admin", console.RoleAdmin, "startup (in-memory store)", time.Now())
+		if err == nil {
+			log.Warn("DEV CONSOLE: one-time admin login (change it at first login)", "username", u.Username, "password", temp)
+		}
+	}
+	go con.Run(ctx)
+	srv := &http.Server{Addr: cfg.Console.Listen, Handler: con.Handler(), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
+	ln, err := net.Listen("tcp", cfg.Console.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("console listen: %w", err)
+	}
+	go func() {
+		var err error
+		if tls {
+			err = srv.ServeTLS(ln, cfg.Console.TLSCertFile, cfg.Console.TLSKeyFile)
+		} else {
+			log.Warn("console served WITHOUT TLS (dev only)")
+			err = srv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errc <- err
+		}
+	}()
+	log.Info("console listening", "addr", cfg.Console.Listen, "tls", tls)
+	return srv, nil
+}
+
+// createUser adds a console user from the command line.
+func createUser(cfgPath, name, role string, log *slog.Logger) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	if !console.ValidRole(role) {
+		return fmt.Errorf("role must be viewer, dealer, risk or admin")
+	}
+	if cfg.Console.Listen == "" {
+		return errors.New("the config has no console (console.listen)")
+	}
+	sec, err := secretStore(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cs, err := openConsoleStore(ctx, cfg, sec, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		return err
+	}
+	defer cs.close()
+	if cs.pool == nil {
+		return errors.New("users can only be created in a database (storage.postgres_dsn_ref)")
+	}
+	u, temp, err := console.CreateUser(ctx, cs.store, strings.ToLower(name), role, "command line", time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("User %s (%s) created.\nOne-time password: %s\nAt first login they set a new password and an authenticator app.\n", u.Username, u.Role, temp)
+	_ = log
+	return nil
 }

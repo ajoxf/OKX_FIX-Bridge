@@ -33,6 +33,15 @@
   "ha": { "mode": "lease", "lease_ttl": "3s" },
   "secrets": { "provider": "env" },
   "admin": { "listen": "127.0.0.1:8080" },
+  "console": {
+    "listen": "0.0.0.0:8443",
+    "tls_cert_file": "/etc/nexus/tls/console.crt",
+    "tls_key_file": "/etc/nexus/tls/console.key",
+    "encryption_key_ref": "console/key",
+    "allowed_networks": [],
+    "idle_timeout": "30m",
+    "max_session": "12h"
+  },
   "storage": {
     "postgres_dsn_ref": "db/bridge",
     "jetstream_urls": ["nats://nats-1:4222", "nats://nats-2:4222", "nats://nats-3:4222"],

@@ -2,6 +2,7 @@ package fixserver
 
 import (
 	"fmt"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"log/slog"
 	"sort"
 
@@ -34,6 +35,8 @@ type Options struct {
 	// AcceptLogon, when set, must return true for a Logon to be accepted
 	// (a node still taking over refuses Logons).
 	AcceptLogon func() bool
+	// MsgLog records order messages for the console's Message Log (nil: off).
+	MsgLog *msglog.Log
 }
 
 // New builds the acceptor. Session passwords are resolved from the secret
@@ -73,6 +76,7 @@ func New(o Options) (*Server, error) {
 			dialect: Dialect{Name: s.Dialect, FXCubic: o.Config.FIX.FXCubic, HeartBtInt: o.Config.FIX.HeartBtInt}}
 	}
 	a := newApp(o.Logger, sessions, router)
+	a.msgs = o.MsgLog
 	a.acceptLogon = o.AcceptLogon
 	for _, h := range o.Handlers {
 		if ra, ok := h.(RoleAware); ok {

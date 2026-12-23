@@ -162,6 +162,10 @@
   "secrets": {
     "provider": "env"
   },
+  "console": {
+    "listen": "0.0.0.0:8443",
+    "encryption_key_ref": "console/key"
+  },
   "admin": {
     "listen": "0.0.0.0:8080"
   },

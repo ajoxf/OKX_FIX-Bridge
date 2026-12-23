@@ -610,7 +610,8 @@ func (s *Server) serveAccountConfig(w http.ResponseWriter, r *http.Request) {
 		unauthorized(w)
 		return
 	}
-	writeEnvelope(w, "0", "", []map[string]string{{"posMode": okx.PosModeNet}})
+	writeEnvelope(w, "0", "", []map[string]string{{"posMode": okx.PosModeNet, "uid": "100000001",
+		"label": "nexus-fake", "perm": "read_only,trade", "ip": "203.0.113.10", "acctLv": "2"}})
 }
 
 func opResp(id, op, clOrdID string, res okx.OpResult) okx.OpResponse {

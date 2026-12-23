@@ -127,6 +127,19 @@ Done:
   prefix + reference naming, OKX keys as JSON, retries on throttling/5xx,
   errors never contain secret text; IAM policy and rotation in
   docs/OPERATIONS.md "Secrets".
+- Operations console (`internal/console`, `console.*` config): HTTPS,
+  built-in users (bcrypt) + TOTP authenticator, lockout, per-IP login
+  limit, sessions in Postgres (idle / max age), CSRF token, strict CSP,
+  optional allowed_networks; roles viewer/dealer/risk/admin; audit log
+  (Postgres + JSON log line); Monitor, Message Log (`internal/msglog`
+  ring of FIX and OKX order messages, masked), Risk & Limits (requests
+  stored as changes; overlay in Postgres applied on approval, at start
+  and at takeover), kill switches incl. new `account` scope, Exchanges
+  (connection test: vault, WS login, trade on, withdraw off, IP-bound,
+  net mode, clock, balance; add/edit applied at next start; disable =
+  account kill switch), Approvals (any admin incl. self, recorded),
+  Users; `-create-user` CLI; production admin port serves only health,
+  metrics, pprof (DEVIATIONS #35–42).
 
 Still open: hot key rotation without a restart (today: update the
 secret, restart the standby, switch over); the 72 h soak on the business's server; run market data against the real
@@ -136,9 +149,9 @@ sharding symbols across WS connections for 500 symbols (currently every feed
 carries every symbol); proving 5,000 orders/s in lease mode on
 production-class hosts (the sandbox has 2 vCPUs).
 
-Next: the operations console. Also open from the brief: the operations
-console with login/roles (admin API has no auth yet), WORM audit shipping,
-TLS, oneZero spec conformance.
+Next: WORM audit shipping, TLS on FIX, oneZero spec conformance. Also
+open: SSO for the console, QR code for authenticator setup (today: setup
+key and otpauth link).
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the
@@ -177,6 +190,13 @@ Decisions taken (change if you disagree):
   business; Nexus runs on EC2). The client is written on the standard
   library (SigV4 + IMDSv2) because the AWS SDK was not reachable from the
   build environment; HashiCorp Vault / Google are not implemented.
+- Console choices (agreed with the business): built-in users + TOTP (no
+  SSO yet), any admin may approve a change including their own
+  (recorded), console reachable from the internet over HTTPS; first
+  release covers login/roles/audit, Monitor + Message Log, Risk + kill
+  switches, Exchanges. Console state lives in Postgres (migration 00002);
+  pages are plain HTML/JS embedded in the binary (no build step, no
+  outside code).
 - Journal records are grouped: one JetStream message (kind `batch`) per
   router batch; `journal.Decode` / `Replay` expand it.
 

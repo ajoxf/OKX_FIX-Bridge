@@ -6,7 +6,7 @@
 # Two bridge nodes (one active, one hot standby) share a 3-node JetStream
 # journal and a Postgres copy. okx-fake stands in for OKX and hub-sim for the
 # oneZero Hub. The console/admin API is published on 127.0.0.1 only.
-# For OKX demo or production, see docs/DEPLOYMENT.md.
+# For OKX demo or production, see docs/OPERATIONS.md.
 
 name: nexus
 
@@ -67,13 +67,13 @@ services:
     <<: *bridge
     command: ["-config", "/etc/nexus/bridge.json", "-okx-base", "http://okx-fake:8443"]
     volumes: ["./bridge-a.json:/etc/nexus/bridge.json:ro", "bridge-a:/var/lib/nexus"]
-    ports: ["127.0.0.1:8080:8080"]
+    ports: ["127.0.0.1:8080:8080", "127.0.0.1:8443:8443"]
 
   bridge-b:
     <<: *bridge
     command: ["-config", "/etc/nexus/bridge.json", "-okx-base", "http://okx-fake:8443"]
     volumes: ["./bridge-b.json:/etc/nexus/bridge.json:ro", "bridge-b:/var/lib/nexus"]
-    ports: ["127.0.0.1:8081:8080"]
+    ports: ["127.0.0.1:8081:8080", "127.0.0.1:8444:8443"]
 
   hub-sim:
     image: nexus-fix-bridge:dev

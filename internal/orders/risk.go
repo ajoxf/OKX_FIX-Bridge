@@ -61,8 +61,8 @@ type AccountSnapshot struct {
 // KillSwitch blocks new orders (and amends) in its scope and cancels the
 // scope's working orders when turned on.
 type KillSwitch struct {
-	Scope  string    // "global", "symbol" or "client"
-	Value  string    // Hub symbol or OnBehalfOfCompID; "" for global
+	Scope  string    // "global", "symbol", "client" or "account"
+	Value  string    // Hub symbol, client or OKX account name; "" for global
 	On     bool      `json:",omitempty"`
 	Reason string    `json:",omitempty"`
 	By     string    `json:",omitempty"`
@@ -84,6 +84,8 @@ func (k KillSwitch) covers(o *order) bool {
 		return o.in.Symbol == k.Value
 	case "client":
 		return o.in.OnBehalfOf == k.Value
+	case "account":
+		return o.account == k.Value
 	}
 	return false
 }
@@ -171,8 +173,12 @@ func (r *Router) SetKillSwitch(k KillSwitch) (int, error) {
 		if k.Value == "" {
 			return 0, fmt.Errorf("kill switch scope %s needs a value", k.Scope)
 		}
+	case "account":
+		if _, ok := r.d.Gateways[k.Value]; !ok {
+			return 0, fmt.Errorf("no OKX account %q", k.Value)
+		}
 	default:
-		return 0, fmt.Errorf("kill switch scope must be global, symbol or client")
+		return 0, fmt.Errorf("kill switch scope must be global, symbol, client or account")
 	}
 	if k.At.IsZero() {
 		k.At = r.d.Now().UTC()
@@ -286,8 +292,8 @@ func (r *Router) clientLimits(client, group string) config.ClientLimits {
 	return r.risk.cfg.Defaults
 }
 
-func (r *Router) killed(symbol, client string) (KillSwitch, bool) {
-	for _, k := range []string{"global", "symbol:" + symbol, "client:" + client} {
+func (r *Router) killed(symbol, client, account string) (KillSwitch, bool) {
+	for _, k := range []string{"global", "symbol:" + symbol, "client:" + client, "account:" + account} {
 		if ks, ok := r.risk.kills[k]; ok {
 			return ks, true
 		}
@@ -435,7 +441,7 @@ func (r *Router) recordFill(o *order, base decimal.Decimal) {
 // amend: extra = additional base quantity). It returns a reject text or "".
 func (r *Router) preTrade(acct string, e instruments.Entry, client, group string, side byte, extra, notional decimal.Decimal, isNew bool) string {
 	sym := e.Config.HubSymbol
-	if k, ok := r.killed(sym, client); ok {
+	if k, ok := r.killed(sym, client, acct); ok {
 		return "kill switch " + k.key() + " is on" + reasonSuffix(k.Reason)
 	}
 	l := r.lim(e)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -71,6 +72,8 @@ type PrivateWSConfig struct {
 	MaxBackoff time.Duration
 	Dialer     *websocket.Dialer
 	Now        func() time.Time // signing clock (synced to OKX server time)
+	// MsgLog records order ops and pushes for the console (nil: off).
+	MsgLog *msglog.Log
 }
 
 // String redacts credentials.
@@ -188,6 +191,7 @@ func (p *PrivateWS) sendReady(op wsOp) error {
 	if !p.ready || p.conn == nil {
 		return ErrNotReady
 	}
+	p.cfg.MsgLog.RecordOKX("out", p.cfg.Name, op.Op, string(b))
 	_ = p.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	return p.conn.WriteMessage(websocket.TextMessage, b)
 }
@@ -297,6 +301,9 @@ func (p *PrivateWS) session(ctx context.Context) error {
 		lastRecv.Store(time.Now().UnixNano())
 		if string(msg) == "pong" {
 			continue
+		}
+		if p.cfg.MsgLog != nil {
+			p.cfg.MsgLog.RecordOKX("in", p.cfg.Name, okxKind(msg), string(msg))
 		}
 		var env struct {
 			Event string `json:"event"`
@@ -419,4 +426,67 @@ func (lp *LinkPool) CancelOrder(id string, args CancelArgs) error {
 // AmendOrder sends on the next ready link.
 func (lp *LinkPool) AmendOrder(id string, args AmendArgs) error {
 	return lp.pick(func(l *PrivateWS) error { return l.AmendOrder(id, args) })
+}
+
+// okxKind names a pushed message for the Message Log: its op, event or
+// channel.
+func okxKind(msg []byte) string {
+	var k struct {
+		Op    string `json:"op"`
+		Event string `json:"event"`
+		Arg   struct {
+			Channel string `json:"channel"`
+		} `json:"arg"`
+	}
+	_ = json.Unmarshal(msg, &k)
+	switch {
+	case k.Op != "":
+		return k.Op
+	case k.Event != "":
+		return k.Event
+	case k.Arg.Channel != "":
+		return k.Arg.Channel
+	}
+	return "message"
+}
+
+// TestLogin opens a private WebSocket, logs in with cr and closes it. It is
+// the console's connection test; it counts against the connect limit like
+// any other connection.
+func TestLogin(ctx context.Context, url string, cr Credentials, now time.Time, dialer *websocket.Dialer) error {
+	if dialer == nil {
+		dialer = websocket.DefaultDialer
+	}
+	if err := waitConnect(ctx); err != nil {
+		return err
+	}
+	conn, _, err := dialer.DialContext(ctx, url, nil)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	b, _ := json.Marshal(wsOp{Op: "login", Args: []LoginArgs{WSLogin(cr.APIKey, cr.SecretKey, cr.Passphrase, now)}})
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+		return err
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return fmt.Errorf("no login answer: %w", err)
+		}
+		var ev struct{ Event, Code, Msg string }
+		if json.Unmarshal(msg, &ev) != nil {
+			continue
+		}
+		switch ev.Event {
+		case "login":
+			return nil
+		case "error":
+			return fmt.Errorf("login refused: %s %s", ev.Code, ev.Msg)
+		}
+	}
 }

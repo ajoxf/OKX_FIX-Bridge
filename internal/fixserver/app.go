@@ -2,6 +2,7 @@ package fixserver
 
 import (
 	"crypto/subtle"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"log/slog"
 	"sync"
 	"time"
@@ -100,6 +101,8 @@ type app struct {
 
 	acceptLogon func() bool
 
+	msgs *msglog.Log
+
 	mu     sync.Mutex
 	status map[quickfix.SessionID]*SessionStatus
 	now    func() time.Time
@@ -133,13 +136,25 @@ func (a *app) OnLogout(id quickfix.SessionID) {
 	}
 }
 
-func (a *app) ToAdmin(*quickfix.Message, quickfix.SessionID) {}
+func (a *app) ToAdmin(msg *quickfix.Message, id quickfix.SessionID) {
+	if a.msgs != nil {
+		a.msgs.RecordFIX("out", id.String(), msg.String())
+	}
+}
 
-func (a *app) ToApp(*quickfix.Message, quickfix.SessionID) error { return nil }
+func (a *app) ToApp(msg *quickfix.Message, id quickfix.SessionID) error {
+	if a.msgs != nil {
+		a.msgs.RecordFIX("out", id.String(), msg.String())
+	}
+	return nil
+}
 
 // FromAdmin authenticates Logon messages against the session's password
 // (tag 554). The comparison is constant-time and the password is never logged.
 func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	if a.msgs != nil {
+		a.msgs.RecordFIX("in", id.String(), msg.String())
+	}
 	mt, err := msg.Header.GetString(tagMsgType)
 	if err != nil || mt != msgTypeLogon {
 		return nil
@@ -168,6 +183,9 @@ func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.M
 }
 
 func (a *app) FromApp(msg *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	if a.msgs != nil {
+		a.msgs.RecordFIX("in", id.String(), msg.String())
+	}
 	return a.router.Route(msg, id)
 }
 
