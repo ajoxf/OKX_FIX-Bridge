@@ -51,6 +51,7 @@ const (
 	jOutCxlRej = "out.cxlrej"   // OrderCancelReject decided
 	jOutUnexpl = "out.unexpl"   // unexplained fill (drop copy)
 	jKill      = "risk.kill"    // kill switch on / off (audited)
+	jSnapshot  = "state.snap"   // live orders and kill switches (outlive the retention window)
 )
 
 type jFillsRec struct {
@@ -272,10 +273,18 @@ func (r *Router) emit(rep ExecReport) {
 		r.replayOut = append(r.replayOut, Outbox{Key: OutboxKeyExec(rep.Session, rep.ExecID), Exec: &rep})
 		return
 	}
-	// A report is never held back for a failed journal write, but it waits
-	// for the write (and every earlier one) in a batch.
+	// A report waits for its journal write (and every earlier one in the
+	// batch). If the write fails: a report that carries a fill is held and
+	// sent once its record is written (write-ahead: the fill is safe at
+	// OKX meanwhile); a report without a fill (reject, cancel, new) is sent
+	// at once, as holding it back would leave the counterparty guessing
+	// (DEVIATIONS #34).
 	send := func() { r.d.Reporter.Report(rep) }
-	r.after(send, send, r.journal(jOutExec, rep))
+	fail := send
+	if rep.LastQty != "" {
+		fail = func() { r.journalLater(jOutExec, rep, send, "fill report "+rep.ExecID) }
+	}
+	r.after(send, fail, r.journal(jOutExec, rep))
 }
 
 func (r *Router) emitCxl(c CancelReject) {
@@ -296,15 +305,194 @@ func (r *Router) emitUnexplained(u UnexplainedFill) {
 	r.after(send, send, r.journal(jOutUnexpl, u))
 }
 
+// ---- snapshots: state that must outlive the journal's retention ----
+
+// The journal keeps 72 h. A kill switch or a resting order can live longer,
+// so the active node writes their state as snapshot records every
+// Config.SnapshotEvery; a replay that no longer has the original records
+// rebuilds them from the latest snapshot.
+
+type jSnapRec struct {
+	First  bool          // the first record of a snapshot: kill switches are exactly these
+	Kills  []KillSwitch  `json:",omitempty"`
+	Orders []jOrderState `json:",omitempty"`
+}
+
+type jOrderState struct {
+	New     jNewRec
+	HubKeys []string
+	OrdID   string
+	AvgPx   string
+	CumBase decimal.Decimal
+	FillSum decimal.Decimal
+	Trades  []string
+	Status  byte
+	Acked   bool
+	SentNew bool
+}
+
+const ordersPerSnapshot = 200
+
+// Snapshot journals the live orders and kill switches (active node).
+func (r *Router) Snapshot() error {
+	var err error
+	if !r.do(func() { err = r.snapshot() }) {
+		return fmt.Errorf("order router busy")
+	}
+	return err
+}
+
+func (r *Router) snapshot() error {
+	if r.fenced.Load() || r.d.Journal == nil {
+		return nil
+	}
+	recs := []jSnapRec{{First: true}}
+	for _, k := range r.risk.kills {
+		recs[0].Kills = append(recs[0].Kills, k)
+	}
+	for _, o := range r.live {
+		last := &recs[len(recs)-1]
+		if len(last.Orders) >= ordersPerSnapshot {
+			recs = append(recs, jSnapRec{})
+			last = &recs[len(recs)-1]
+		}
+		st := jOrderState{New: jNewRec{N: o.in, OKXID: o.okxID, OKXType: o.okxType, Base: o.baseQty, Sent: o.sentAt, Account: o.account},
+			HubKeys: o.hubKeys, OrdID: o.ordID, AvgPx: o.avgPx, CumBase: o.cumBase, FillSum: o.fillSum,
+			Status: o.status, Acked: o.acked, SentNew: o.sentNew}
+		for t := range o.trades {
+			st.Trades = append(st.Trades, t)
+		}
+		last.Orders = append(last.Orders, st)
+	}
+	for _, rec := range recs {
+		if err := r.journalNow(jSnapshot, rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applySnapshot sets kill switches and order states from a snapshot record
+// (replay). Later records apply on top, as usual.
+func (r *Router) applySnapshot(v jSnapRec) {
+	if v.First {
+		r.risk.kills = map[string]KillSwitch{}
+		for _, k := range v.Kills {
+			r.risk.kills[k.key()] = k
+		}
+	}
+	for _, st := range v.Orders {
+		o, ok := r.byOKX[st.New.OKXID]
+		if !ok {
+			ent, found := r.d.Instruments.ByHub(st.New.N.Symbol)
+			if !found {
+				r.d.Log.Error("replay: snapshot order for a symbol no longer configured", "symbol", st.New.N.Symbol, "clOrdId", st.New.OKXID)
+				continue
+			}
+			acct := st.New.Account
+			if acct == "" {
+				acct = ent.Config.Account
+			}
+			o = &order{in: st.New.N, ent: ent, account: acct, okxID: st.New.OKXID, okxType: st.New.OKXType, baseQty: st.New.Base,
+				sentAt: st.New.Sent, ackDeadline: st.New.Sent.Add(r.cfg.AckTimeout)}
+			r.byOKX[o.okxID] = o
+		}
+		o.hubKeys = st.HubKeys
+		for _, k := range st.HubKeys {
+			r.byHub[k] = o
+		}
+		o.ordID, o.avgPx, o.cumBase, o.fillSum = st.OrdID, st.AvgPx, st.CumBase, st.FillSum
+		o.status, o.acked, o.sentNew, o.final = st.Status, st.Acked, st.SentNew, false
+		o.trades = map[string]bool{}
+		for _, t := range st.Trades {
+			o.trades[t] = true
+		}
+		r.syncWorking(o)
+	}
+}
+
+// ---- backlog: journal records to write once the journal is back ----
+
+// backlogItem is a journal record that could not be written. then, if set,
+// is the effect that waits for it (a fill report).
+type backlogItem struct {
+	kind string
+	v    any
+	then func()
+	what string
+}
+
+// maxBacklog bounds the backlog. Past it, a waiting effect runs without its
+// record (logged as an error), so a fill report is never lost.
+const maxBacklog = 100000
+
+func (r *Router) journalLater(kind string, v any, then func(), what string) {
+	if r.d.Journal == nil || r.replaying {
+		if then != nil {
+			then()
+		}
+		return
+	}
+	if len(r.backlog) >= maxBacklog {
+		r.d.Log.Error("JOURNAL BACKLOG FULL: effect runs without its journal record", "what", what)
+		if then != nil {
+			then()
+		}
+		return
+	}
+	r.d.Log.Error("journal write failed; held until the journal is back", "what", what, "backlog", len(r.backlog)+1)
+	r.backlog = append(r.backlog, backlogItem{kind: kind, v: v, then: then, what: what})
+}
+
+// retryBacklog writes held records in order (at most once a second while
+// the journal is down) and runs their effects.
+func (r *Router) retryBacklog(now time.Time) {
+	if len(r.backlog) == 0 || now.Before(r.nextRetry) {
+		return
+	}
+	r.nextRetry = now.Add(time.Second)
+	for len(r.backlog) > 0 {
+		it := r.backlog[0]
+		if err := r.journalNow(it.kind, it.v); err != nil {
+			return
+		}
+		r.backlog = r.backlog[1:]
+		if it.then != nil {
+			it.then()
+		}
+	}
+	r.backlog = nil
+	r.d.Log.Warn("journal back: held records written")
+}
+
+// Backlog is the number of journal records waiting for the journal.
+func (r *Router) Backlog() int {
+	n := 0
+	r.do(func() { n = len(r.backlog) })
+	return n
+}
+
 // ---- replay ----
 
 // Reset forgets every order (before a replay on promotion).
-func (r *Router) Reset() {
-	r.doWait(func() {
+//
+// Risk state derived from orders (working totals, fills since the last
+// account read, the account reads) is rebuilt too: the promotion reads the
+// accounts again before taking orders.
+func (r *Router) Reset() error {
+	if !r.doWait(func() {
 		r.byOKX, r.byHub, r.reqs = map[string]*order{}, map[string]*order{}, map[string]*order{}
+		r.live, r.knownIDs = map[string]*order{}, map[string]time.Time{}
 		r.unexplained, r.cancelQueue = map[string]time.Time{}, nil
 		r.risk.kills = map[string]KillSwitch{}
-	}, 5*time.Second)
+		r.risk.working = map[string]*[2]decimal.Decimal{}
+		r.risk.fills = map[string]*series{}
+		r.risk.snaps = map[string]AccountSnapshot{}
+		r.backlog = nil // the journal is the source of truth after a takeover
+	}, 30*time.Second) {
+		return fmt.Errorf("order router busy: reset not done")
+	}
+	return nil
 }
 
 // Replay rebuilds order state from the journal (records in journal order)
@@ -313,9 +501,17 @@ func (r *Router) Reset() {
 // OKX events, once each, in order. The caller resends those that never
 // reached the FIX store.
 func (r *Router) Replay(recs []JournalRecord) ([]Outbox, error) {
-	var out []Outbox
-	var rerr error
+	type result struct {
+		out []Outbox
+		err error
+	}
+	// The closure keeps its own variables: if the wait times out it may
+	// still run later, and must not write anything the caller reads.
+	res := make(chan result, 1)
 	ok := r.doWait(func() {
+		var out []Outbox
+		var rerr error
+		defer func() { res <- result{out, rerr} }()
 		r.replaying = true
 		r.replayOut = nil
 		defer func() { r.replaying, r.replayOut = false, nil }()
@@ -327,6 +523,7 @@ func (r *Router) Replay(recs []JournalRecord) ([]Outbox, error) {
 			}
 		}
 		for i, rec := range recs {
+			r.replayAt = rec.Time
 			o, err := r.replayOne(rec)
 			if err != nil {
 				rerr = fmt.Errorf("journal record %d (%s): %w", i, rec.Kind, err)
@@ -356,7 +553,8 @@ func (r *Router) Replay(recs []JournalRecord) ([]Outbox, error) {
 	if !ok {
 		return nil, fmt.Errorf("replay timed out")
 	}
-	return out, rerr
+	got := <-res
+	return got.out, got.err
 }
 
 // Resend sends reports decided before a failover that never reached the FIX
@@ -400,6 +598,12 @@ func (r *Router) replayOne(rec JournalRecord) (*Outbox, error) {
 		r.byOKX[v.OKXID] = o
 		r.byHub[key] = o
 		r.addWorking(o)
+	case jSnapshot:
+		var v jSnapRec
+		if err := json.Unmarshal(rec.Data, &v); err != nil {
+			return nil, err
+		}
+		r.applySnapshot(v)
 	case jDrop:
 		var v jIDRec
 		if err := json.Unmarshal(rec.Data, &v); err != nil {

@@ -28,12 +28,20 @@ func main() {
 	dict := flag.String("dict", "spec/ONEZERO44.xml", "FIX data dictionary")
 	symbols := flag.String("symbols", "BTCUSD", "comma-separated Hub symbols to subscribe (empty: none)")
 	depth := flag.Int("depth", 5, "market depth to request")
+	altHost := flag.String("alt-host", "", "standby bridge host (host list failover), same ports")
 	flag.Parse()
+	var altHosts []string
+	var altQ, altT []int
+	if *altHost != "" {
+		altHosts, altQ, altT = []string{*altHost}, []int{*qPort}, []int{*tPort}
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	c, err := hubsim.Start(log, 30, *dict, []hubsim.Session{
-		{Name: "quote", SenderCompID: *hubQ, TargetCompID: *brQ, Host: *host, Port: *qPort, Password: os.Getenv("HUBSIM_QUOTE_PASSWORD")},
-		{Name: "trade", SenderCompID: *hubT, TargetCompID: *brT, Host: *host, Port: *tPort, Password: os.Getenv("HUBSIM_TRADE_PASSWORD")},
+		{Name: "quote", SenderCompID: *hubQ, TargetCompID: *brQ, Host: *host, Port: *qPort, AltHosts: altHosts, AltPorts: altQ,
+			Password: os.Getenv("HUBSIM_QUOTE_PASSWORD")},
+		{Name: "trade", SenderCompID: *hubT, TargetCompID: *brT, Host: *host, Port: *tPort, AltHosts: altHosts, AltPorts: altT,
+			Password: os.Getenv("HUBSIM_TRADE_PASSWORD")},
 	})
 	if err != nil {
 		log.Error("start", "err", err)

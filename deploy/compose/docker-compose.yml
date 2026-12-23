@@ -1,0 +1,86 @@
+# Nexus FIX Bridge: a complete local trial environment.
+#
+#   cp deploy/compose/dev.env.example deploy/compose/dev.env   # then edit it
+#   docker compose -f deploy/compose/docker-compose.yml up --build
+#
+# Two bridge nodes (one active, one hot standby) share a 3-node JetStream
+# journal and a Postgres copy. okx-fake stands in for OKX and hub-sim for the
+# oneZero Hub. The console/admin API is published on 127.0.0.1 only.
+# For OKX demo or production, see docs/DEPLOYMENT.md.
+
+name: nexus
+
+x-js: &js
+  image: nats:2.10-alpine
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+    interval: 5s
+    retries: 30
+
+x-bridge: &bridge
+  build: { context: ../.., dockerfile: Dockerfile }
+  image: nexus-fix-bridge:dev
+  restart: unless-stopped
+  env_file: dev.env
+  depends_on:
+    js1: { condition: service_healthy }
+    js2: { condition: service_healthy }
+    js3: { condition: service_healthy }
+    postgres: { condition: service_healthy }
+    okx-fake: { condition: service_started }
+  stop_grace_period: 20s
+
+services:
+  js1:
+    <<: *js
+    command: ["-n", "js1", "-js", "-sd", "/data", "-m", "8222", "--cluster_name", "nexus", "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://js2:6222,nats://js3:6222"]
+    volumes: ["js1:/data"]
+  js2:
+    <<: *js
+    command: ["-n", "js2", "-js", "-sd", "/data", "-m", "8222", "--cluster_name", "nexus", "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://js1:6222,nats://js3:6222"]
+    volumes: ["js2:/data"]
+  js3:
+    <<: *js
+    command: ["-n", "js3", "-js", "-sd", "/data", "-m", "8222", "--cluster_name", "nexus", "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://js1:6222,nats://js2:6222"]
+    volumes: ["js3:/data"]
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: dev.env
+    environment: { POSTGRES_USER: nexus, POSTGRES_DB: nexus }
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "nexus"]
+      interval: 3s
+      retries: 30
+    volumes: ["pg:/var/lib/postgresql/data"]
+
+  okx-fake:
+    image: nexus-fix-bridge:dev
+    build: { context: ../.., dockerfile: Dockerfile }
+    entrypoint: ["/usr/local/bin/okx-fake", "-listen", "0.0.0.0:8443"]
+    restart: unless-stopped
+    healthcheck: { disable: true }
+
+  bridge-a:
+    <<: *bridge
+    command: ["-config", "/etc/nexus/bridge.json", "-okx-base", "http://okx-fake:8443"]
+    volumes: ["./bridge-a.json:/etc/nexus/bridge.json:ro", "bridge-a:/var/lib/nexus"]
+    ports: ["127.0.0.1:8080:8080"]
+
+  bridge-b:
+    <<: *bridge
+    command: ["-config", "/etc/nexus/bridge.json", "-okx-base", "http://okx-fake:8443"]
+    volumes: ["./bridge-b.json:/etc/nexus/bridge.json:ro", "bridge-b:/var/lib/nexus"]
+    ports: ["127.0.0.1:8081:8080"]
+
+  hub-sim:
+    image: nexus-fix-bridge:dev
+    entrypoint: ["/usr/local/bin/hub-sim", "-host", "bridge-a", "-alt-host", "bridge-b", "-symbols", "BTCUSD,XAUUSD"]
+    env_file: dev.env
+    depends_on: [bridge-a, bridge-b]
+    restart: unless-stopped
+    healthcheck: { disable: true }
+
+volumes: { js1: {}, js2: {}, js3: {}, pg: {}, bridge-a: {}, bridge-b: {} }

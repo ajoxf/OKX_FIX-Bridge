@@ -93,6 +93,9 @@ type Options struct {
 	// against okx-fake only).
 	LoadTestObserve      func(stage string, d time.Duration)
 	LoadTestNoRateLimits bool
+	// JournalWait bounds the retries of the first journal connection
+	// (default 2 min).
+	JournalWait time.Duration
 }
 
 // Bridge is a running instance.
@@ -129,8 +132,9 @@ type Bridge struct {
 	wg       sync.WaitGroup
 	log      *slog.Logger
 
-	mu        sync.Mutex
-	feedState map[string]bool
+	mu         sync.Mutex
+	feedState  map[string]bool
+	fillsSince map[string]time.Time // per account: where the next fills read starts
 }
 
 // Start loads instruments, starts the OKX feeds and the market data engine,
@@ -170,7 +174,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{Instruments: inst, Clock: clock, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, cfg: c, cfgPath: o.ConfigPath,
+	b := &Bridge{Instruments: inst, Clock: clock, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, fillsSince: map[string]time.Time{}, cfg: c, cfgPath: o.ConfigPath,
 		acctSnap: map[string]orders.AccountSnapshot{}}
 	b.metrics = newMetrics(b)
 
@@ -270,6 +274,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	router := orders.New(orders.Config{
 		QueueSize: c.Orders.QueueSize, ExpTime: c.Orders.ExpTime.Duration,
 		AckTimeout: c.Orders.AckTimeout.Duration, LookupWindow: c.Orders.LookupWindow.Duration,
+		Retain: c.Orders.Retain.Duration, FillsLookback: c.Orders.FillsLookback.Duration,
 	}, orders.Deps{
 		Instruments: inst, Prices: eng, Gateways: gateways,
 		PosMode: func(acct string) string { return posModes[acct] },
@@ -315,9 +320,23 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 	var elector ha.Elector
 	if c.HA.Mode == "lease" {
-		jctx, jcancel := context.WithTimeout(ctx, 30*time.Second)
-		elector, err = b.connectJournal(jctx, c, o.Logger)
-		jcancel()
+		// A JetStream cluster that is still forming (all nodes starting
+		// together) times out stream creation: retry for up to 2 minutes
+		// before giving up. The node takes no Logons meanwhile.
+		deadline := time.Now().Add(o.journalWait())
+		for attempt := 1; ; attempt++ {
+			jctx, jcancel := context.WithTimeout(ctx, 30*time.Second)
+			elector, err = b.connectJournal(jctx, c, o.Logger)
+			jcancel()
+			if err == nil || ctx.Err() != nil || time.Now().After(deadline) {
+				break
+			}
+			o.Logger.Warn("journal not ready; retrying", "attempt", attempt, "err", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
 		if err != nil {
 			cancel()
 			return nil, err
@@ -368,6 +387,9 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 	b.goRun(func() { inst.Refresh(runCtx, every) })
 	b.goRun(func() { b.clockLoop(runCtx, 5*time.Minute) })
+	if c.HA.Mode == "lease" {
+		b.goRun(func() { b.snapshotLoop(runCtx, c.Orders.SnapshotEvery.Duration) })
+	}
 	caaEvery := o.CAAEvery
 	if caaEvery == 0 {
 		caaEvery = 5 * time.Second
@@ -472,6 +494,9 @@ func (b *Bridge) demote() {
 	b.Orders.SetFenced(true)
 	b.ready.Store(false)
 	b.stopFIX()
+	if b.journal != nil {
+		b.Trades.DropHeld() // the journal decides what the next active node resends
+	}
 	b.log.Warn("node is STANDBY: orders fenced, FIX ports closed")
 }
 
@@ -486,7 +511,9 @@ func (b *Bridge) promote(ctx context.Context) error {
 	start := time.Now()
 	var outbox []orders.Outbox
 	if b.journal != nil {
-		b.Orders.Reset()
+		if err := b.Orders.Reset(); err != nil {
+			return err
+		}
 		var recs []orders.JournalRecord
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		_, err := b.journal.Replay(rctx, func(_ uint64, r journal.Record) error {
@@ -538,6 +565,9 @@ func (b *Bridge) promote(ctx context.Context) error {
 		return errors.New("demoted during promotion")
 	}
 	b.Orders.SetFenced(false)
+	b.mu.Lock()
+	b.fillsSince = map[string]time.Time{} // first pass after takeover: full lookback
+	b.mu.Unlock()
 	for _, a := range b.accounts {
 		if err := b.Reconcile(ctx, a.Name); err != nil {
 			b.log.Error("reconciliation during promotion failed; continuing (alerts show breaks)", "account", a.Name, "err", err)
@@ -548,6 +578,11 @@ func (b *Bridge) promote(ctx context.Context) error {
 	}
 	if n := b.Orders.EnforceKillSwitches(); n > 0 {
 		b.log.Warn("kill switches enforced after takeover", "cancels", n)
+	}
+	if b.journal != nil {
+		if err := b.Orders.Snapshot(); err != nil {
+			b.log.Error("state snapshot after takeover failed; retried by the snapshot loop", "err", err)
+		}
 	}
 	if b.HA.Role() != ha.Active {
 		return errors.New("demoted during promotion")
@@ -737,6 +772,23 @@ func (b *Bridge) connectJournal(ctx context.Context, c *config.Config, log *slog
 	}
 	b.journal, b.fixStore = j, fs
 	return lease, nil
+}
+
+// snapshotLoop journals live orders and kill switches (active node only;
+// on a standby the router is fenced and Snapshot does nothing).
+func (b *Bridge) snapshotLoop(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := b.Orders.Snapshot(); err != nil {
+			b.log.Error("state snapshot failed", "err", err)
+		}
+	}
 }
 
 // clockLoop resyncs the OKX clock (every node: a standby signs logins too).
@@ -1068,31 +1120,54 @@ func (b *Bridge) reconcile(ctx context.Context, account string) error {
 	if !ok {
 		return fmt.Errorf("unknown account %s", account)
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	start := time.Now()
+	// Working orders: one lookup each, within their own time budget, so a
+	// long list never starves the open-orders and fills checks.
+	lctx, lcancel := context.WithTimeout(ctx, 20*time.Second)
+	var lookErr error
 	for _, ref := range b.Orders.Working() {
 		if ref.Account != account {
 			continue
 		}
-		u, err := b.rest.GetOrder(rctx, cr, ref.InstID, ref.ClOrdID)
+		u, err := b.rest.GetOrder(lctx, cr, ref.InstID, ref.ClOrdID)
 		switch {
 		case errors.Is(err, okx.ErrOrderNotFound):
 			continue // the router's own lookup decides an unacked order
 		case err != nil:
-			return fmt.Errorf("order %s: %w", ref.ClOrdID, err)
+			lookErr = fmt.Errorf("order %s: %w", ref.ClOrdID, err)
+		}
+		if lookErr != nil {
+			break
 		}
 		b.Orders.OnReconciled(u)
 	}
+	lcancel()
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	open, err := b.rest.PendingOrders(rctx, cr)
 	if err != nil {
 		return fmt.Errorf("open orders: %w", err)
 	}
 	b.metrics.reconBreak.WithLabelValues(account).Set(float64(b.Orders.OnOpenOrders(account, open)))
-	fills, err := b.rest.Fills(rctx, cr, time.Now().Add(-72*time.Hour))
+	// First pass after a start or takeover: the full lookback. Later
+	// passes: from 15 minutes before the previous pass started.
+	since := time.Now().Add(-b.cfg.Orders.FillsLookback.Duration)
+	b.mu.Lock()
+	if t, ok := b.fillsSince[account]; ok {
+		since = t
+	}
+	b.mu.Unlock()
+	fills, err := b.rest.Fills(rctx, cr, since)
 	if err != nil {
 		return fmt.Errorf("fills: %w", err)
 	}
 	b.Orders.OnFills(account, fills)
+	if lookErr != nil {
+		return lookErr
+	}
+	b.mu.Lock()
+	b.fillsSince[account] = start.Add(-15 * time.Minute)
+	b.mu.Unlock()
 	return nil
 }
 
@@ -1157,6 +1232,14 @@ func (b *Bridge) OrderLinksReady() map[string][2]int {
 		out[name] = [2]int{p.Ready(), len(p.Links())}
 	}
 	return out
+}
+
+// journalWait is how long Start keeps retrying the journal connection.
+func (o Options) journalWait() time.Duration {
+	if o.JournalWait > 0 {
+		return o.JournalWait
+	}
+	return 2 * time.Minute
 }
 
 // routerJournal adapts the JetStream journal to the router's interfaces,

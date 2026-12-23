@@ -89,7 +89,7 @@ func (c *Cluster) startServer(i int) {
 		c.t.Fatal(err)
 	}
 	go s.Start()
-	if !s.ReadyForConnections(10 * time.Second) {
+	if !s.ReadyForConnections(30 * time.Second) {
 		c.t.Fatalf("nats server %d not ready", i)
 	}
 	if i < len(c.Servers) {

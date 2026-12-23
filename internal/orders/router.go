@@ -31,6 +31,10 @@ type Config struct {
 	// Retain finished orders this long for status requests, duplicate
 	// ClOrdID checks and late OKX events (default 24 h).
 	Retain time.Duration
+	// FillsLookback is how far back reconciliation reads OKX fills on its
+	// first pass after a start or takeover (later passes read from the
+	// previous one); ids of pruned orders are kept this long (default 72h).
+	FillsLookback time.Duration
 }
 
 // Deps are the router's collaborators.
@@ -183,13 +187,27 @@ type Router struct {
 	risk riskState
 	// Group commit (AsyncJournal only): journal entries of a batch of
 	// events are published together; effects wait for their acks.
+	// live holds the orders that are not final (timers, cancels and
+	// kill-switch scans run over these, not over a day of history).
+	live map[string]*order
+	// knownIDs are orders pruned from memory (final, older than Retain)
+	// whose fills reconciliation may still return.
+	knownIDs map[string]time.Time
+	stopped  chan struct{} // closed when Run returns
+	// backlog holds journal records that failed and must be written before
+	// their effect (fill reports) or for durability (kill switches, drops).
+	backlog   []backlogItem
+	nextRetry time.Time
+	lastPrune time.Time
+
 	async    AsyncJournal
 	batching bool
 	pending  []JournalItem
 	effects  []effect
 
-	replaying bool     // rebuilding from the journal: nothing is sent
-	replayOut []Outbox // reports regenerated during a replay
+	replaying bool      // rebuilding from the journal: nothing is sent
+	replayOut []Outbox  // reports regenerated during a replay
+	replayAt  time.Time // journal time of the record being replayed
 }
 
 // New creates a router.
@@ -215,6 +233,9 @@ func New(cfg Config, d Deps) *Router {
 	if cfg.Retain <= 0 {
 		cfg.Retain = 24 * time.Hour
 	}
+	if cfg.FillsLookback <= 0 {
+		cfg.FillsLookback = 72 * time.Hour
+	}
 	if d.Now == nil {
 		d.Now = time.Now
 	}
@@ -223,7 +244,8 @@ func New(cfg Config, d Deps) *Router {
 	}
 	r := &Router{cfg: cfg, d: d, ev: make(chan event, cfg.QueueSize),
 		byOKX: map[string]*order{}, byHub: map[string]*order{}, reqs: map[string]*order{}, unexplained: map[string]time.Time{},
-		limits: map[string]*rate.Limiter{}, risk: newRiskState()}
+		limits: map[string]*rate.Limiter{}, risk: newRiskState(), live: map[string]*order{}, stopped: make(chan struct{}),
+		knownIDs: map[string]time.Time{}}
 	if d.Journal != nil {
 		r.async, _ = d.Journal.(AsyncJournal)
 	}
@@ -315,17 +337,37 @@ func (r *Router) OnOpenOrders(account string, open []okx.OrderUpdate) int {
 // do runs f on the Run goroutine and waits (bounded) for it.
 func (r *Router) do(f func()) bool { return r.doWait(f, 2*time.Second) }
 
+// doWait runs f on the Run goroutine and waits for it. It gives up only if
+// the request cannot be queued within a second (queue full) or the router
+// has stopped: once queued, f is waited for, so no caller ever returns while
+// f may still write the caller's variables. wait only sets when a slow call
+// is logged.
 func (r *Router) doWait(f func(), wait time.Duration) bool {
 	done := make(chan struct{})
 	select {
 	case r.ev <- event{call: func() { f(); r.flushKeep(); close(done) }}:
+	case <-r.stopped:
+		return false
 	case <-time.After(time.Second):
 		return false
 	}
 	select {
 	case <-done:
 		return true
+	case <-r.stopped:
 	case <-time.After(wait):
+		r.d.Log.Warn("order router call is slow; still waiting", "after", wait)
+		select {
+		case <-done:
+			return true
+		case <-r.stopped:
+		}
+	}
+	// Run returned: f either ran in full already or never will.
+	select {
+	case <-done:
+		return true
+	default:
 		return false
 	}
 }
@@ -339,11 +381,7 @@ func (r *Router) Stats() Stats {
 		for k, v := range r.stats.RejectsBy {
 			s.RejectsBy[k] = v
 		}
-		for _, o := range r.byOKX {
-			if !o.final {
-				s.Open++
-			}
-		}
+		s.Open = uint64(len(r.live))
 	})
 	return s
 }
@@ -352,10 +390,7 @@ func (r *Router) Stats() Stats {
 func (r *Router) OpenOrders() []OpenOrder {
 	var out []OpenOrder
 	r.do(func() {
-		for _, o := range r.byOKX {
-			if o.final {
-				continue
-			}
+		for _, o := range r.live {
 			p := ""
 			if o.pend != nil {
 				p = map[byte]string{'c': "cancel", 'r': "amend", 'x': "cancel (bridge)"}[o.pend.kind]
@@ -377,7 +412,8 @@ type Ref struct{ Account, InstID, ClOrdID string }
 func (r *Router) Working() []Ref {
 	var out []Ref
 	r.do(func() {
-		cut := r.d.Now().Add(-r.cfg.Retain)
+		now := r.d.Now()
+		cut := now.Add(-r.cfg.Retain)
 		for id, o := range r.byOKX {
 			if o.final {
 				if o.finished.Before(cut) {
@@ -385,13 +421,22 @@ func (r *Router) Working() []Ref {
 					for _, k := range o.hubKeys {
 						delete(r.byHub, k)
 					}
+					// Remember the id while reconciliation can still see
+					// its fills, so they are not taken for unexplained ones.
+					r.knownIDs[id] = o.finished
 				}
 				continue
 			}
 			out = append(out, Ref{Account: o.account, InstID: o.ent.Config.InstID, ClOrdID: o.okxID})
 		}
+		keep := now.Add(-r.cfg.FillsLookback - time.Hour)
+		for id, t := range r.knownIDs {
+			if t.Before(keep) {
+				delete(r.knownIDs, id)
+			}
+		}
 		for tid, t := range r.unexplained {
-			if t.Before(cut) {
+			if t.Before(keep) {
 				delete(r.unexplained, tid)
 			}
 		}
@@ -456,6 +501,9 @@ func (r *Router) newFills(fe fillsEvent) []okx.Fill {
 			}
 			continue
 		}
+		if _, old := r.knownIDs[f.ClOrdID]; old && f.ClOrdID != "" {
+			continue // our order, reported when it filled, since pruned
+		}
 		if _, seen := r.unexplained[fe.account+"|"+f.InstID+"|"+f.TradeID]; !seen {
 			out = append(out, f)
 		}
@@ -467,6 +515,25 @@ func (r *Router) newFills(fe fillsEvent) []okx.Fill {
 func pushFingerprint(u *okx.OrderUpdate) string {
 	return u.State + "|" + u.AccFillSz + "|" + u.TradeID + "|" + u.OrdID + "|" + u.ReqID + "|" +
 		u.AmendResult + "|" + u.UTime + "|" + u.Code + "|" + u.CancelSource
+}
+
+func decOr0(s string) decimal.Decimal {
+	d, err := decimal.NewFromString(s)
+	if err != nil {
+		return decimal.Zero
+	}
+	return d
+}
+
+// deltaPx is the average price of the quantity added between two OKX
+// average prices: (avgNew*cumNew - avgOld*cumOld) / delta. Rounded to 12
+// decimal places only if the division does not end (a reported average of
+// a slice of fills, never an order price).
+func deltaPx(avgOld, cumOld, avgNew, cumNew, delta decimal.Decimal) (decimal.Decimal, bool) {
+	if !avgNew.IsPositive() || !delta.IsPositive() || (cumOld.IsPositive() && !avgOld.IsPositive()) {
+		return decimal.Zero, false
+	}
+	return avgNew.Mul(cumNew).Sub(avgOld.Mul(cumOld)).DivRound(delta, 12), true
 }
 
 // heldPx is the price of a fill reported in one piece: OKX's average price
@@ -509,6 +576,7 @@ const maxBatch = 512
 
 // Run processes events until ctx ends.
 func (r *Router) Run(ctx context.Context) {
+	defer close(r.stopped)
 	t := time.NewTicker(50 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -836,6 +904,10 @@ func (r *Router) onNew(n NewOrder) {
 		}
 	}, func() {
 		drop()
+		// The batch may have been stored even though its ack was lost:
+		// record the drop when the journal is back, so a replay does not
+		// rebuild the order and reject it a second time.
+		r.journalLater(jDrop, jIDRec{OKXID: okxID}, nil, "dropped order "+okxID)
 		r.reject(n, "journal unavailable; order not sent to OKX")
 	}, jerr)
 }
@@ -1198,7 +1270,7 @@ func (r *Router) statusReply(rep ExecReport) {
 
 func (r *Router) cancelAll(reason string) int {
 	n := 0
-	for _, o := range r.byOKX {
+	for _, o := range r.live {
 		if o.final || (o.pend != nil && o.pend.kind != 'r') {
 			continue
 		}
@@ -1318,6 +1390,7 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 
 	acc, _ := decimal.NewFromString(orZero(u.AccFillSz))
 	accBase := o.ent.Spec.SzToBase(acc)
+	prevAvg := decOr0(o.avgPx)
 	if u.AvgPx != "" && u.AvgPx != "0" {
 		o.avgPx = u.AvgPx
 	}
@@ -1355,6 +1428,15 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 			o.status = st
 		}
 		px, _ := decimal.NewFromString(orZero(firstNonEmpty(u.FillPx, u.AvgPx)))
+		if tradeSz := o.ent.Spec.SzToBase(decOr0(u.FillSz)); u.TradeID == "" || delta.GreaterThan(tradeSz) {
+			// This report covers more than this one trade (pushes were
+			// missed, or the source is a lookup): its price is the average
+			// of the new quantity, from OKX's average prices, not the last
+			// trade's price.
+			if p, ok := deltaPx(prevAvg, o.cumBase.Sub(delta), decOr0(u.AvgPx), o.cumBase, delta); ok {
+				px = p
+			}
+		}
 		if o.in.AllOrNothing && st != StatusFilled {
 			// Fill-or-kill across several OKX trades: the counterparty has
 			// no partial status, so the fill is reported once, complete.
@@ -1561,7 +1643,15 @@ func (r *Router) checkTimers(ctx context.Context) {
 		}
 	}
 	now := r.d.Now()
-	for _, o := range r.byOKX {
+	r.retryBacklog(now)
+	if now.Sub(r.lastPrune) > time.Minute {
+		r.lastPrune = now
+		r.pruneClients(now)
+	}
+	if r.fenced.Load() {
+		return // a standby does not look orders up (the active node does)
+	}
+	for _, o := range r.live {
 		if o.final || o.lookupBusy || now.Before(o.nextLookup) {
 			continue
 		}

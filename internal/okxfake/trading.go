@@ -901,3 +901,29 @@ func (s *Server) Expired() int {
 	defer t.mu.Unlock()
 	return t.expired
 }
+
+// Prune forgets finished orders and fills older than age (long soak runs;
+// real OKX keeps history, the fake does not need to).
+func (s *Server) Prune(age time.Duration) {
+	t := s.trading()
+	cut := time.Now().Add(-age).UnixMilli()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, o := range t.orders {
+		if (o.State == "filled" || o.State == "canceled") && msOr0(o.UTime) < cut {
+			delete(t.orders, id)
+		}
+	}
+	keep := t.fills[:0]
+	for _, f := range t.fills {
+		if msOr0(f.Ts) >= cut {
+			keep = append(keep, f)
+		}
+	}
+	t.fills = keep
+}
+
+func msOr0(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}

@@ -21,6 +21,7 @@ import (
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8443", "listen address")
+	retain := flag.Duration("retain", 0, "forget finished orders and fills older than this (long soak runs); 0 keeps all")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
@@ -29,6 +30,14 @@ func main() {
 	go walk(fake, "BTC-USDT", decimal.NewFromInt(50000), decimal.RequireFromString("0.1"), "1.25")
 	go walk(fake, "ETH-USDT", decimal.NewFromInt(3000), decimal.RequireFromString("0.01"), "10")
 	go walk(fake, "BTC-USDT-SWAP", decimal.NewFromInt(50010), decimal.RequireFromString("0.1"), "250")
+	go walk(fake, "XAU-USDT-SWAP", decimal.NewFromInt(2600), decimal.RequireFromString("0.01"), "500")
+	if *retain > 0 {
+		go func() {
+			for range time.Tick(time.Minute) {
+				fake.Prune(*retain)
+			}
+		}()
+	}
 
 	log.Info("okx-fake listening", "addr", *listen)
 	srv := &http.Server{Addr: *listen, Handler: fake.Handler(), ReadHeaderTimeout: 5 * time.Second}

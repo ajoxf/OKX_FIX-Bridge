@@ -1,0 +1,179 @@
+{
+  "environment": "uat",
+  "node_id": "bridge-a",
+  "fix": {
+    "begin_string": "FIX.4.4",
+    "data_dictionary": "spec/ONEZERO44.xml",
+    "store_dir": "/var/lib/nexus/fix/store",
+    "log_dir": "/var/lib/nexus/fix/log",
+    "heartbeat_int": 30,
+    "tls": {
+      "enabled": false,
+      "cert_file": "",
+      "key_file": ""
+    },
+    "sessions": [
+      {
+        "role": "quote",
+        "sender_comp_id": "OKXBridge_Q",
+        "target_comp_id": "API-MentoMarkets_OKX_Q",
+        "port": 10528,
+        "password_ref": "fix/okx_live_q"
+      },
+      {
+        "role": "trade",
+        "sender_comp_id": "OKXBridge_T",
+        "target_comp_id": "API-MentoMarkets_OKX_T",
+        "port": 10529,
+        "password_ref": "fix/okx_live_t"
+      },
+      {
+        "role": "dropcopy",
+        "sender_comp_id": "OKXBridge_DC",
+        "target_comp_id": "RISK_DC",
+        "port": 10530,
+        "password_ref": "fix/okx_dropcopy"
+      },
+      {
+        "role": "quote",
+        "dialect": "fxcubic",
+        "sender_comp_id": "NEXUS_Q",
+        "target_comp_id": "FXCUBIC_Q",
+        "port": 10538,
+        "username": "[FXCUBIC USERNAME]",
+        "password_ref": "fix/fxcubic_q"
+      },
+      {
+        "role": "trade",
+        "dialect": "fxcubic",
+        "sender_comp_id": "NEXUS_T",
+        "target_comp_id": "FXCUBIC_T",
+        "port": 10539,
+        "username": "[FXCUBIC USERNAME]",
+        "password_ref": "fix/fxcubic_t"
+      }
+    ],
+    "fxcubic": {
+      "data_dictionary": "spec/FXCUBIC43.xml",
+      "fill_exec_type": "2",
+      "echo_link_id": true,
+      "require_link_id": false,
+      "hold_reports": 100000
+    }
+  },
+  "okx": {
+    "domain": "www.okx.com",
+    "demo": true
+  },
+  "accounts": [
+    {
+      "name": "OKX-UAT",
+      "vault_ref": "okx/uat-demo",
+      "order_links": 2,
+      "max_orders_per_2s": 200,
+      "cancel_all_after_s": 15,
+      "free_margin_floor": "1000",
+      "enabled": true
+    }
+  ],
+  "instruments": [
+    {
+      "hub_symbol": "BTCUSD",
+      "inst_id": "BTC-USDT",
+      "inst_type": "SPOT",
+      "td_mode": "cash",
+      "account": "OKX-UAT",
+      "lot_multiplier": "1",
+      "price_collar_pct": "1.0",
+      "max_order_qty": "5",
+      "max_net_position": "20",
+      "market_data": true,
+      "trading": true
+    },
+    {
+      "hub_symbol": "ETHUSD",
+      "inst_id": "ETH-USDT",
+      "inst_type": "SPOT",
+      "td_mode": "cash",
+      "account": "OKX-UAT",
+      "lot_multiplier": "1",
+      "price_collar_pct": "1.0",
+      "max_order_qty": "50",
+      "max_net_position": "200",
+      "market_data": true,
+      "trading": true
+    },
+    {
+      "hub_symbol": "BTCUSD.perp",
+      "inst_id": "BTC-USDT-SWAP",
+      "inst_type": "SWAP",
+      "td_mode": "cross",
+      "account": "OKX-UAT",
+      "lot_multiplier": "1",
+      "price_collar_pct": "1.0",
+      "max_order_qty": "5",
+      "max_net_position": "20",
+      "market_data": true,
+      "trading": true
+    },
+    {
+      "hub_symbol": "XAUUSD",
+      "inst_id": "XAU-USDT-SWAP",
+      "inst_type": "SWAP",
+      "td_mode": "cross",
+      "account": "OKX-UAT",
+      "lot_multiplier": "1",
+      "price_collar_pct": "0.5",
+      "max_order_qty": "500",
+      "max_net_position": "2000",
+      "market_data": true,
+      "trading": true
+    }
+  ],
+  "market_data": {
+    "channel": "books5",
+    "depth": 5,
+    "throttle": "100ms",
+    "stale_after": "2s",
+    "feeds_per_shard": 2
+  },
+  "orders": {
+    "exp_time": "1s",
+    "ack_timeout": "500ms",
+    "lookup_window": "5s",
+    "clordid_prefix": "NA",
+    "queue_size": 10000,
+    "reconcile_every": "5m"
+  },
+  "routes": [],
+  "risk": {
+    "defaults": {
+      "max_order_notional": "500000",
+      "notional_per_minute": "5000000",
+      "orders_per_second": 50
+    },
+    "clients": {},
+    "groups": {}
+  },
+  "ha": {
+    "mode": "lease",
+    "lease_ttl": "3s"
+  },
+  "secrets": {
+    "provider": "env"
+  },
+  "admin": {
+    "listen": "0.0.0.0:8080"
+  },
+  "storage": {
+    "postgres_dsn_ref": "db/bridge",
+    "jetstream_urls": [
+      "nats://js1:4222",
+      "nats://js2:4222",
+      "nats://js3:4222"
+    ],
+    "journal_prefix": "nexus-dev",
+    "journal_replicas": 3,
+    "journal_max_age": "72h"
+  }
+}

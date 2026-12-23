@@ -39,6 +39,7 @@ during conformance.
 | 31 | Client identity for risk and routing | OnBehalfOfCompID (115) only; tag 1 Account is not used | Agreed with the business | Agreed |
 | 32 | Kill switch | Rejects new orders and amends in scope and cancels working orders in scope; cancels are always allowed | Agreed with the business | Agreed |
 | 33 | Risk reload | Per node (each node reads its own config file); kill switches are journaled and shared | Config files are deployed identically to all nodes | Confirm |
+| 34 | Reports when the journal write fails | A report carrying a fill waits for its journal record (held and retried); a report without a fill (reject, cancel, new) is sent at once, without a journal record | Holding a reject would leave the counterparty waiting on an order that never reached OKX; a fill is safe at OKX meanwhile | Confirm (8b review) |
 
 ## FXCubic dialect (FXCubic FIX API v1.2.2)
 

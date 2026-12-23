@@ -1,6 +1,6 @@
 GO ?= go
 
-.PHONY: build test check fmt vet run hubsim loadtest-short bench
+.PHONY: build test check fmt vet run hubsim loadtest-short bench soak-short image
 
 build:
 	$(GO) build -o bin/ ./cmd/...
@@ -34,3 +34,10 @@ loadtest-short:
 
 bench:
 	$(GO) test -run XXX -bench . -benchtime 2s ./internal/journal/
+
+# Short soak against okx-fake (CI: 3 minutes). Long soak: scripts/soak.sh 72h 20
+soak-short:
+	scripts/soak.sh 3m 20
+
+image:
+	docker build -t nexus-fix-bridge:$$(git rev-parse --short HEAD) .

@@ -27,3 +27,6 @@ jobs:
       - run: make check
       - run: make build
       - run: make loadtest-short
+      - run: make soak-short
+      - name: Build image
+        run: docker build -t nexus-fix-bridge:ci .
