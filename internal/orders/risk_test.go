@@ -93,6 +93,30 @@ func TestKillSwitches(t *testing.T) {
 	}
 }
 
+func TestAccountKillSwitch(t *testing.T) {
+	f := newFixture(t)
+	gwB := &gw{}
+	f.r.d.Gateways["B"] = gwB
+	f.r.risk.cfg.Routes = []config.Route{{Symbol: "BTCUSD.perp", Account: "B"}}
+	if _, err := f.r.SetKillSwitch(KillSwitch{Scope: "account", Value: "nope", On: true}); err == nil {
+		t.Fatal("unknown account accepted")
+	}
+	f.submit(gtc("a1", "0.1", "49980")) // BTCUSD -> account A, resting
+	f.ack("501")
+	f.r.setKill(KillSwitch{Scope: "account", Value: "A", On: true, Reason: "exchange disabled"})
+	if len(f.gw.cancels) != 1 {
+		t.Fatalf("cancels = %+v", f.gw.cancels)
+	}
+	f.submit(ioc("a2", "BTCUSD", "buy", "0.1", "50000"))
+	if !strings.Contains(lastText(f), "kill switch account:A is on (exchange disabled)") {
+		t.Fatalf("account A open: %+v", f.rep.last())
+	}
+	f.submit(ioc("b1", "BTCUSD.perp", "buy", "0.1", "50000"))
+	if len(gwB.sent) != 1 {
+		t.Fatalf("account B blocked: %+v", f.rep.last())
+	}
+}
+
 func TestClientLimits(t *testing.T) {
 	f := newFixture(t)
 	f.r.risk.cfg.Defaults = config.ClientLimits{MaxOrderNotional: d("30000"), NotionalPerMinute: d("100000"), OrdersPerSecond: 4}

@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -348,4 +349,46 @@ func (e *Engine) Mid(hubSymbol string) (decimal.Decimal, bool) {
 		return decimal.Zero, false
 	}
 	return bb.Px.Add(ba.Px).Div(decimal.NewFromInt(2)), true
+}
+
+// Quote is one symbol's top of book for the console (OKX prices; sizes in
+// OKX units).
+type Quote struct {
+	Symbol      string    `json:"symbol"`
+	InstID      string    `json:"inst_id"`
+	Bid         string    `json:"bid,omitempty"`
+	BidSz       string    `json:"bid_sz,omitempty"`
+	Ask         string    `json:"ask,omitempty"`
+	AskSz       string    `json:"ask_sz,omitempty"`
+	State       string    `json:"state"` // live, stale, waiting (no book yet)
+	Subscribers int       `json:"subscribers"`
+	LastUpdate  time.Time `json:"last_update"`
+}
+
+// Quotes returns the top of book of every symbol with a subscriber.
+func (e *Engine) Quotes() []Quote {
+	now := e.now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]Quote, 0, len(e.syms))
+	for sym, st := range e.syms {
+		q := Quote{Symbol: sym, InstID: st.inst, Subscribers: len(st.subs), LastUpdate: st.lastRecv.UTC()}
+		switch {
+		case !st.have:
+			q.State = "waiting"
+		case now.Sub(st.lastRecv) > e.cfg.StaleAfter:
+			q.State = "stale"
+		default:
+			q.State = "live"
+		}
+		if bb, ok := st.book.BestBid(); ok && st.have {
+			q.Bid, q.BidSz = bb.Px.String(), bb.Sz.String()
+		}
+		if ba, ok := st.book.BestAsk(); ok && st.have {
+			q.Ask, q.AskSz = ba.Px.String(), ba.Sz.String()
+		}
+		out = append(out, q)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Symbol < out[j].Symbol })
+	return out
 }

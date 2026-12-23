@@ -38,8 +38,16 @@ during conformance.
 | 30 | Free margin | OKX `adjEq − imr` (USD); `totalEq` for simple/cash accounts | OKX fields; floor per sub-account | Confirm with risk |
 | 31 | Client identity for risk and routing | OnBehalfOfCompID (115) only; tag 1 Account is not used | Agreed with the business | Agreed |
 | 32 | Kill switch | Rejects new orders and amends in scope and cancels working orders in scope; cancels are always allowed | Agreed with the business | Agreed |
-| 33 | Risk reload | Per node (each node reads its own config file); kill switches are journaled and shared | Config files are deployed identically to all nodes | Confirm |
+| 33 | Risk reload | Per node (each node reads its own config file plus the shared console overlay, #39); kill switches are journaled and shared | Config files are deployed identically to all nodes | Confirm |
 | 34 | Reports when the journal write fails | A report carrying a fill waits for its journal record (held and retried); a report without a fill (reject, cancel, new) is sent at once, without a journal record | Holding a reject would leave the counterparty waiting on an order that never reached OKX; a fill is safe at OKX meanwhile | Confirm (8b review) |
+| 35 | Approval of risky changes (brief: a second admin) | Any admin approves, including the person who asked; the audit log marks it `self_approved` | Business decision (console release) | Agreed |
+| 36 | Console access (brief: admin network only) | Console reachable from the internet over HTTPS; authenticator code required for every user, lockout after 5 failures, per-address login limit, optional `allowed_networks` | Business decision (console release) | Agreed |
+| 37 | Console login (brief: SSO) | Built-in users, bcrypt passwords and an authenticator app (TOTP); no SSO yet | Business decision (console release) | Agreed |
+| 38 | Audit trail (brief: WORM storage) | Console and admin actions in Postgres (`console_audit`, append-only by the application) and a JSON `AUDIT` log line; not yet shipped to WORM storage | WORM shipping is a later item | Open |
+| 39 | Limits edited in the console | Stored in Postgres as an overlay on the config file, shared by all nodes, applied on approval and at every takeover; covers client, group and instrument limits and free-margin floors (routes and rate limits stay in the file) | One source for all nodes; the router applies these live | Internal |
+| 40 | Exchange accounts edited in the console | Saved in Postgres after approval and applied when a node starts; a new account starts disabled; enabling needs a passing connection test; **Disable** is an account kill switch and acts at once | Order links and keys are set up at start | Internal |
+| 41 | Admin port in production | Only `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`; every action goes through the console (login, role, audit) | No unauthenticated actions in production | Internal |
+| 42 | Message Log | The last `console.message_log_size` FIX and OKX order messages per node, in memory; market data and heartbeats are not kept; passwords and OKX keys masked | Live view for dealers; FIX logs and the journal remain the records | Internal |
 
 ## FXCubic dialect (FXCubic FIX API v1.2.2)
 

@@ -33,11 +33,13 @@ cancels.
 | FXCubic dialect | FIX 4.3 sessions with Username + Password, reset on Logon, fill-or-kill all-or-nothing orders, client from tag 583, reports held across disconnects: see [`docs/FXCUBIC.md`](docs/FXCUBIC.md) |
 | Hardening | Independent review and fixes ([`docs/REVIEW.md`](docs/REVIEW.md)), state snapshots, soak tool (`cmd/soak`, `make soak-short`), pprof, failover and DR drills ([`docs/DRILLS.md`](docs/DRILLS.md)) |
 | Packaging | `Dockerfile` (distroless, non-root) and a full dev stack in [`deploy/compose`](deploy/compose/README.md) |
+| Operations console | `internal/console`: HTTPS web console with built-in users, authenticator codes and roles (viewer / dealer / risk / admin); Monitor, Message Log (FIX ↔ OKX), Risk & Limits with approvals, kill switches, Exchanges (test / add / edit / disable OKX accounts, no key fields), Audit Log, Users: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) "Operations console" |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
-| Binary | `cmd/nexus-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
+| Binary | `cmd/nexus-fix-bridge` (`-create-user NAME -role ROLE` adds a console user): admin port `/healthz`, `/readyz`, `/metrics` (production); dev / UAT also the legacy unauthenticated API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
 
-Next: the operations console with login and roles. See "Status" in `CLAUDE.md`.
+Next: WORM shipping of the audit trail, TLS on the FIX sessions, oneZero
+spec conformance. See "Status" in `CLAUDE.md`.
 
 FIX engine: quickfixgo v0.9.13, vendored with one patch in
 [`third_party/quickfix`](third_party/quickfix/PATCHES.md).

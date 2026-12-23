@@ -92,6 +92,76 @@ Notes:
 - Dev and UAT may keep `"provider": "env"` (README "Run locally");
   production refuses it.
 
+## Operations console
+
+Every node serves the console (web pages and API) on `console.listen`,
+over HTTPS. Users, sessions, the audit log, change requests and console
+settings live in Postgres, so both nodes show the same; actions on orders
+and kill switches go to the active node (a standby's console says so).
+
+```json
+"console": {
+  "listen": "0.0.0.0:8443",
+  "tls_cert_file": "/etc/nexus/tls/console.crt",
+  "tls_key_file": "/etc/nexus/tls/console.key",
+  "encryption_key_ref": "console/key",
+  "allowed_networks": [],
+  "idle_timeout": "30m",
+  "max_session": "12h",
+  "message_log_size": 20000
+}
+```
+
+- **Certificate:** a certificate for the console's DNS name (company CA or a
+  public one). Restart the node to load a renewed certificate (standby
+  first, then switch over).
+- **Encryption key:** `openssl rand -base64 32`, stored in Secrets Manager
+  as `nexus/prod/console/key`. It encrypts the authenticator secrets in the
+  database; keep a copy in the company's key escrow: without it every user
+  has to set up their authenticator again (an admin resets them).
+- **allowed_networks:** CIDRs allowed to reach the console (empty = any).
+  Use the office and VPN ranges if possible.
+- **First admin:** on a node, `nexus-fix-bridge -config <file>
+  -create-user <name> -role admin` prints a one-time password. At first
+  login the user chooses a password (12+ characters) and sets up an
+  authenticator app; every later login needs password + 6-digit code. Add
+  everyone else from the Users tab.
+
+Roles (each includes the ones above it):
+
+| Role | Can |
+| --- | --- |
+| viewer | see every tab except Audit Log and Users |
+| dealer | turn kill switches on/off for a symbol, client or account (disable an account); cancel all orders |
+| risk | global kill switch; request limit changes; read the audit log |
+| admin | approve or reject changes; test, add and edit exchange accounts; enable an account; switch over; manage users |
+
+Changes that loosen or alter limits, and exchange accounts, are requested
+and then approved (Approvals tab). Any admin may approve, including the
+requester (agreed with the business; recorded as `self_approved`). Limits
+apply on approval; account changes apply when each node restarts (standby
+first, switch over, then the other). Kill switches act at once.
+
+Login protection: 5 wrong attempts lock the user for 15 minutes; 20
+attempts per 5 minutes per address are allowed; codes cannot be reused;
+sessions end after `idle_timeout` without activity and after
+`max_session` regardless; cookies are `Secure`, `HttpOnly`,
+`SameSite=Strict`; every change needs the page's request token; the pages
+load no outside code (strict Content-Security-Policy).
+
+Audit: every login (also failed), action, refusal and approval is written
+to `console_audit` (time, user, role, action, target, outcome, details,
+address, node) and as an `AUDIT console` JSON log line.
+
+Message Log: the last `message_log_size` order messages of the node: FIX
+in and out (no market data or heartbeats) and OKX order ops, pushes and
+trade REST calls; passwords and OKX keys are masked. **Trace order**
+follows one order across its FIX and OKX IDs.
+
+Admin port (`admin.listen`): in production only `/healthz`, `/readyz`,
+`/metrics` and `/debug/pprof`; the unauthenticated `/api/*` exists only in
+dev and UAT. Keep the admin port on the internal network.
+
 ## Static mode (dev, single node)
 
 `ha.mode: static` has no journal and no automatic failover. The sections
@@ -348,4 +418,4 @@ only), e.g. `go tool pprof http://127.0.0.1:8080/debug/pprof/heap`.
 user 65532, health check built into the binary: `nexus-fix-bridge -check
 URL`). `deploy/compose/` runs a full trial: 3 JetStream nodes, Postgres,
 two bridge nodes (active + standby), okx-fake and hub-sim. Deployment
-guide: `docs/DEPLOYMENT.md`. Drills: `docs/DRILLS.md`.
+guide: this file. Drills: `docs/DRILLS.md`.

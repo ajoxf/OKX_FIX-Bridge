@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -96,6 +97,11 @@ type Options struct {
 	// JournalWait bounds the retries of the first journal connection
 	// (default 2 min).
 	JournalWait time.Duration
+	// MsgLog records FIX and OKX order messages for the console (nil: off).
+	MsgLog *msglog.Log
+	// ConfigHook is applied to the config file each time ReloadRisk reads
+	// it (the console's settings overlay); an error refuses the reload.
+	ConfigHook func(*config.Config) error
 }
 
 // Bridge is a running instance.
@@ -116,6 +122,9 @@ type Bridge struct {
 	metrics  *metrics
 	cfg      *config.Config
 	cfgPath  string
+	cfgHook  func(*config.Config) error
+	ep       okx.Endpoints
+	sec      secrets.Store
 	pollMu   sync.Mutex
 	acctSnap map[string]orders.AccountSnapshot
 
@@ -155,7 +164,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 
 	clock := &okx.Clock{}
-	rest := &okx.RESTClient{BaseURL: ep.REST, Simulated: ep.Simulated, HTTP: o.HTTPClient, Clock: clock}
+	rest := &okx.RESTClient{BaseURL: ep.REST, Simulated: ep.Simulated, HTTP: o.HTTPClient, Clock: clock, MsgLog: o.MsgLog}
 	// Sync before any signed request or login; on failure keep the local
 	// clock (OKX tolerates 30 s) and retry in the sync loop.
 	syncCtx, cancelSync := context.WithTimeout(ctx, 10*time.Second)
@@ -174,8 +183,8 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{Instruments: inst, Clock: clock, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, fillsSince: map[string]time.Time{}, cfg: c, cfgPath: o.ConfigPath,
-		acctSnap: map[string]orders.AccountSnapshot{}}
+	b := &Bridge{Instruments: inst, Clock: clock, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, fillsSince: map[string]time.Time{}, cfg: c, cfgPath: o.ConfigPath, cfgHook: o.ConfigHook,
+		acctSnap: map[string]orders.AccountSnapshot{}, ep: *ep, sec: o.Secrets}
 	b.metrics = newMetrics(b)
 
 	quotes := &fixserver.QuoteHandler{Log: o.Logger}
@@ -241,7 +250,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			l := okx.NewPrivateWS(okx.PrivateWSConfig{
 				Name: fmt.Sprintf("%s/%d", a.Name, i), URL: ep.WSPrivate,
 				APIKey: cr.APIKey, SecretKey: cr.SecretKey, Passphrase: cr.Passphrase,
-				Now: clock.Now,
+				Now: clock.Now, MsgLog: o.MsgLog,
 			}, o.Logger)
 			links = append(links, l)
 		}
@@ -364,6 +373,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 				config.RoleDropCopy: dropCopy},
 			MemoryStore: o.MemoryStore, NullLog: o.NullLog,
 			AcceptLogon: b.ready.Load,
+			MsgLog:      o.MsgLog,
 		}
 		if b.fixStore != nil {
 			opts.Store = b.fixStore
@@ -528,6 +538,13 @@ func (b *Bridge) promote(ctx context.Context) error {
 			return err
 		}
 		b.log.Warn("journal replayed", "records", len(recs), "reports", len(outbox))
+	}
+	// Limits may have been changed in the console while this node was a
+	// standby: read them before taking orders.
+	if b.cfgHook != nil && b.cfgPath != "" {
+		if err := b.ReloadRisk("takeover"); err != nil {
+			b.log.Error("reloading risk settings at takeover failed; keeping the settings this node has", "err", err)
+		}
 	}
 	if err := b.startFIX(); err != nil {
 		return err
@@ -1063,6 +1080,11 @@ func (b *Bridge) ReloadRisk(by string) error {
 	nc, err := config.Load(b.cfgPath)
 	if err != nil {
 		return err
+	}
+	if b.cfgHook != nil {
+		if err := b.cfgHook(nc); err != nil {
+			return fmt.Errorf("console settings: %w", err)
+		}
 	}
 	if err := sameStructure(b.cfg, nc); err != nil {
 		return fmt.Errorf("%w (restart needed)", err)

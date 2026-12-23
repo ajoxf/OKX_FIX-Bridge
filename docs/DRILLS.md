@@ -11,13 +11,18 @@ a 3-node JetStream cluster spread over the sites, Postgres with a
 synchronous replica, the Hub's and FXCubic's host lists containing every
 bridge node.
 
+Actions below are console buttons (log in as admin at `https://<node>:8443`):
+**Switch over…** on the Monitor tab, **Kill switch…** on Monitor or Risk &
+Limits, the node's role in the header. The API paths given are the console
+API behind the same login (and, in dev / UAT only, the admin port).
+
 ## Before any drill
 
 - [ ] Dealing informed; no large orders planned in the window.
 - [ ] Monitor tab green: one ACTIVE node, journal 3/3 in sync, FIX
       sessions logged on, Cancel All After armed, 0 reconciliation breaks.
-- [ ] `GET /api/ha` on every node: exactly one `"role":"active"`.
-- [ ] Open orders noted (`GET /api/orders/open` on the active node).
+- [ ] Header of every node's console: exactly one ACTIVE (`GET /api/ha`).
+- [ ] Working orders noted (Monitor tab of the active node).
 - [ ] Alerts muted only for the expected ones (node down, session down),
       never for split brain or reconciliation breaks.
 
@@ -29,7 +34,7 @@ After every drill:
 - [ ] Every order sent during the drill has a final report on the Hub /
       FXCubic side and in the Message Log; no fill reported twice
       (same ExecID twice without 97=Y).
-- [ ] Kill switches as before (`GET /api/risk`).
+- [ ] Kill switches as before (Risk & Limits tab).
 
 ## Drill 1: planned switchover (upgrade or maintenance)
 
@@ -38,7 +43,7 @@ reconnect through their host lists.
 
 1. Confirm B is healthy: `/healthz` 200, `/api/ha` standby, order links
    ready on the Connectivity tab.
-2. On A: `POST /api/ha/demote` (lease mode: A releases the lease).
+2. On A: **Switch over…** (`POST /api/ha/demote`; lease mode: A releases the lease).
 3. Watch B: "node is ACTIVE" in its log; `okxbridge_active` 1 on B within
    5 s.
 4. Watch the Hub / FXCubic reconnect to B (sessions logged on in Monitor).
@@ -46,7 +51,7 @@ reconnect through their host lists.
 
 Pass: B active < 5 s after demote; sessions back < 30 s; no rejects other
 than "standby" during the switch.
-Back out: `POST /api/ha/demote` on B (A takes the lease back).
+Back out: **Switch over…** on B (A takes the lease back).
 
 ## Drill 2: unplanned failover (active node dies)
 
@@ -59,7 +64,7 @@ Goal: kill the active node without warning; B takes over by itself.
    replayed, reports resent, reconciliation, "node is ACTIVE".
 4. Counterparties reconnect to B. Reports decided before the crash that
    never reached them arrive with PossResend (97=Y).
-5. Check the resting order is known on B (`/api/orders/open`) and that a
+5. Check the resting order is known on B (Monitor tab, Working orders) and that a
    fill during the takeover is reported once.
 6. Restart A: it comes back as standby (never two actives).
 
@@ -126,7 +131,7 @@ accounted for after recovery.
 
 ## Drill 7: kill switch
 
-1. `POST /api/kill` global on; check new orders rejected and working orders
+1. **Kill switch…** global on (risk or admin role); check new orders rejected and working orders
    cancelled.
 2. Fail over (Drill 1); check the kill switch is still on at the new active
    node.

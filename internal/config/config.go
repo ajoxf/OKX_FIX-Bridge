@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -36,6 +37,7 @@ type Config struct {
 	Orders      OrderSettings `json:"orders"`
 	Secrets     SecretsConfig `json:"secrets"`
 	Admin       AdminConfig   `json:"admin"`
+	Console     ConsoleConfig `json:"console"`
 	Storage     StorageConfig `json:"storage"`
 	LiveTest    LiveTest      `json:"live_test"`
 	HA          HAConfig      `json:"ha"`
@@ -283,7 +285,29 @@ type SecretsConfig struct {
 	Endpoint string `json:"endpoint"`
 }
 
-// AdminConfig for the operations console API.
+// ConsoleConfig is the operations console (web pages + API behind login).
+type ConsoleConfig struct {
+	// Listen, e.g. "0.0.0.0:8443"; "" = no console.
+	Listen string `json:"listen"`
+	// TLS certificate and key files (PEM). Required in production.
+	TLSCertFile string `json:"tls_cert_file"`
+	TLSKeyFile  string `json:"tls_key_file"`
+	// EncryptionKeyRef: secret holding the 32-byte key (base64) that
+	// encrypts authenticator secrets in the database.
+	EncryptionKeyRef string `json:"encryption_key_ref"`
+	// AllowedNetworks, when set, are the only client networks served (CIDR).
+	AllowedNetworks []string `json:"allowed_networks"`
+	// IdleTimeout logs a user out after inactivity (default 30m); MaxSession
+	// ends a session regardless (default 12h).
+	IdleTimeout Duration `json:"idle_timeout"`
+	MaxSession  Duration `json:"max_session"`
+	// MessageLogSize: FIX/OKX order messages kept in memory for the Message
+	// Log (default 20000; 0 = default, negative = off).
+	MessageLogSize int `json:"message_log_size"`
+}
+
+// AdminConfig for the internal admin listener: health, readiness, metrics,
+// profiling (and, outside production, the unauthenticated legacy API).
 type AdminConfig struct {
 	Listen string `json:"listen"`
 }
@@ -481,6 +505,27 @@ func (c *Config) Validate() error {
 	}
 	if c.FIX.StoreDir == "" || c.FIX.LogDir == "" {
 		add("fix.store_dir and fix.log_dir are required")
+	}
+	if cn := c.Console; cn.Listen != "" {
+		for _, n := range cn.AllowedNetworks {
+			if _, _, err := net.ParseCIDR(n); err != nil {
+				add("console.allowed_networks: %q is not a CIDR (e.g. 203.0.113.0/24)", n)
+			}
+		}
+		if (cn.TLSCertFile == "") != (cn.TLSKeyFile == "") {
+			add("console.tls_cert_file and console.tls_key_file go together")
+		}
+		if c.Environment == EnvProduction {
+			if cn.TLSCertFile == "" {
+				add("console.tls_cert_file and tls_key_file are required in production")
+			}
+			if cn.EncryptionKeyRef == "" {
+				add("console.encryption_key_ref is required in production")
+			}
+			if c.Storage.PostgresDSNRef == "" {
+				add("storage.postgres_dsn_ref is required for the console in production")
+			}
+		}
 	}
 	switch c.Secrets.Provider {
 	case "env":

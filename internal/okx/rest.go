@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -19,6 +21,13 @@ type RESTClient struct {
 	Simulated bool   // OKX demo: adds x-simulated-trading: 1
 	HTTP      *http.Client
 	Clock     *Clock // signing clock synced to OKX (nil: local clock)
+	// MsgLog records trade requests and replies for the console (nil:
+	// off). Polling (balances, positions, Cancel All After) is not recorded.
+	MsgLog *msglog.Log
+}
+
+func logREST(reqPath string) bool {
+	return strings.HasPrefix(reqPath, "/api/v5/trade/") && !strings.HasPrefix(reqPath, "/api/v5/trade/cancel-all-after")
 }
 
 type envelope struct {
@@ -117,6 +126,14 @@ func (c *RESTClient) doSigned(ctx context.Context, cr Credentials, method, reqPa
 	if err != nil {
 		return nil, err
 	}
+	kind := method + " " + reqPath
+	if i := strings.IndexByte(kind, '?'); i >= 0 {
+		kind = kind[:i]
+	}
+	record := c.MsgLog != nil && logREST(reqPath)
+	if record {
+		c.MsgLog.RecordOKX("out", "REST", kind, method+" "+reqPath+" "+string(body))
+	}
 	ts, sig := SignREST(cr.SecretKey, c.Clock.Now(), method, reqPath, string(body))
 	req.Header.Set("OK-ACCESS-KEY", cr.APIKey)
 	req.Header.Set("OK-ACCESS-SIGN", sig)
@@ -136,6 +153,9 @@ func (c *RESTClient) doSigned(ctx context.Context, cr Credentials, method, reqPa
 	rb, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, err
+	}
+	if record {
+		c.MsgLog.RecordOKX("in", "REST", kind, string(rb))
 	}
 	var env envelope
 	if err := json.Unmarshal(rb, &env); err != nil {
@@ -168,6 +188,40 @@ func (c *RESTClient) GetOrder(ctx context.Context, cr Credentials, instID, clOrd
 	}
 	if len(out) == 0 {
 		return OrderUpdate{}, ErrOrderNotFound
+	}
+	return out[0], nil
+}
+
+// AccountInfo is the part of GET /api/v5/account/config that the console's
+// connection test checks.
+type AccountInfo struct {
+	UID     string `json:"uid"`
+	Label   string `json:"label"`   // API key label
+	Perm    string `json:"perm"`    // e.g. "read_only,trade"
+	IP      string `json:"ip"`      // IPs the key is bound to ("" = none)
+	PosMode string `json:"posMode"` // net_mode / long_short_mode
+	AcctLv  string `json:"acctLv"`  // 1 simple, 2 single-ccy, 3 multi-ccy, 4 portfolio
+}
+
+// Can reports whether the key has a permission ("trade", "withdraw").
+func (a AccountInfo) Can(perm string) bool {
+	for _, p := range strings.Split(a.Perm, ",") {
+		if strings.TrimSpace(p) == perm {
+			return true
+		}
+	}
+	return false
+}
+
+// AccountInfo reads the account and API key settings.
+func (c *RESTClient) AccountInfo(ctx context.Context, cr Credentials) (AccountInfo, error) {
+	data, err := c.getSigned(ctx, cr, "/api/v5/account/config", nil)
+	if err != nil {
+		return AccountInfo{}, err
+	}
+	var out []AccountInfo
+	if err := json.Unmarshal(data, &out); err != nil || len(out) == 0 {
+		return AccountInfo{}, fmt.Errorf("decode account config: %v", err)
 	}
 	return out[0], nil
 }
