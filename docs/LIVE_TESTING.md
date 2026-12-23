@@ -18,6 +18,10 @@ safety caps. Use this after the same tests pass on the OKX demo.
 | Normal limits | order router | `max_order_qty`, `price_collar_pct`, fresh-price check and `trading: false` per symbol still apply. |
 | OKX key | OKX | Trade permission only, no Withdraw, bound to the test machine's IP. |
 
+On a server with Docker, use the ready kit in `deploy/livetest` (Nexus,
+Postgres, the operations console over HTTPS and the FXCubic sessions, with
+the caps below); the steps here run the binary from the repository.
+
 ## One-time setup
 
 1. On OKX, create a **dedicated sub-account** for live testing, in **net
@@ -83,12 +87,16 @@ unfilled), an order outside the price collar (rejected by the bridge), and a
 passive GTC buy that is amended, queried and cancelled. With `-fill`, one tiny
 buy and sell round trip.
 
-## Current limits (until later milestones)
+## Current limits
 
-- **Order state is in memory only.** Do not restart the bridge while an
-  order is open; the durable journal arrives in milestone 7. After a restart,
-  the bridge reports earlier fills it no longer knows as *unexplained* (drop
-  copy and log).
+- **Single node, no journal.** The live-test setup runs one node in static
+  mode, so order state is in memory only. Do not restart it while an order
+  is open. After a restart, it reports earlier fills it no longer knows as
+  *unexplained* (drop copy, log, console). The journal and failover need
+  the lease-mode layout in docs/OPERATIONS.md.
+- **Net position includes what the sub-account already holds.** Keep only
+  USDT in the test sub-account, or BTC already held blocks buys at
+  `max_net_position`.
 - **Cancel All After** cancels every open order of the sub-account about 15 s
   after the Hub (or hub-sim / live-check) disconnects. That is intended.
 - On shutdown (Ctrl+C) the bridge cancels every working order before it logs
