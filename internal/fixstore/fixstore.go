@@ -382,6 +382,16 @@ func (s *store) Close() error {
 	return nil
 }
 
+// CreationTime is the session's store creation time: its last sequence
+// reset (for sessions that reset at every Logon, the last Logon).
+func (f *Factory) CreationTime(id quickfix.SessionID) (time.Time, error) {
+	s := &store{f: f, key: token(id.String()), mode: Full}
+	if err := s.Refresh(); err != nil {
+		return time.Time{}, err
+	}
+	return s.CreationTime(), nil
+}
+
 // Delivered lists the stored messages of a session (Full mode), for
 // checking which reports reached the FIX store before a failover.
 func (f *Factory) Delivered(id quickfix.SessionID, cb func([]byte) error) error {

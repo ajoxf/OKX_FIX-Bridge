@@ -108,3 +108,46 @@ func TestLeaseExampleIsValid(t *testing.T) {
 		t.Fatalf("lease config = %+v %+v", c.HA, c.Storage)
 	}
 }
+
+func TestFXCubicExampleConfig(t *testing.T) {
+	c, err := Load("../../configs/bridge.fxcubic.example.json")
+	if err != nil {
+		t.Fatalf("fxcubic example should be valid: %v", err)
+	}
+	n := 0
+	for _, s := range c.FIX.Sessions {
+		if s.Dialect == DialectFXCubic {
+			n++
+			if c.FIX.BeginStringOf(s) != "FIX.4.3" || c.FIX.DictionaryOf(s) != "spec/FXCUBIC43.xml" {
+				t.Errorf("fxcubic session %s: %s %s", s.Role, c.FIX.BeginStringOf(s), c.FIX.DictionaryOf(s))
+			}
+		} else if s.Dialect != DialectOneZero || c.FIX.BeginStringOf(s) != "FIX.4.4" {
+			t.Errorf("default dialect: %+v", s)
+		}
+	}
+	if n != 2 || c.FIX.FXCubic.FillExecType != "2" || !c.FIX.FXCubic.EchoLinkIDOn() || c.FIX.FXCubic.HoldReports != 100000 {
+		t.Errorf("fxcubic options: %d sessions, %+v", n, c.FIX.FXCubic)
+	}
+}
+
+func TestFXCubicValidation(t *testing.T) {
+	b, err := os.ReadFile("../../configs/bridge.fxcubic.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ from, to, want string }{
+		{`"username": "[FXCUBIC USERNAME]", "password_ref": "fix/fxcubic_t"`, `"password_ref": "fix/fxcubic_t"`, "username is required"},
+		{`"dialect": "fxcubic", "sender_comp_id": "NEXUS_T"`, `"dialect": "fix", "sender_comp_id": "NEXUS_T"`, "dialect must be"},
+		{`"role": "trade", "dialect": "fxcubic"`, `"role": "quote", "dialect": "fxcubic"`, "only one quote session per dialect"},
+		{`"fill_exec_type": "2"`, `"fill_exec_type": "1"`, "fill_exec_type"},
+		{`"groups": {}`, `"groups": {"VIP": {"max_order_notional": "-1"}}`, "risk.groups.VIP"},
+	} {
+		s := strings.Replace(string(b), tc.from, tc.to, 1)
+		if s == string(b) {
+			t.Fatalf("test edit %q did not apply", tc.from)
+		}
+		if _, err := Parse([]byte(s)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v", tc.want, err)
+		}
+	}
+}

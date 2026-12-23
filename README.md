@@ -1,14 +1,17 @@
-# OKX FIX Bridge
+# Nexus FIX Bridge
 
-A gateway that lets a **oneZero Hub** use **OKX** as a FIX liquidity provider.
-To the Hub, OKX looks like any other FIX LP: a Quote session and a Trade
-session (provider type `ONEZERO`). On the OKX side the bridge speaks the OKX v5
+A gateway that lets a **oneZero Hub** and an **FXCubic** bridge use **OKX** as a
+FIX liquidity provider. To each counterparty, OKX looks like any other FIX LP:
+a Quote (price) session and a Trade session in that counterparty's own FIX
+dialect: oneZero (FIX 4.4, provider type `ONEZERO`) or FXCubic (FIX 4.3,
+FXCubic FIX API v1.2.2), side by side on one bridge. On the OKX side the bridge speaks the OKX v5
 API, **WebSocket first** for prices, orders and fills, and REST only for
 instruments, reconciliation, the Cancel All After safety switch and fallback
 cancels.
 
 - Design: [`docs/DESIGN.md`](docs/DESIGN.md)
 - Build brief and repo rules: [`CLAUDE.md`](CLAUDE.md)
+- FXCubic integration: [`docs/FXCUBIC.md`](docs/FXCUBIC.md)
 - Field mapping: [`docs/MAPPING.md`](docs/MAPPING.md) · Deviations: [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) · Conformance: [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)
 
 ## Status
@@ -27,9 +30,10 @@ cancels.
 | Journal & failover | Write-ahead journal on NATS JetStream, JetStream lease election with self-fencing, shared FIX message store (sequence numbers survive failover), replay + resend + reconcile on takeover, Postgres copy of orders / reports / fills: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Sharding & risk | Sub-accounts routed by client (115) / symbol, each with its own key, limits and Cancel All After; pre-trade risk (kill switches, notional, client rate, net position, free-margin floor), hot reload, positions report: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Performance & chaos | Group-commit journal writes, OKX clock sync, `cmd/loadtest` (+ short run in CI), chaos suite: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) ("Performance", "Chaos suite") |
+| FXCubic dialect | FIX 4.3 sessions with Username + Password, reset on Logon, fill-or-kill all-or-nothing orders, client from tag 583, reports held across disconnects: see [`docs/FXCUBIC.md`](docs/FXCUBIC.md) |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
-| Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
+| Binary | `cmd/nexus-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
 
 Next: independent review of the order path, Docker packaging, soak tool,
 failover and DR drill runbook (milestone 8b). See "Plan of work" in `CLAUDE.md`.
@@ -59,7 +63,7 @@ export BRIDGE_SECRET_FIX_OKX_DROPCOPY=dropcopy-pw
 export BRIDGE_SECRET_OKX_UAT_DEMO_API_KEY=fake-key        # okx-fake accepts these;
 export BRIDGE_SECRET_OKX_UAT_DEMO_SECRET_KEY=fake-secret  # use your OKX demo key
 export BRIDGE_SECRET_OKX_UAT_DEMO_PASSPHRASE=fake-pass    # against the real demo
-./bin/okx-fix-bridge -config configs/bridge.example.json -okx-base http://127.0.0.1:18443
+./bin/nexus-fix-bridge -config configs/bridge.example.json -okx-base http://127.0.0.1:18443
 
 # 3. a Hub-like client that subscribes and prints quotes
 HUBSIM_QUOTE_PASSWORD=quote-pw HUBSIM_TRADE_PASSWORD=trade-pw ./bin/hub-sim -symbols BTCUSD,BTCUSD.perp

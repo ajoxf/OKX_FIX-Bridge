@@ -1,4 +1,5 @@
-// Command okx-fix-bridge runs the OKX liquidity bridge for the oneZero Hub.
+// Command nexus-fix-bridge runs Nexus FIX Bridge: OKX as a FIX liquidity
+// provider for the oneZero Hub and FXCubic.
 //
 // Implemented so far: FIX acceptor (Quote, Trade, DropCopy sessions with
 // password logon), OKX instrument cache, dual OKX public feeds, market data

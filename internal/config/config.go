@@ -55,10 +55,14 @@ type Route struct {
 // Risk holds pre-trade limits that are not per instrument. Zero values mean
 // "no limit". Hot-reloadable (SIGHUP or POST /api/risk/reload).
 type Risk struct {
-	// Defaults apply to every client (tag 115) without its own entry.
+	// Defaults apply to every client without its own or its group's entry.
 	Defaults ClientLimits `json:"defaults"`
-	// Clients overrides the defaults per OnBehalfOfCompID (115).
+	// Clients overrides the defaults per client: OnBehalfOfCompID (115) on
+	// oneZero sessions, the account part of ClOrdLinkID (583) on FXCubic.
 	Clients map[string]ClientLimits `json:"clients"`
+	// Groups overrides the defaults per client group (the group part of 583
+	// on FXCubic sessions) for clients without their own entry.
+	Groups map[string]ClientLimits `json:"groups"`
 }
 
 // ClientLimits are per-client pre-trade limits.
@@ -95,10 +99,12 @@ type LiveTest struct {
 	Symbols []string `json:"symbols"`
 }
 
-// FIXConfig describes the acceptor side facing the oneZero Hub.
+// FIXConfig describes the acceptor side facing the counterparties (oneZero
+// Hub, FXCubic bridge). Each session speaks one dialect.
 type FIXConfig struct {
-	BeginString    string       `json:"begin_string"`    // FIX.4.4
+	BeginString    string       `json:"begin_string"`    // FIX.4.4 (oneZero sessions)
 	DataDictionary string       `json:"data_dictionary"` // path to the oneZero dictionary
+	FXCubic        FXCubicFIX   `json:"fxcubic"`         // FXCubic dialect options
 	StoreDir       string       `json:"store_dir"`       // message store (file) until the journal lands
 	LogDir         string       `json:"log_dir"`
 	HeartBtInt     int          `json:"heartbeat_int"` // seconds
@@ -114,6 +120,33 @@ type TLSConfig struct {
 	CAFile   string `json:"ca_file"` // optional client CA
 }
 
+// FXCubicFIX configures sessions in the FXCubic dialect (FXCubic FIX API
+// v1.2.2, FIX 4.3). Values marked "to confirm" are open with FXCubic.
+type FXCubicFIX struct {
+	// DataDictionary is the FIX 4.3 dictionary (default spec/FXCUBIC43.xml).
+	DataDictionary string `json:"data_dictionary"`
+	// FillExecType is ExecType (150) on a fill: "2" (FXCubic's table,
+	// default) or "F" (to confirm with FXCubic).
+	FillExecType string `json:"fill_exec_type"`
+	// EchoLinkID sends ClOrdLinkID (583) back as SecondaryClOrdID (526)
+	// (default true; to confirm with FXCubic).
+	EchoLinkID *bool `json:"echo_link_id"`
+	// RequireLinkID rejects orders without a valid 583 (default false: the
+	// client is then tag 1 Account, or the defaults bucket).
+	RequireLinkID bool `json:"require_link_id"`
+	// HoldReports is how many reports per Trade session Nexus holds while
+	// the session is down and sends (PossResend=Y) after the next Logon
+	// (default 100000). Sequence numbers reset at every Logon, so FXCubic
+	// cannot ask for them.
+	HoldReports int `json:"hold_reports"`
+}
+
+// Session dialects.
+const (
+	DialectOneZero = "onezero"
+	DialectFXCubic = "fxcubic"
+)
+
 // Session roles.
 const (
 	RoleQuote    = "quote"
@@ -128,7 +161,31 @@ type FIXSession struct {
 	TargetCompID string `json:"target_comp_id"` // the Hub's CompID (oneZero "Sender Comp ID")
 	Port         int    `json:"port"`
 	PasswordRef  string `json:"password_ref"` // vault entry holding the Logon (554) password
+	// Dialect is the counterparty's FIX flavour: "onezero" (default, FIX
+	// 4.4) or "fxcubic" (FIX 4.3).
+	Dialect string `json:"dialect"`
+	// Username is the expected Logon Username (553); required for fxcubic.
+	Username string `json:"username"`
 }
+
+// BeginStringOf is the session's FIX version.
+func (c *FIXConfig) BeginStringOf(s FIXSession) string {
+	if s.Dialect == DialectFXCubic {
+		return "FIX.4.3"
+	}
+	return c.BeginString
+}
+
+// DictionaryOf is the session's data dictionary.
+func (c *FIXConfig) DictionaryOf(s FIXSession) string {
+	if s.Dialect == DialectFXCubic {
+		return c.FXCubic.DataDictionary
+	}
+	return c.DataDictionary
+}
+
+// EchoLinkID reports whether 583 is echoed as 526 (default true).
+func (f FXCubicFIX) EchoLinkIDOn() bool { return f.EchoLinkID == nil || *f.EchoLinkID }
 
 // OKXConfig holds OKX endpoints.
 type OKXConfig struct {
@@ -268,6 +325,20 @@ func Parse(b []byte) (*Config, error) {
 func (c *Config) applyDefaults() {
 	if c.FIX.BeginString == "" {
 		c.FIX.BeginString = "FIX.4.4"
+	}
+	for i := range c.FIX.Sessions {
+		if c.FIX.Sessions[i].Dialect == "" {
+			c.FIX.Sessions[i].Dialect = DialectOneZero
+		}
+	}
+	if c.FIX.FXCubic.DataDictionary == "" {
+		c.FIX.FXCubic.DataDictionary = "spec/FXCUBIC43.xml"
+	}
+	if c.FIX.FXCubic.FillExecType == "" {
+		c.FIX.FXCubic.FillExecType = "2"
+	}
+	if c.FIX.FXCubic.HoldReports == 0 {
+		c.FIX.FXCubic.HoldReports = 100000
 	}
 	if c.FIX.HeartBtInt == 0 {
 		c.FIX.HeartBtInt = 30
@@ -420,6 +491,7 @@ func (c *Config) Validate() error {
 
 	roles := map[string]int{}
 	ports := map[int]bool{}
+	dialectRoles := map[string]bool{}
 	for i, s := range c.FIX.Sessions {
 		switch s.Role {
 		case RoleQuote, RoleTrade, RoleDropCopy:
@@ -439,9 +511,32 @@ func (c *Config) Validate() error {
 		if s.PasswordRef == "" {
 			add("fix.sessions[%d].password_ref is required", i)
 		}
+		switch s.Dialect {
+		case DialectOneZero:
+		case DialectFXCubic:
+			if s.Username == "" {
+				add("fix.sessions[%d].username is required for the fxcubic dialect (Logon tag 553)", i)
+			}
+			if s.Role == RoleDropCopy {
+				add("fix.sessions[%d]: the fxcubic dialect has no drop copy session", i)
+			}
+		default:
+			add("fix.sessions[%d].dialect must be onezero or fxcubic, got %q", i, s.Dialect)
+		}
+		pair := s.Dialect + "|" + s.Role
+		if dialectRoles[pair] {
+			add("fix.sessions[%d]: only one %s session per dialect", i, s.Role)
+		}
+		dialectRoles[pair] = true
 	}
-	if roles[RoleQuote] != 1 || roles[RoleTrade] != 1 {
-		add("exactly one quote and one trade session are required")
+	if roles[RoleQuote] < 1 || roles[RoleTrade] < 1 {
+		add("at least one quote and one trade session are required")
+	}
+	if f := c.FIX.FXCubic.FillExecType; f != "2" && f != "F" {
+		add("fix.fxcubic.fill_exec_type must be \"2\" or \"F\"")
+	}
+	if c.FIX.FXCubic.HoldReports < 0 {
+		add("fix.fxcubic.hold_reports must not be negative")
 	}
 	if roles[RoleDropCopy] > 1 {
 		add("at most one dropcopy session is allowed")
@@ -525,6 +620,9 @@ func (c *Config) Validate() error {
 	checkLimits("risk.defaults", c.Risk.Defaults)
 	for k, l := range c.Risk.Clients {
 		checkLimits("risk.clients."+k, l)
+	}
+	for k, l := range c.Risk.Groups {
+		checkLimits("risk.groups."+k, l)
 	}
 	for i, a := range c.Accounts {
 		if a.FreeMarginFloor.IsNegative() {

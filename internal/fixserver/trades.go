@@ -56,8 +56,10 @@ type TradeHandler struct {
 	Log    *slog.Logger
 
 	roleOf     func(quickfix.SessionID) string
+	dialectOf  func(quickfix.SessionID) Dialect
 	sessionsOf func(string) []quickfix.SessionID
 	sessions   sessionIndex
+	hold       holdQueue    // FXCubic sessions: reports held while down
 	up         atomic.Int32 // logged-on trade sessions
 	upIDs      syncMap[string, bool]
 }
@@ -65,9 +67,31 @@ type TradeHandler struct {
 // Register implements Handler.
 func (h *TradeHandler) Register(r *quickfix.MessageRouter, beginString string) {
 	r.AddRoute(beginString, "D", h.onNewOrderSingle)
+	if beginString == "FIX.4.3" {
+		return // FXCubic dialect: no cancel, amend or status requests
+	}
 	r.AddRoute(beginString, "F", h.onCancel)
 	r.AddRoute(beginString, "G", h.onReplace)
 	r.AddRoute(beginString, "H", h.onStatus)
+}
+
+// SetDialectLookup implements DialectAware.
+func (h *TradeHandler) SetDialectLookup(f func(quickfix.SessionID) Dialect) { h.dialectOf = f }
+
+func (h *TradeHandler) dialect(id quickfix.SessionID) Dialect {
+	if h.dialectOf == nil {
+		return Dialect{}
+	}
+	return h.dialectOf(id)
+}
+
+// HeldReportsDropped counts reports dropped because a down FXCubic
+// session's hold queue was full (alerted; each is still in the journal and
+// the order trace).
+func (h *TradeHandler) HeldReportsDropped() uint64 {
+	h.hold.mu.Lock()
+	defer h.hold.mu.Unlock()
+	return h.hold.dropped
 }
 
 // SetRoleLookup implements RoleAware.
@@ -103,6 +127,25 @@ func (h *TradeHandler) OnLogon(id quickfix.SessionID) {
 		h.upIDs.Store(id.String(), true)
 		h.up.Add(1)
 	}
+	if d := h.dialect(id); d.IsFXCubic() {
+		// Sequence numbers were just reset: send what was held while the
+		// session was down, flagged PossResend, in order.
+		h.hold.mu.Lock()
+		h.hold.init()
+		h.hold.up[id.String()] = true
+		held := h.hold.held[id.String()]
+		delete(h.hold.held, id.String())
+		for _, r := range held {
+			r.PossResend = true
+			if err := quickfix.SendToTarget(fxcubicExecReport(r, d), id); err != nil {
+				h.log().Error("send held execution report failed", "err", err, "clOrdId", r.ClOrdID, "execId", r.ExecID)
+			}
+		}
+		h.hold.mu.Unlock()
+		if len(held) > 0 {
+			h.log().Warn("sent execution reports held while the session was down", "session", id.String(), "count", len(held))
+		}
+	}
 }
 
 // OnLogout implements LogoutObserver.
@@ -111,6 +154,10 @@ func (h *TradeHandler) OnLogout(id quickfix.SessionID) {
 		h.upIDs.Store(id.String(), false)
 		h.up.Add(-1)
 	}
+	h.hold.mu.Lock()
+	h.hold.init()
+	h.hold.up[id.String()] = false
+	h.hold.mu.Unlock()
 }
 
 // Up reports whether a Trade session is logged on (drives Cancel All After).
@@ -165,6 +212,9 @@ func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.Sessi
 	n.Account, _ = msg.Body.GetString(tagAccount)
 	n.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
 	n.PossDup = possDup(msg)
+	if d := h.dialect(id); d.IsFXCubic() {
+		fxcubicOrder(&n, msg, d)
+	}
 	h.Orders.Submit(n)
 	return nil
 }
@@ -273,6 +323,25 @@ func (h *TradeHandler) Report(r orders.ExecReport) {
 	id, ok := h.session(r.Session)
 	if !ok {
 		h.log().Error("execution report for unknown session", "session", r.Session, "clOrdId", r.ClOrdID)
+		return
+	}
+	if d := h.dialect(id); d.IsFXCubic() {
+		h.hold.mu.Lock()
+		defer h.hold.mu.Unlock()
+		h.hold.init()
+		if !h.hold.up[id.String()] {
+			if len(h.hold.held[id.String()]) >= d.FXCubic.HoldReports {
+				h.hold.dropped++
+				h.log().Error("REPORT NOT HELD: hold queue full for a down FXCubic session", "session", id.String(),
+					"clOrdId", r.ClOrdID, "execId", r.ExecID, "ordStatus", string(r.OrdStatus))
+				return
+			}
+			h.hold.held[id.String()] = append(h.hold.held[id.String()], r)
+			return
+		}
+		if err := quickfix.SendToTarget(fxcubicExecReport(r, d), id); err != nil {
+			h.log().Error("send execution report failed", "err", err, "clOrdId", r.ClOrdID, "execId", r.ExecID)
+		}
 		return
 	}
 	// If the session is down the message is stored with its sequence

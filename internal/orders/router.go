@@ -106,18 +106,22 @@ type order struct {
 	avgPx   string
 	trades  map[string]bool
 
-	sentAt       time.Time
-	ackDeadline  time.Time
-	acked        bool
-	sentNew      bool
-	final        bool
-	counted      decimal.Decimal // leaves included in the working totals
-	lastPush     string          // fingerprint of the last orders-channel push
-	status       byte
-	lookupBusy   bool
-	nextLookup   time.Time
-	uncertainLog bool
-	pend         *pending
+	sentAt      time.Time
+	ackDeadline time.Time
+	acked       bool
+	sentNew     bool
+	final       bool
+	counted     decimal.Decimal // leaves included in the working totals
+	lastPush    string          // fingerprint of the last orders-channel push
+	// Fill-or-kill orders (AllOrNothing) report their fill once, complete:
+	// trades seen before the order is filled are held here.
+	heldBase, heldNotional decimal.Decimal
+	heldExecID             string
+	status                 byte
+	lookupBusy             bool
+	nextLookup             time.Time
+	uncertainLog           bool
+	pend                   *pending
 }
 
 type event struct {
@@ -437,10 +441,67 @@ func (r *Router) okxNow() time.Time {
 	return r.d.Now()
 }
 
+// fillsPerRecord bounds one okx.fills journal record (about 300 bytes a fill).
+const fillsPerRecord = 200
+
+// newFills keeps the reconciliation fills the router does not know yet: a
+// trade of one of its orders not yet applied, or an unexplained fill not yet
+// reported. Applying a known fill again changes nothing.
+func (r *Router) newFills(fe fillsEvent) []okx.Fill {
+	var out []okx.Fill
+	for _, f := range fe.fills {
+		if o, ok := r.byOKX[f.ClOrdID]; ok && f.ClOrdID != "" {
+			if !o.trades[f.TradeID] {
+				out = append(out, f)
+			}
+			continue
+		}
+		if _, seen := r.unexplained[fe.account+"|"+f.InstID+"|"+f.TradeID]; !seen {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // pushFingerprint identifies an orders-channel push for duplicate skipping.
 func pushFingerprint(u *okx.OrderUpdate) string {
 	return u.State + "|" + u.AccFillSz + "|" + u.TradeID + "|" + u.OrdID + "|" + u.ReqID + "|" +
 		u.AmendResult + "|" + u.UTime + "|" + u.Code + "|" + u.CancelSource
+}
+
+// heldPx is the price of a fill reported in one piece: OKX's average price
+// for the order when it has one (exact), else the volume-weighted price of
+// the held trades plus the last one.
+func heldPx(o *order, delta, px decimal.Decimal) string {
+	if o.avgPx != "" && o.avgPx != "0" {
+		return o.avgPx
+	}
+	qty := o.heldBase.Add(delta)
+	if !qty.IsPositive() {
+		return px.String()
+	}
+	return o.heldNotional.Add(delta.Mul(px)).DivRound(qty, 12).String()
+}
+
+// allOrNothing maps an order from a counterparty without a partial-fill
+// status (FXCubic) to OKX fill-or-kill. Only Immediate-or-Cancel is
+// accepted; a market order must carry its worst acceptable price (44),
+// which becomes the fill-or-kill limit: Nexus never picks a price itself.
+func allOrNothing(n NewOrder) (string, error) {
+	if n.TIF != TIFIOC {
+		return "", fmt.Errorf("only Immediate or Cancel (59=3) is supported")
+	}
+	switch n.OrdType {
+	case OrdTypeLimit:
+		return okx.OrdFOK, nil
+	case OrdTypeMarket:
+		if !n.Price.IsPositive() {
+			return "", fmt.Errorf("market order needs its worst acceptable price in tag 44")
+		}
+		return okx.OrdFOK, nil
+	default:
+		return "", fmt.Errorf("unsupported OrdType %q (1 market or 2 limit)", n.OrdType)
+	}
 }
 
 // maxBatch bounds the events that share one journal round trip.
@@ -527,8 +588,15 @@ func (r *Router) handle(ctx context.Context, e event) {
 		if r.fenced.Load() {
 			return
 		}
-		_ = r.journal(jOKXFills, jFillsRec{Account: e.fills.account, Fills: e.fills.fills})
-		r.onFills(*e.fills)
+		// Reconciliation returns days of fills, almost all known: journal
+		// and apply only the new ones, in records of bounded size (a
+		// journal message is limited to the NATS payload size).
+		fresh := r.newFills(*e.fills)
+		for i := 0; i < len(fresh); i += fillsPerRecord {
+			part := fresh[i:min(i+fillsPerRecord, len(fresh))]
+			_ = r.journal(jOKXFills, jFillsRec{Account: e.fills.account, Fills: part})
+			r.onFills(fillsEvent{account: e.fills.account, fills: part})
+		}
 	case e.call != nil:
 		e.call()
 	}
@@ -575,7 +643,7 @@ func RejectClass(text string) string {
 
 func (r *Router) rejectReport(n NewOrder, text string) ExecReport {
 	return ExecReport{
-		Session: n.Session, OnBehalfOf: n.OnBehalfOf, Account: n.Account, ClOrdID: n.ClOrdID,
+		Session: n.Session, OnBehalfOf: n.OnBehalfOf, Account: n.Account, LinkID: n.LinkID, ClOrdID: n.ClOrdID,
 		OrderID: "NONE", ExecID: "R-" + n.ClOrdID + "-" + strconv.FormatInt(r.d.Now().UnixNano(), 36),
 		ExecType: ExecRejected, OrdStatus: StatusRejected, Symbol: n.Symbol, Side: n.Side, OrdType: n.OrdType, TIF: n.TIF,
 		Price: priceStr(n.Price), OrderQty: n.Qty.String(), CumQty: "0", LeavesQty: "0", AvgPx: "0",
@@ -646,6 +714,10 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "duplicate ClOrdID %s", n.ClOrdID)
 		return
 	}
+	if n.RejectText != "" {
+		r.reject(n, "%s", n.RejectText)
+		return
+	}
 	ent, ok := r.d.Instruments.ByHub(n.Symbol)
 	if !ok {
 		r.reject(n, "unknown symbol %s", n.Symbol)
@@ -680,6 +752,9 @@ func (r *Router) onNew(n NewOrder) {
 		return
 	}
 	ordType, err := okx.MapOrdType(n.OrdType, n.TIF, n.ExecInst)
+	if n.AllOrNothing {
+		ordType, err = allOrNothing(n)
+	}
 	if err != nil {
 		r.reject(n, "%v", err)
 		return
@@ -699,7 +774,7 @@ func (r *Router) onNew(n NewOrder) {
 		mid, _ := r.d.Prices.Mid(n.Symbol)
 		notional = base.Mul(mid)
 	}
-	if text := r.preTrade(acct, ent, n.OnBehalfOf, n.Side, base, notional, true); text != "" {
+	if text := r.preTrade(acct, ent, n.OnBehalfOf, n.Group, n.Side, base, notional, true); text != "" {
 		r.reject(n, "%s", text)
 		return
 	}
@@ -1062,7 +1137,7 @@ func (r *Router) onReplace(q ReplaceRequest) {
 		fail(CxlOther, "nothing to amend: quantity and price are unchanged")
 		return
 	}
-	if text := r.preTrade(o.account, ent, o.in.OnBehalfOf, o.in.Side, decimal.Max(decimal.Zero, base.Sub(o.baseQty)), base.Mul(q.Price), false); text != "" {
+	if text := r.preTrade(o.account, ent, o.in.OnBehalfOf, o.in.Group, o.in.Side, decimal.Max(decimal.Zero, base.Sub(o.baseQty)), base.Mul(q.Price), false); text != "" {
 		fail(CxlOther, text+"; amend not sent")
 		return
 	}
@@ -1279,10 +1354,24 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 		if !o.final {
 			o.status = st
 		}
-		rep := r.report(o, ExecTrade, o.status, execID, "")
-		rep.LastPx = firstNonEmpty(u.FillPx, u.AvgPx)
-		rep.LastQty = r.toHub(o, delta).String()
-		r.emit(rep)
+		px, _ := decimal.NewFromString(orZero(firstNonEmpty(u.FillPx, u.AvgPx)))
+		if o.in.AllOrNothing && st != StatusFilled {
+			// Fill-or-kill across several OKX trades: the counterparty has
+			// no partial status, so the fill is reported once, complete.
+			o.heldBase = o.heldBase.Add(delta)
+			o.heldNotional = o.heldNotional.Add(delta.Mul(px))
+			o.heldExecID = execID
+		} else {
+			rep := r.report(o, ExecTrade, o.status, execID, "")
+			rep.LastPx = px.String()
+			rep.LastQty = r.toHub(o, delta).String()
+			if o.heldBase.IsPositive() {
+				rep.LastQty = r.toHub(o, o.heldBase.Add(delta)).String()
+				rep.LastPx = heldPx(o, delta, px)
+				o.heldBase, o.heldNotional = decimal.Zero, decimal.Zero
+			}
+			r.emit(rep)
+		}
 		if st == StatusFilled && !o.final {
 			r.stats.Filled++
 			r.finish(o)
@@ -1313,6 +1402,16 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 
 	switch u.State {
 	case "canceled", "mmp_canceled":
+		if o.heldBase.IsPositive() {
+			// Should never happen (fill-or-kill), but a fill is never
+			// hidden: report it before the cancel.
+			r.d.Log.Error("FILL-OR-KILL ORDER PARTIALLY FILLED AT OKX; reporting the partial fill", "clOrdId", o.okxID, "filled", o.heldBase)
+			rep := r.report(o, ExecTrade, StatusPartial, o.heldExecID, "partial fill of a fill-or-kill order")
+			rep.LastQty = r.toHub(o, o.heldBase).String()
+			rep.LastPx = heldPx(o, decimal.Zero, decimal.Zero)
+			o.heldBase, o.heldNotional = decimal.Zero, decimal.Zero
+			r.emit(rep)
+		}
 		o.status = StatusCanceled
 		r.stats.Canceled++
 		text := okx.ExplainCancel(u.CancelSource, u.CancelSourceReason)
@@ -1404,7 +1503,7 @@ func (r *Router) report(o *order, execType, status byte, execID, text string) Ex
 		avg = "0"
 	}
 	return ExecReport{
-		Session: o.in.Session, OnBehalfOf: o.in.OnBehalfOf, Account: o.in.Account, ClOrdID: o.in.ClOrdID,
+		Session: o.in.Session, OnBehalfOf: o.in.OnBehalfOf, Account: o.in.Account, LinkID: o.in.LinkID, ClOrdID: o.in.ClOrdID,
 		OrderID: o.orderID(), ExecID: execID, ExecType: execType, OrdStatus: status,
 		Symbol: o.in.Symbol, Side: o.in.Side, OrdType: o.in.OrdType, TIF: o.in.TIF, Price: priceStr(o.in.Price),
 		OrderQty: o.in.Qty.String(), CumQty: cum.String(), LeavesQty: leaves.String(), AvgPx: avg,

@@ -1,4 +1,10 @@
-# oneZero UAT conformance checklist
+# Conformance checklists
+
+FXCubic: the conformance test is automated and mapped in
+[`FXCUBIC.md`](FXCUBIC.md#conformance-test). The rest of this file is the
+oneZero UAT checklist.
+
+## oneZero UAT
 
 Run against the UAT bridge on OKX demo trading, with hub-sim first and then the
 real oneZero UAT Hub.

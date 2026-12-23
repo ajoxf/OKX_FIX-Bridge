@@ -100,6 +100,7 @@ type JournalRecord struct {
 // rejects, dropcopy|ExecID for unexplained fills).
 type Outbox struct {
 	Key    string
+	At     time.Time // journal time of the record that decided it
 	Exec   *ExecReport
 	Cxl    *CancelReject
 	Unexpl *UnexplainedFill
@@ -332,10 +333,12 @@ func (r *Router) Replay(recs []JournalRecord) ([]Outbox, error) {
 				return
 			}
 			for _, g := range r.replayOut {
+				g.At = rec.Time
 				add(g)
 			}
 			r.replayOut = r.replayOut[:0]
 			if o != nil {
+				o.At = rec.Time
 				add(*o)
 			}
 		}
