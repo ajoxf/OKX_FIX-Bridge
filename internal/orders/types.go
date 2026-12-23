@@ -38,6 +38,10 @@ const (
 	SideBuy  = '1'
 	SideSell = '2'
 
+	OrdTypeMarket = '1'
+	OrdTypeLimit  = '2'
+	TIFIOC        = '3'
+
 	// CxlRejResponseTo (434)
 	RespToCancel  = '1'
 	RespToReplace = '2'
@@ -65,6 +69,17 @@ type NewOrder struct {
 	Price      decimal.Decimal // zero for market
 	Received   time.Time
 	PossDup    bool // header 43=Y: a resend of a message the Hub sent before
+
+	// Client identity for risk and routing is OnBehalfOf. On FXCubic
+	// sessions the FIX layer sets it to the account part of ClOrdLinkID.
+	LinkID string // tag 583 as received (FXCubic: account-ticket-group)
+	Group  string // client group (FXCubic: group part of 583) for group limits
+	// AllOrNothing: the counterparty has no partial-fill status (FXCubic),
+	// so the order goes to OKX as fill-or-kill: filled in full or rejected.
+	AllOrNothing bool
+	// RejectText, if set, rejects the order with this reason (the FIX layer
+	// found it invalid for the session's dialect).
+	RejectText string
 }
 
 // CancelRequest is an OrderCancelRequest (35=F).
@@ -128,6 +143,7 @@ type ExecReport struct {
 	Session      string
 	OnBehalfOf   string
 	Account      string
+	LinkID       string // ClOrdLinkID (583) of the order, FXCubic sessions
 	ClOrdID      string
 	OrigClOrdID  string // replaced / cancelled orders
 	PossResend   bool   // found by reconciliation, may repeat an earlier report

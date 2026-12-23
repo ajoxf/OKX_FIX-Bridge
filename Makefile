@@ -20,7 +20,7 @@ check:
 	$(GO) test -race -count=1 ./...
 
 run: build
-	./bin/okx-fix-bridge -config configs/bridge.example.json
+	./bin/nexus-fix-bridge -config configs/bridge.example.json
 
 hubsim: build
 	./bin/hub-sim

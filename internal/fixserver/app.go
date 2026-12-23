@@ -7,10 +7,13 @@ import (
 	"time"
 
 	"github.com/quickfixgo/quickfix"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 )
 
 const (
 	tagMsgType   quickfix.Tag = 35
+	tagUsername  quickfix.Tag = 553
 	tagPassword  quickfix.Tag = 554
 	msgTypeLogon              = "A"
 )
@@ -19,6 +22,22 @@ const (
 type sessionInfo struct {
 	role     string
 	password string
+	username string // expected Logon Username (553); "" = not checked
+	dialect  Dialect
+}
+
+// Dialect is the counterparty's FIX flavour for one session.
+type Dialect struct {
+	Name    string // config.DialectOneZero or config.DialectFXCubic
+	FXCubic config.FXCubicFIX
+}
+
+// IsFXCubic reports whether the session speaks the FXCubic FIX API.
+func (d Dialect) IsFXCubic() bool { return d.Name == config.DialectFXCubic }
+
+// DialectAware is implemented by handlers whose messages differ by dialect.
+type DialectAware interface {
+	SetDialectLookup(func(quickfix.SessionID) Dialect)
 }
 
 // SessionStatus is a snapshot for the operations console.
@@ -121,13 +140,15 @@ func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.M
 		return quickfix.RejectLogon{Text: "LP not ready, retry"}
 	}
 	got, _ := msg.Body.GetString(tagPassword)
-	if subtle.ConstantTimeCompare([]byte(got), []byte(s.password)) != 1 {
+	user, _ := msg.Body.GetString(tagUsername)
+	userOK := s.username == "" || subtle.ConstantTimeCompare([]byte(user), []byte(s.username)) == 1
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.password)) != 1 || !userOK {
 		a.mu.Lock()
 		if st := a.status[id]; st != nil {
 			st.LogonRejects++
 		}
 		a.mu.Unlock()
-		a.log.Warn("fix logon rejected: bad password", "session", id.String(), "role", s.role)
+		a.log.Warn("fix logon rejected: bad username or password", "session", id.String(), "role", s.role)
 		return quickfix.RejectLogon{Text: "invalid credentials"}
 	}
 	return nil
@@ -145,6 +166,13 @@ func (a *app) sessionsOf(role string) []quickfix.SessionID {
 		}
 	}
 	return out
+}
+
+func (a *app) dialect(id quickfix.SessionID) Dialect {
+	if s, ok := a.sessions[id]; ok {
+		return s.dialect
+	}
+	return Dialect{Name: config.DialectOneZero}
 }
 
 func (a *app) role(id quickfix.SessionID) string {

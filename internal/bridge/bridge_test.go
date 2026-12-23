@@ -41,6 +41,8 @@ var testSecrets = secrets.EnvStore{Lookup: func(k string) (string, bool) {
 		secrets.EnvName("fix/okx_live_q"):                 "q",
 		secrets.EnvName("fix/okx_live_t"):                 "t",
 		secrets.EnvName("fix/okx_dropcopy"):               "d",
+		secrets.EnvName("fix/fxcubic_q"):                  "fq",
+		secrets.EnvName("fix/fxcubic_t"):                  "ft",
 		secrets.EnvName("okx/uat-demo") + "_API_KEY":      okxfake.FakeAPIKey,
 		secrets.EnvName("okx/uat-demo") + "_SECRET_KEY":   okxfake.FakeSecret,
 		secrets.EnvName("okx/uat-demo") + "_PASSPHRASE":   okxfake.FakePassphrase,

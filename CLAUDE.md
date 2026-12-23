@@ -1,7 +1,9 @@
-# CLAUDE.md — okx-fix-bridge
+# CLAUDE.md — Nexus FIX Bridge (repo okx-fix-bridge)
 
-This repository builds an institutional-grade gateway that lets a oneZero Hub
-use OKX as a FIX liquidity provider. Read `docs/DESIGN.md` before changing
+This repository builds Nexus FIX Bridge, an institutional-grade gateway that
+lets a oneZero Hub and an FXCubic bridge use OKX as a FIX liquidity provider.
+Each counterparty speaks its own FIX dialect on its own sessions
+(docs/FXCUBIC.md for FXCubic). Read `docs/DESIGN.md` before changing
 anything; it is the agreed design. The build brief below is authoritative for
 scope and rules.
 
@@ -95,6 +97,18 @@ Done:
   chaos suite (one MD feed lost, order links die mid-order, clock skew,
   journal disk full, plus the failover tests). Numbers: docs/OPERATIONS.md.
 
+- FXCubic dialect (agreed with the business, before 8b): per-session
+  `dialect` (onezero FIX 4.4 / fxcubic FIX 4.3, spec/FXCUBIC43.xml),
+  Username (553) + Password logon, reset on Logon; orders all-or-nothing
+  (OKX fill-or-kill; market needs tag 44; one complete fill report per
+  order); client = 583 account, `risk.groups` by 583 group; 526 echoes 583;
+  no F/G/H; reports held while the session is down and sent with 97=Y after
+  Logon; promotion resends only reports since the last FXCubic Logon; both
+  dialects side by side; hub-sim FXCubic mode; conformance, disconnect,
+  failover and risk-identity tests; product renamed Nexus FIX Bridge
+  (binary cmd/nexus-fix-bridge; repo, module and `okxbridge_` metrics
+  unchanged).
+
 Still open: run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
 ResendRequest / sequence conformance against the oneZero spec; TLS test;
@@ -135,6 +149,11 @@ Decisions taken (change if you disagree):
   outbound channel; `replace` in go.mod). Upgrade per its PATCHES.md.
 - Milestone 8 is split in two PRs (8a performance + clock + chaos, 8b
   review + packaging + soak + drills), agreed with the business.
+- Product name Nexus FIX Bridge; the repo, Go module path and metric
+  prefix keep their names (agreed: rename the product only).
+- FXCubic choices (agreed): fill-or-kill for every FXCubic order; market
+  orders without 44 rejected; client = 583 account, limits by 583 group.
+  Open with FXCubic: docs/FXCUBIC.md "Open questions" (DEVIATIONS F1–F12).
 - Journal records are grouped: one JetStream message (kind `batch`) per
   router batch; `journal.Decode` / `Replay` expand it.
 

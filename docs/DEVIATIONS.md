@@ -39,3 +39,24 @@ during conformance.
 | 31 | Client identity for risk and routing | OnBehalfOfCompID (115) only; tag 1 Account is not used | Agreed with the business | Agreed |
 | 32 | Kill switch | Rejects new orders and amends in scope and cancels working orders in scope; cancels are always allowed | Agreed with the business | Agreed |
 | 33 | Risk reload | Per node (each node reads its own config file); kill switches are journaled and shared | Config files are deployed identically to all nodes | Confirm |
+
+## FXCubic dialect (FXCubic FIX API v1.2.2)
+
+Behaviour on sessions with `dialect: "fxcubic"`, where it differs from the
+FXCubic document or needs FXCubic's confirmation. Details:
+[`FXCUBIC.md`](FXCUBIC.md).
+
+| # | Area | Behaviour | Reason | Status |
+| --- | --- | --- | --- | --- |
+| F1 | Order execution | Every order goes to OKX as fill-or-kill (filled in full or rejected) | FXCubic has no partial-fill or cancelled status | Agreed with the business |
+| F2 | Several OKX trades for one order | One fill report: LastQty = OrderQty, LastPx = OKX average price | Same as F1 | Confirm with FXCubic |
+| F3 | Market order without 44 | Rejected ("needs its worst acceptable price") | Nexus never picks a price for a client | Agreed with the business; confirm FXCubic always sends 44 |
+| F4 | Fill ExecType | 150=2 by default, `fill_exec_type` "F" possible | FXCubic's table says 2, its LastQty text says F | Confirm with FXCubic |
+| F5 | 526 SecondaryClOrdID | Echo of 583 | FXCubic v1.2 moved the account-ticket-group id to 583 | Confirm with FXCubic |
+| F6 | Client identity | Account part of 583 (else tag 1); group part selects `risk.groups` limits | FXCubic sends no 115 | Agreed with the business |
+| F7 | Malformed 583 | Order rejected with reason; missing 583 allowed unless `require_link_id` | FXCubic requires numeric account and ticket | Confirm with FXCubic |
+| F8 | Reports while the session is down | Held and sent after the next Logon with 97=Y | Sequence numbers reset at every Logon; no ResendRequest possible | Confirm FXCubic accepts them |
+| F9 | Stale prices | W with no entries (268=0) | FXCubic's Y reasons cover only unknown symbol and duplicate MDReqID | Confirm with FXCubic |
+| F10 | Conformance symbols | XAUUSD and BTCUSD instead of EURUSD and GBPUSD | OKX lists no FX pairs | Confirm with FXCubic |
+| F11 | Cancel, amend, status (F, G, H) | Not routed (BusinessMessageReject) | Not in the FXCubic API; FXCubic orders never rest | — |
+| F12 | Outbound Trade messages | Stored until the next Logon reset | Lets a promoted node know which reports were sent | Internal |

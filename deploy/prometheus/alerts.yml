@@ -1,4 +1,4 @@
-# Prometheus alert rules for okx-fix-bridge. Load with rule_files in
+# Prometheus alert rules for Nexus FIX Bridge (okxbridge_ metrics). Load with rule_files in
 # prometheus.yml. Scrape every bridge node at http://<admin.listen>/metrics.
 # Thresholds are starting points; tune with dealing and operations.
 groups:
@@ -69,6 +69,12 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: Cancel All After renewals failing for {{ $labels.account }}; OKX may cancel all open orders.
+      - alert: OKXBridgeHeldReportsDropped
+        expr: increase(okxbridge_fix_held_reports_dropped_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: Execution reports for a disconnected FXCubic session were not held on {{ $labels.instance }}.
+          runbook: The reports are in the journal and the Message Log. Tell FXCubic which orders to check before they trade again; raise fix.fxcubic.hold_reports.
       - alert: OKXBridgeClockSyncStale
         expr: time() - okxbridge_okx_clock_last_sync_timestamp_seconds > 900
         labels: { severity: warning }

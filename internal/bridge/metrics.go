@@ -66,6 +66,7 @@ var (
 	descLinks    = prometheus.NewDesc(ns+"_okx_order_links_ready", "OKX order links logged in and subscribed.", []string{"account"}, nil)
 	descClockOff = prometheus.NewDesc(ns+"_okx_clock_offset_seconds", "OKX server time minus local time at the last sync (applied to every signature and expTime).", nil, nil)
 	descClockAt  = prometheus.NewDesc(ns+"_okx_clock_last_sync_timestamp_seconds", "Unix time of the last successful OKX clock sync (0 = never).", nil, nil)
+	descHoldDrop = prometheus.NewDesc(ns+"_fix_held_reports_dropped_total", "Execution reports for a down FXCubic Trade session not held because its hold queue was full.", nil, nil)
 	descLinksTot = prometheus.NewDesc(ns+"_okx_order_links", "OKX order links configured.", []string{"account"}, nil)
 	descOrders   = prometheus.NewDesc(ns+"_orders_total", "Order events.", []string{"event"}, nil)
 	descRejects  = prometheus.NewDesc(ns+"_order_rejects_total", "Orders rejected (by the bridge or OKX), by reason class.", []string{"reason"}, nil)
@@ -83,7 +84,7 @@ var (
 )
 
 func (c snapshotCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal, descKills, descKillsN, descMargin, descFloor, descAcctAge, descPosition, descClockOff, descClockAt} {
+	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal, descKills, descKillsN, descMargin, descFloor, descAcctAge, descPosition, descClockOff, descClockAt, descHoldDrop} {
 		ch <- d
 	}
 }
@@ -97,6 +98,9 @@ func (c snapshotCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(d, prometheus.CounterValue, float64(v), l...)
 	}
 	gauge(descActive, b2f(b.Active()))
+	if b.Trades != nil {
+		counter(descHoldDrop, b.Trades.HeldReportsDropped())
+	}
 	if b.Clock != nil {
 		gauge(descClockOff, b.Clock.Offset().Seconds())
 		at := 0.0

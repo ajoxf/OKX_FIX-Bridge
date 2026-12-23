@@ -48,9 +48,17 @@ func New(o Options) (*Server, error) {
 	}
 
 	router := quickfix.NewMessageRouter()
-	for _, h := range o.Handlers {
-		if h != nil {
-			h.Register(router, o.Config.FIX.BeginString)
+	registered := map[string]bool{}
+	for _, s := range o.Config.FIX.Sessions {
+		bs := o.Config.FIX.BeginStringOf(s)
+		if registered[bs] {
+			continue
+		}
+		registered[bs] = true
+		for _, h := range o.Handlers {
+			if h != nil {
+				h.Register(router, bs)
+			}
 		}
 	}
 
@@ -60,8 +68,9 @@ func New(o Options) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s session password: %w", s.Role, err)
 		}
-		id := quickfix.SessionID{BeginString: o.Config.FIX.BeginString, SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
-		sessions[id] = &sessionInfo{role: s.Role, password: pw}
+		id := quickfix.SessionID{BeginString: o.Config.FIX.BeginStringOf(s), SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
+		sessions[id] = &sessionInfo{role: s.Role, password: pw, username: s.Username,
+			dialect: Dialect{Name: s.Dialect, FXCubic: o.Config.FIX.FXCubic}}
 	}
 	a := newApp(o.Logger, sessions, router)
 	a.acceptLogon = o.AcceptLogon
@@ -74,6 +83,9 @@ func New(o Options) (*Server, error) {
 		}
 		if lo, ok := h.(LogoutObserver); ok {
 			a.observers = append(a.observers, lo)
+		}
+		if da, ok := h.(DialectAware); ok {
+			da.SetDialectLookup(a.dialect)
 		}
 		if lo, ok := h.(LogonObserver); ok {
 			a.logons = append(a.logons, lo)

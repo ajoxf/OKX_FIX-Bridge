@@ -55,6 +55,9 @@ func New() *Server {
 			{InstID: "BTC-USDT", InstType: "SPOT", TickSz: "0.1", LotSz: "0.00000001", MinSz: "0.00001", State: "live"},
 			{InstID: "ETH-USDT", InstType: "SPOT", TickSz: "0.01", LotSz: "0.000001", MinSz: "0.0001", State: "live"},
 			{InstID: "BTC-USDT-SWAP", InstType: "SWAP", TickSz: "0.1", LotSz: "0.01", MinSz: "0.01", CtVal: "0.01", CtValCcy: "BTC", CtType: "linear", State: "live"},
+			// Gold perpetual. Contract terms here are the fake's own; the
+			// bridge always reads the real ones from OKX at start.
+			{InstID: "XAU-USDT-SWAP", InstType: "SWAP", TickSz: "0.01", LotSz: "1", MinSz: "1", CtVal: "0.01", CtValCcy: "XAU", CtType: "linear", State: "live"},
 		},
 		books: map[string][2][]Level{},
 		seq:   map[string]int64{},

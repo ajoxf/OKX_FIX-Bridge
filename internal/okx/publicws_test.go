@@ -43,7 +43,7 @@ func TestRESTInstruments(t *testing.T) {
 	defer srv.Close()
 	c := &okx.RESTClient{BaseURL: srv.URL, Simulated: true}
 	specs, err := c.Instruments(context.Background(), "SWAP")
-	if err != nil || len(specs) != 1 || specs[0].CtVal.String() != "0.01" {
+	if err != nil || len(specs) != 2 || specs[0].InstID != "BTC-USDT-SWAP" || specs[0].CtVal.String() != "0.01" {
 		t.Fatalf("got %+v %v", specs, err)
 	}
 }

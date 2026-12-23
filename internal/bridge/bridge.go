@@ -1,6 +1,6 @@
 // Package bridge wires the components together: instrument cache, dual OKX
 // public feeds, the market data engine, OKX order links, the order router and
-// the FIX acceptor. cmd/okx-fix-bridge and the end-to-end tests both use it.
+// the FIX acceptor. cmd/nexus-fix-bridge and the end-to-end tests both use it.
 package bridge
 
 import (
@@ -510,11 +510,24 @@ func (b *Bridge) promote(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read FIX store: %w", err)
 		}
+		since, err := b.resetSince()
+		if err != nil {
+			return fmt.Errorf("read FIX store: %w", err)
+		}
 		var resend []orders.Outbox
 		for _, it := range outbox {
-			if !delivered[it.Key] {
-				resend = append(resend, it)
+			if delivered[it.Key] {
+				continue
 			}
+			// Sessions that reset at every Logon (FXCubic) keep only the
+			// messages since their last Logon: older reports were sent in
+			// an earlier session and are not resent.
+			if it.Exec != nil {
+				if t, ok := since[it.Exec.Session]; ok && !it.At.After(t) {
+					continue
+				}
+			}
+			resend = append(resend, it)
 		}
 		if len(resend) > 0 {
 			b.log.Warn("resending reports that never reached the Hub before the failover", "count", len(resend))
@@ -562,6 +575,27 @@ func (b *Bridge) promote(ctx context.Context) error {
 	return nil
 }
 
+// resetSince returns, for each Trade session that resets its sequence
+// numbers at every Logon, the time of its last reset.
+func (b *Bridge) resetSince() (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	if b.fixStore == nil {
+		return out, nil
+	}
+	for _, s := range b.cfg.FIX.Sessions {
+		if s.Role != config.RoleTrade || s.Dialect != config.DialectFXCubic {
+			continue
+		}
+		id := quickfix.SessionID{BeginString: b.cfg.FIX.BeginStringOf(s), SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
+		t, err := b.fixStore.CreationTime(id)
+		if err != nil {
+			return nil, err
+		}
+		out[id.String()] = t
+	}
+	return out, nil
+}
+
 // delivered returns the outbox keys of every message in the shared FIX
 // store of the Trade and DropCopy sessions.
 func (b *Bridge) delivered() (map[string]bool, error) {
@@ -573,7 +607,7 @@ func (b *Bridge) delivered() (map[string]bool, error) {
 		if s.Role != config.RoleTrade && s.Role != config.RoleDropCopy {
 			continue
 		}
-		id := quickfix.SessionID{BeginString: b.cfg.FIX.BeginString, SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
+		id := quickfix.SessionID{BeginString: b.cfg.FIX.BeginStringOf(s), SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
 		role := s.Role
 		err := b.fixStore.Delivered(id, func(m []byte) error {
 			f := fixFields(m)

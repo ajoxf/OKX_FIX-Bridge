@@ -1,7 +1,8 @@
 # FIX ↔ OKX field mapping
 
 Status: draft. Filled in milestone by milestone; the oneZero LP FIX spec is
-authoritative where it differs.
+authoritative where it differs. This file maps the oneZero dialect; the
+FXCubic dialect's tags are mapped in [`FXCUBIC.md`](FXCUBIC.md).
 
 ## Units
 

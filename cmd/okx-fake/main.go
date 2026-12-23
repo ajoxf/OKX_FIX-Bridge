@@ -3,7 +3,7 @@
 // random-walk around a start value.
 //
 //	okx-fake -listen 127.0.0.1:8443
-//	okx-fix-bridge -config configs/bridge.example.json -okx-base http://127.0.0.1:8443
+//	nexus-fix-bridge -config configs/bridge.example.json -okx-base http://127.0.0.1:8443
 package main
 
 import (

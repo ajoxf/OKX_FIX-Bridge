@@ -20,6 +20,7 @@ type RiskConfig struct {
 	Routes      []config.Route
 	Defaults    config.ClientLimits
 	Clients     map[string]config.ClientLimits
+	Groups      map[string]config.ClientLimits
 	Floors      map[string]decimal.Decimal // account -> free margin floor (USD)
 	Instruments map[string]InstLimits      // Hub symbol -> limits
 }
@@ -35,7 +36,7 @@ type InstLimits struct {
 
 // RiskFromConfig extracts the hot-reloadable settings.
 func RiskFromConfig(c *config.Config) RiskConfig {
-	rc := RiskConfig{Routes: c.Routes, Defaults: c.Risk.Defaults, Clients: c.Risk.Clients,
+	rc := RiskConfig{Routes: c.Routes, Defaults: c.Risk.Defaults, Clients: c.Risk.Clients, Groups: c.Risk.Groups,
 		Floors: map[string]decimal.Decimal{}, Instruments: map[string]InstLimits{}}
 	for _, a := range c.Accounts {
 		rc.Floors[a.Name] = a.FreeMarginFloor
@@ -268,8 +269,11 @@ func (r *Router) route(client, symbol, def string) string {
 	return def
 }
 
-func (r *Router) clientLimits(client string) config.ClientLimits {
+func (r *Router) clientLimits(client, group string) config.ClientLimits {
 	if l, ok := r.risk.cfg.Clients[client]; ok {
+		return l
+	}
+	if l, ok := r.risk.cfg.Groups[group]; ok && group != "" {
 		return l
 	}
 	return r.risk.cfg.Defaults
@@ -394,7 +398,7 @@ func (r *Router) recordFill(o *order, base decimal.Decimal) {
 
 // preTrade runs the risk checks for a new order (or the increase of an
 // amend: extra = additional base quantity). It returns a reject text or "".
-func (r *Router) preTrade(acct string, e instruments.Entry, client string, side byte, extra, notional decimal.Decimal, isNew bool) string {
+func (r *Router) preTrade(acct string, e instruments.Entry, client, group string, side byte, extra, notional decimal.Decimal, isNew bool) string {
 	sym := e.Config.HubSymbol
 	if k, ok := r.killed(sym, client); ok {
 		return "kill switch " + k.key() + " is on" + reasonSuffix(k.Reason)
@@ -403,7 +407,7 @@ func (r *Router) preTrade(acct string, e instruments.Entry, client string, side 
 	if l.MaxOrderNotional.IsPositive() && notional.GreaterThan(l.MaxOrderNotional) {
 		return fmt.Sprintf("order notional %s exceeds the %s limit of %s", notional.StringFixed(2), sym, l.MaxOrderNotional)
 	}
-	cl := r.clientLimits(client)
+	cl := r.clientLimits(client, group)
 	if cl.MaxOrderNotional.IsPositive() && notional.GreaterThan(cl.MaxOrderNotional) {
 		return fmt.Sprintf("client limit: order notional %s exceeds %s", notional.StringFixed(2), cl.MaxOrderNotional)
 	}

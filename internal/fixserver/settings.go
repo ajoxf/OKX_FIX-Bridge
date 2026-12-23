@@ -43,6 +43,17 @@ func BuildSettings(c *config.Config) (*quickfix.Settings, error) {
 	}
 	for _, sess := range c.FIX.Sessions {
 		ss := quickfix.NewSessionSettings()
+		ss.Set(qcfg.BeginString, c.FIX.BeginStringOf(sess))
+		if dd := c.FIX.DictionaryOf(sess); dd != "" {
+			ss.Set(qcfg.DataDictionary, dd)
+		}
+		if sess.Dialect == config.DialectFXCubic {
+			// FXCubic FIX API 3.1.1: both sessions reset sequence numbers
+			// at every Logon (141=Y). Outbound Trade messages are still
+			// stored until the next Logon: the store is how a promoted node
+			// knows which reports were already sent.
+			ss.Set(qcfg.ResetOnLogon, "Y")
+		}
 		ss.Set(qcfg.SenderCompID, sess.SenderCompID)
 		ss.Set(qcfg.TargetCompID, sess.TargetCompID)
 		ss.Set(qcfg.SocketAcceptPort, strconv.Itoa(sess.Port))

@@ -70,7 +70,7 @@ func Connect(ctx context.Context, cfg Config, log *slog.Logger) (*Journal, error
 	if log == nil {
 		log = slog.Default()
 	}
-	nc, err := nats.Connect(strings.Join(cfg.URLs, ","), nats.Name("okx-fix-bridge "+cfg.Node),
+	nc, err := nats.Connect(strings.Join(cfg.URLs, ","), nats.Name("nexus-fix-bridge "+cfg.Node),
 		nats.MaxReconnects(-1), nats.ReconnectWait(250*time.Millisecond), nats.Timeout(2*time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) { log.Warn("journal: nats disconnected", "err", err) }),
 		nats.ReconnectHandler(func(c *nats.Conn) { log.Info("journal: nats reconnected", "url", c.ConnectedUrl()) }))

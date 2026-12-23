@@ -29,6 +29,12 @@ type Session struct {
 	// KeepSeqNums: do not reset sequence numbers on Logon (like a Hub that
 	// continues its sessions across reconnects and failovers).
 	KeepSeqNums bool
+	// BeginString defaults to FIX.4.4; "FIX.4.3" behaves like FXCubic.
+	BeginString string
+	// DataDictionary overrides Start's dictionary for this session.
+	DataDictionary string
+	// Username is sent in Logon tag 553 when set (FXCubic).
+	Username string
 }
 
 // Event is a session state change.
@@ -58,6 +64,7 @@ type Exec struct {
 	Symbol, Side, OrderQty, Price    string
 	CumQty, LeavesQty, AvgPx         string
 	LastPx, LastQty, Text, DeliverTo string
+	SecondaryClOrdID                 string // 526 (FXCubic)
 	PossResend, PossDup              bool
 	Unexplained                      bool // drop copy tag 20001=Y
 }
@@ -116,6 +123,9 @@ func (a *simApp) OnLogout(id quickfix.SessionID) {
 func (a *simApp) ToAdmin(m *quickfix.Message, id quickfix.SessionID) {
 	if mt, _ := m.Header.GetString(35); mt == "A" {
 		m.Body.SetString(554, a.byID[id].Password)
+		if u := a.byID[id].Username; u != "" {
+			m.Body.SetString(553, u)
+		}
 	}
 }
 func (a *simApp) ToApp(*quickfix.Message, quickfix.SessionID) error { return nil }
@@ -162,6 +172,7 @@ func (a *simApp) FromApp(m *quickfix.Message, id quickfix.SessionID) quickfix.Me
 		e.CumQty, e.LeavesQty, e.AvgPx = get(14), get(151), get(6)
 		e.LastPx, e.LastQty, e.Text = get(31), get(32), get(58)
 		e.DeliverTo = hdr(128)
+		e.SecondaryClOrdID = get(526)
 		e.PossResend, e.PossDup = hdr(97) == "Y", hdr(43) == "Y"
 		e.Unexplained = get(20001) == "Y"
 		out := a.execs
@@ -222,6 +233,12 @@ func Start(log *slog.Logger, heartbeat int, dataDictionary string, sessions []Se
 		ss.Set(qcfg.TargetCompID, s.TargetCompID)
 		ss.Set(qcfg.SocketConnectHost, s.Host)
 		ss.Set(qcfg.SocketConnectPort, strconv.Itoa(s.Port))
+		if s.BeginString != "" {
+			ss.Set(qcfg.BeginString, s.BeginString)
+		}
+		if s.DataDictionary != "" {
+			ss.Set(qcfg.DataDictionary, s.DataDictionary)
+		}
 		for i, p := range s.AltPorts {
 			ss.Set(qcfg.SocketConnectHost+strconv.Itoa(i+1), s.Host)
 			ss.Set(qcfg.SocketConnectPort+strconv.Itoa(i+1), strconv.Itoa(p))
@@ -309,6 +326,7 @@ type Order struct {
 	Qty, Price          string // Price empty for market orders
 	Account, OnBehalfOf string
 	ExecInst            string
+	LinkID              string // ClOrdLinkID (583), FXCubic
 }
 
 // SendOrder sends a NewOrderSingle (D) on the named session.
@@ -338,6 +356,12 @@ func (c *Client) SendOrder(session string, o Order) error {
 	}
 	if o.ExecInst != "" {
 		m.Body.SetString(18, o.ExecInst)
+	}
+	if o.LinkID != "" {
+		m.Body.SetString(583, o.LinkID)
+	}
+	if id.BeginString == "FIX.4.3" {
+		m.Body.SetString(21, "1") // HandlInst, required in FIX 4.3
 	}
 	m.Body.SetString(60, time.Now().UTC().Format("20060102-15:04:05.000"))
 	return quickfix.SendToTarget(m, id)
