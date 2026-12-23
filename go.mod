@@ -68,3 +68,5 @@ replace go.uber.org/automaxprocs => github.com/uber-go/automaxprocs v1.6.0
 replace gopkg.in/yaml.v3 => github.com/go-yaml/yaml v0.0.0-20220527083530-f6f7691b1fde
 
 replace gopkg.in/check.v1 => github.com/go-check/check v0.0.0-20201130134442-10cb98267c6c
+
+replace github.com/quickfixgo/quickfix => ./third_party/quickfix

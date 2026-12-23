@@ -69,6 +69,18 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: Cancel All After renewals failing for {{ $labels.account }}; OKX may cancel all open orders.
+      - alert: OKXBridgeClockSyncStale
+        expr: time() - okxbridge_okx_clock_last_sync_timestamp_seconds > 900
+        labels: { severity: warning }
+        annotations:
+          summary: No OKX clock sync for 15 min on {{ $labels.instance }}; signatures and expTime use the last offset.
+          runbook: Check REST reachability of /api/v5/public/time. OKX refuses requests more than 30 s off its clock.
+      - alert: OKXBridgeClockOffsetLarge
+        expr: abs(okxbridge_okx_clock_offset_seconds) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Host clock is {{ $value }}s off OKX on {{ $labels.instance }}. The bridge corrects for it, but fix NTP on the host.
 
   - name: okx-bridge-orders
     rules:

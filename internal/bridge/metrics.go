@@ -64,6 +64,8 @@ var (
 	descSession  = prometheus.NewDesc(ns+"_fix_session_up", "1 while the FIX session is logged on.", []string{"role", "session"}, nil)
 	descFeed     = prometheus.NewDesc(ns+"_okx_feed_up", "1 while the OKX public feed is connected.", []string{"feed"}, nil)
 	descLinks    = prometheus.NewDesc(ns+"_okx_order_links_ready", "OKX order links logged in and subscribed.", []string{"account"}, nil)
+	descClockOff = prometheus.NewDesc(ns+"_okx_clock_offset_seconds", "OKX server time minus local time at the last sync (applied to every signature and expTime).", nil, nil)
+	descClockAt  = prometheus.NewDesc(ns+"_okx_clock_last_sync_timestamp_seconds", "Unix time of the last successful OKX clock sync (0 = never).", nil, nil)
 	descLinksTot = prometheus.NewDesc(ns+"_okx_order_links", "OKX order links configured.", []string{"account"}, nil)
 	descOrders   = prometheus.NewDesc(ns+"_orders_total", "Order events.", []string{"event"}, nil)
 	descRejects  = prometheus.NewDesc(ns+"_order_rejects_total", "Orders rejected (by the bridge or OKX), by reason class.", []string{"reason"}, nil)
@@ -81,7 +83,7 @@ var (
 )
 
 func (c snapshotCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal, descKills, descKillsN, descMargin, descFloor, descAcctAge, descPosition} {
+	for _, d := range []*prometheus.Desc{descActive, descSession, descFeed, descLinks, descLinksTot, descOrders, descRejects, descOpen, descHeadroom, descMD, descProjLag, descJournal, descKills, descKillsN, descMargin, descFloor, descAcctAge, descPosition, descClockOff, descClockAt} {
 		ch <- d
 	}
 }
@@ -95,6 +97,14 @@ func (c snapshotCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(d, prometheus.CounterValue, float64(v), l...)
 	}
 	gauge(descActive, b2f(b.Active()))
+	if b.Clock != nil {
+		gauge(descClockOff, b.Clock.Offset().Seconds())
+		at := 0.0
+		if t := b.Clock.LastSync(); !t.IsZero() {
+			at = float64(t.UnixNano()) / 1e9
+		}
+		gauge(descClockAt, at)
+	}
 	for _, s := range b.Sessions() {
 		gauge(descSession, b2f(s.LoggedOn), s.Role, s.SessionID)
 	}

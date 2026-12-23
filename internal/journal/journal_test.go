@@ -3,6 +3,7 @@ package journal
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,5 +68,43 @@ func TestQuorum(t *testing.T) {
 	c.Stop(1)
 	if _, err := j.Append("x", 3); err == nil {
 		t.Fatal("append acknowledged without a majority")
+	}
+}
+
+// Batch messages (group commit) replay as their records, in order, mixed
+// with single appends.
+func TestBatchReplay(t *testing.T) {
+	c := jstest.Start(t, 1)
+	j, err := Connect(context.Background(), Config{URLs: c.URLs(), Prefix: "tb", Replicas: 1, Node: "a"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, err := j.Append("single", 0); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := j.AppendBatchAsync([]Item{{Kind: "a", Data: []byte("1")}, {Kind: "b", Data: []byte("2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ack.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ack.Wait(); err != nil { // a second Wait returns the same outcome
+		t.Fatal(err)
+	}
+	if _, err := j.Append("single", 3); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	n, err := j.Replay(context.Background(), func(_ uint64, r Record) error {
+		got = append(got, r.Kind+"="+string(r.Data))
+		if r.Node != "a" || r.Time.IsZero() {
+			t.Errorf("record %+v", r)
+		}
+		return nil
+	})
+	if err != nil || n != 4 || strings.Join(got, ",") != "single=0,a=1,b=2,single=3" {
+		t.Fatalf("replay = %d %v: %v", n, err, got)
 	}
 }

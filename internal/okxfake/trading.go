@@ -71,6 +71,7 @@ type acctState struct {
 
 type tradingState struct {
 	mu         sync.Mutex
+	expired    int                   // orders dropped because expTime had passed
 	orders     map[string]*fakeOrder // by clOrdId
 	nextOrdID  int64
 	nextTrade  int64
@@ -311,9 +312,10 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var req struct {
-			ID   string            `json:"id"`
-			Op   string            `json:"op"`
-			Args []json.RawMessage `json:"args"`
+			ID      string            `json:"id"`
+			Op      string            `json:"op"`
+			ExpTime string            `json:"expTime"`
+			Args    []json.RawMessage `json:"args"`
 		}
 		if json.Unmarshal(msg, &req) != nil || len(req.Args) == 0 {
 			continue
@@ -323,7 +325,9 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			var a okx.LoginArgs
 			_ = json.Unmarshal(req.Args[0], &a)
 			cr, known := fakeAccounts[a.APIKey]
-			if !known || a.Passphrase != cr[1] || a.Sign != okx.Sign(cr[0], a.Timestamp+"GET/users/self/verify") {
+			sec, _ := strconv.ParseInt(a.Timestamp, 10, 64)
+			if !known || a.Passphrase != cr[1] || a.Sign != okx.Sign(cr[0], a.Timestamp+"GET/users/self/verify") ||
+				s.skewed(time.Unix(sec, 0)) {
 				b, _ := json.Marshal(map[string]string{"event": "error", "code": "60009", "msg": "Login failed."})
 				_ = write(b)
 				return
@@ -346,6 +350,14 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			}
 			var a okx.OrderArgs
 			_ = json.Unmarshal(req.Args[0], &a)
+			if ms, err := strconv.ParseInt(req.ExpTime, 10, 64); err == nil && s.Now().After(time.UnixMilli(ms)) {
+				// OKX drops a request whose expTime has passed on its clock.
+				b, _ := json.Marshal(okx.OpResponse{ID: req.ID, Op: "order", Code: "1", Msg: "",
+					Data: []okx.OpResult{{ClOrdID: a.ClOrdID, SCode: "50102", SMsg: "Request timeout (expTime passed)"}}})
+				_ = write(b)
+				s.trading().countExpired()
+				continue
+			}
 			s.placeOrder(acct, req.ID, a, write)
 		case "cancel-order":
 			if !loggedIn {
@@ -552,17 +564,20 @@ func (s *Server) broadcast(acct string, b []byte) {
 
 // signedOK verifies OKX REST signing headers against the fake credentials
 // and returns the request body.
-func signedOK(r *http.Request) ([]byte, bool) {
-	body, _, ok := signedAcct(r)
+func (s *Server) signedOK(r *http.Request) ([]byte, bool) {
+	body, _, ok := s.signedAcct(r)
 	return body, ok
 }
 
 // signedAcct verifies the signature and returns the body and API key.
-func signedAcct(r *http.Request) ([]byte, string, bool) {
+func (s *Server) signedAcct(r *http.Request) ([]byte, string, bool) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	ts := r.Header.Get("OK-ACCESS-TIMESTAMP")
 	key := r.Header.Get("OK-ACCESS-KEY")
 	cr, known := fakeAccounts[key]
+	if t, err := time.Parse("2006-01-02T15:04:05.000Z", ts); err != nil || s.skewed(t) {
+		return body, key, false // OKX: 50102 Timestamp request expired
+	}
 	return body, key, known && r.Header.Get("OK-ACCESS-PASSPHRASE") == cr[1] &&
 		r.Header.Get("OK-ACCESS-SIGN") == okx.Sign(cr[0], ts+r.Method+r.URL.RequestURI()+string(body))
 }
@@ -578,7 +593,7 @@ func writeEnvelope(w http.ResponseWriter, code, msg string, data any) {
 }
 
 func (s *Server) serveGetOrder(w http.ResponseWriter, r *http.Request) {
-	if _, ok := signedOK(r); !ok {
+	if _, ok := s.signedOK(r); !ok {
 		unauthorized(w)
 		return
 	}
@@ -591,7 +606,7 @@ func (s *Server) serveGetOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveAccountConfig(w http.ResponseWriter, r *http.Request) {
-	if _, ok := signedOK(r); !ok {
+	if _, ok := s.signedOK(r); !ok {
 		unauthorized(w)
 		return
 	}
@@ -711,7 +726,7 @@ func (s *Server) rematch(o *fakeOrder) {
 }
 
 func (s *Server) serveCancelOrder(w http.ResponseWriter, r *http.Request) {
-	body, key, ok := signedAcct(r)
+	body, key, ok := s.signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -730,7 +745,7 @@ func (s *Server) serveCancelOrder(w http.ResponseWriter, r *http.Request) {
 // serveCancelAllAfter arms or disarms the dead-man switch. When it fires,
 // every working order is cancelled.
 func (s *Server) serveCancelAllAfter(w http.ResponseWriter, r *http.Request) {
-	body, key, ok := signedAcct(r)
+	body, key, ok := s.signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -783,7 +798,7 @@ func (s *Server) serveCancelAllAfter(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
-	_, key, ok := signedAcct(r)
+	_, key, ok := s.signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -801,7 +816,7 @@ func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveFills(w http.ResponseWriter, r *http.Request) {
-	_, key, ok := signedAcct(r)
+	_, key, ok := s.signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -820,7 +835,7 @@ func (s *Server) serveFills(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveBalance(w http.ResponseWriter, r *http.Request) {
-	_, key, ok := signedAcct(r)
+	_, key, ok := s.signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -837,7 +852,7 @@ func (s *Server) serveBalance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) servePositions(w http.ResponseWriter, r *http.Request) {
-	_, key, ok := signedAcct(r)
+	_, key, ok := s.signedAcct(r)
 	if !ok {
 		unauthorized(w)
 		return
@@ -853,4 +868,36 @@ func (s *Server) servePositions(w http.ResponseWriter, r *http.Request) {
 	}
 	t.mu.Unlock()
 	writeEnvelope(w, "0", "", out)
+}
+
+// SetClockOffset skews the fake's clock (server time = local + d), as if
+// the bridge host's clock were off by -d.
+func (s *Server) SetClockOffset(d time.Duration) { s.clockOff.Store(int64(d)) }
+
+// Now is the fake's server time.
+func (s *Server) Now() time.Time { return time.Now().Add(time.Duration(s.clockOff.Load())) }
+
+// skewed reports whether a request timestamp is more than 30 s from the
+// fake's clock (OKX's rule for REST timestamps and WS logins).
+func (s *Server) skewed(t time.Time) bool {
+	d := s.Now().Sub(t)
+	return d > 30*time.Second || d < -30*time.Second
+}
+
+func (s *Server) serveTime(w http.ResponseWriter, r *http.Request) {
+	writeEnvelope(w, "0", "", []map[string]string{{"ts": strconv.FormatInt(s.Now().UnixMilli(), 10)}})
+}
+
+func (t *tradingState) countExpired() {
+	t.mu.Lock()
+	t.expired++
+	t.mu.Unlock()
+}
+
+// Expired counts orders OKX dropped because their expTime had passed.
+func (s *Server) Expired() int {
+	t := s.trading()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.expired
 }

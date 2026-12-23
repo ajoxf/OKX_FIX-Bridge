@@ -77,7 +77,7 @@ func Connect(ctx context.Context, cfg Config, log *slog.Logger) (*Journal, error
 	if err != nil {
 		return nil, fmt.Errorf("%w: connect: %v", ErrUnavailable, err)
 	}
-	js, err := jetstream.New(nc)
+	js, err := jetstream.New(nc, jetstream.WithPublishAsyncMaxPending(8192))
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -138,6 +138,103 @@ func (j *Journal) Append(kind string, v any) (uint64, error) {
 	return ack.Sequence, nil
 }
 
+// Ack is the outcome of an asynchronous append. Wait may be called more
+// than once; the first outcome is kept. Not safe for concurrent use.
+type Ack struct {
+	f       jetstream.PubAckFuture
+	timeout time.Duration
+	done    bool
+	seq     uint64
+	err     error
+}
+
+// Wait blocks until the cluster acknowledges (or refuses) the entry.
+func (a *Ack) Wait() (uint64, error) {
+	if a.done {
+		return a.seq, a.err
+	}
+	t := time.NewTimer(a.timeout)
+	defer t.Stop()
+	select {
+	case pa := <-a.f.Ok():
+		a.seq = pa.Sequence
+	case err := <-a.f.Err():
+		a.err = fmt.Errorf("%w: %v", ErrUnavailable, err)
+	case <-t.C:
+		a.err = fmt.Errorf("%w: no acknowledgement within %s", ErrUnavailable, a.timeout)
+	}
+	a.done = true
+	return a.seq, a.err
+}
+
+// KindBatch is a journal message that carries several records (group
+// commit). Replay and Decode expand it; readers never see it.
+const KindBatch = "batch"
+
+// Item is one record of a batch.
+type Item struct {
+	Kind string
+	Data json.RawMessage
+}
+
+// Decode returns the records in one journal message, expanding a batch.
+func Decode(data []byte) ([]Record, error) {
+	var r Record
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, err
+	}
+	if r.Kind != KindBatch {
+		return []Record{r}, nil
+	}
+	var rs []Record
+	if err := json.Unmarshal(r.Data, &rs); err != nil {
+		return nil, err
+	}
+	return rs, nil
+}
+
+// AppendBatchAsync publishes several records as one message, so they are
+// stored atomically with one acknowledgement. The caller must Wait.
+func (j *Journal) AppendBatchAsync(items []Item) (*Ack, error) {
+	now := time.Now().UTC()
+	rs := make([]Record, len(items))
+	for i, it := range items {
+		rs[i] = Record{Kind: it.Kind, Node: j.cfg.Node, Time: now, Data: it.Data}
+	}
+	d, err := json.Marshal(rs)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(Record{Kind: KindBatch, Node: j.cfg.Node, Time: now, Data: d})
+	if err != nil {
+		return nil, err
+	}
+	f, err := j.js.PublishAsync(j.cfg.Prefix+".j."+KindBatch, b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return &Ack{f: f, timeout: j.cfg.Timeout}, nil
+}
+
+// AppendAsync publishes an entry without waiting. Entries from one Journal
+// are stored in publish order. The caller must Wait for the Ack before
+// acting on the entry (group commit: many entries, one round trip).
+func (j *Journal) AppendAsync(kind string, v any) (*Ack, error) {
+	d, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(Record{Kind: kind, Node: j.cfg.Node, Time: time.Now().UTC(), Data: d})
+	if err != nil {
+		return nil, err
+	}
+	f, err := j.js.PublishAsync(j.cfg.Prefix+".j."+kind, b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return &Ack{f: f, timeout: j.cfg.Timeout}, nil
+}
+
 // Replay calls fn for every entry from the start of the journal up to the
 // last entry at the time of the call, in order.
 func (j *Journal) Replay(ctx context.Context, fn func(seq uint64, r Record) error) (int, error) {
@@ -181,14 +278,16 @@ func (j *Journal) Replay(ctx context.Context, fn func(seq uint64, r Record) erro
 			if err != nil {
 				return n, err
 			}
-			var r Record
-			if err := json.Unmarshal(m.Data(), &r); err != nil {
+			rs, err := Decode(m.Data())
+			if err != nil {
 				return n, fmt.Errorf("journal entry %d: %w", md.Sequence.Stream, err)
 			}
-			if err := fn(md.Sequence.Stream, r); err != nil {
-				return n, err
+			for _, r := range rs {
+				if err := fn(md.Sequence.Stream, r); err != nil {
+					return n, err
+				}
+				n++
 			}
-			n++
 			if md.Sequence.Stream >= last {
 				return n, nil
 			}

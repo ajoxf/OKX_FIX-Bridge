@@ -170,3 +170,92 @@ checks that every metric they use is exported.
 | `okxbridge_marketdata_total{event}` | books in, published, stale pulls, crossed |
 | `okxbridge_journal_enabled`, `okxbridge_orders_total{event="journal_errors"}` | write-ahead journal |
 | `okxbridge_journal_projection_lag` | journal entries not yet in Postgres |
+| `okxbridge_okx_clock_offset_seconds`, `…_last_sync_timestamp_seconds` | OKX clock sync |
+
+## OKX clock
+
+OKX refuses REST requests and WebSocket logins whose timestamp is more than
+30 s from its clock (50102), and judges `expTime` by its own clock. Every
+node measures the offset to `GET /api/v5/public/time` at start (before any
+login) and every 5 minutes, and applies it to REST signatures, WS logins
+and `expTime`. A failed sync keeps the last offset. Alerts:
+`OKXBridgeClockSyncStale` (no sync for 15 min) and
+`OKXBridgeClockOffsetLarge` (host more than 1 s off OKX: fix NTP; the bridge
+already corrects for it).
+
+## Performance
+
+### How the order path is built for throughput
+
+- **Group commit.** The order router takes up to 512 queued events at a
+  time. Their journal records go to JetStream as one message (split at
+  256 KB), acknowledged once by a majority; only then do the orders go to
+  OKX and the reports to the Hub. Nothing leaves the bridge before its
+  record is durable. If the message is refused, the orders in it are
+  rejected ("journal unavailable") and nothing is sent. Records of one
+  message share its `journal_seq` in Postgres.
+- **Duplicate pushes skipped.** Every order link carries the orders channel,
+  so each OKX push arrives once per link; exact repeats are dropped before
+  the journal (`DupPushes` in the router stats).
+- **Constant-time risk checks.** Working quantities are kept as running
+  totals, and the per-minute notional and fills-since-snapshot sums use
+  running totals with binary search, so pre-trade risk does not scan
+  history.
+- **FIX store.** On the Trade and DropCopy sessions each outbound message is
+  one JetStream write (the stored message records the sequence number;
+  the KV value is only written on explicit sets and resets).
+- **quickfixgo patch.** quickfixgo v0.9.13 busy-spins its session goroutine
+  under load (unbuffered outbound channel). The bridge builds against a
+  vendored copy with a buffered channel:
+  [`third_party/quickfix/PATCHES.md`](../third_party/quickfix/PATCHES.md).
+
+### Load test
+
+`cmd/loadtest` runs okx-fake, the bridge and a Hub-like initiator in one
+process and sends IOC orders at a fixed rate; it reports throughput,
+client round trip and `fix_to_okx` (FIX order received → OKX request
+written) percentiles, heap and goroutines, and exits 1 on rejects,
+unfinished orders or a rate below `-min-rate`.
+
+```
+go run ./cmd/loadtest -mode static -orders 20000 -rate 5000 -inflight 2000
+go run ./cmd/loadtest -mode lease  -orders 20000 -rate 5000 -inflight 2000 \
+    -jetstream nats://js1:4222,nats://js2:4222,nats://js3:4222
+```
+
+Without `-jetstream`, lease mode starts a 3-node JetStream cluster in the
+same process. `make loadtest-short` (also in CI) runs a short pass of both
+modes with lenient floors; `make bench` runs the journal benchmarks.
+
+Measured in the 2-vCPU build sandbox (everything in one process, so the
+bridge competes with okx-fake, the initiator and, in lease mode, three
+JetStream servers for the same two cores):
+
+| Mode | Offered | Completed | `fix_to_okx` p50 / p99 | Notes |
+| --- | --- | --- | --- | --- |
+| static (no journal) | 3,000/s | 3,000/s | 0.10 ms / 1.7 ms | |
+| static | 5,000/s | 4,200/s | (queueing) | CPU saturated |
+| lease (R3 journal + FIX store) | 300/s | 300/s | 0.5 ms / 4.9 ms | |
+| lease | 1,000/s | ~700/s | (queueing) | CPU saturated by the 3 JetStream servers |
+
+Journal alone (`make bench`, R3, same sandbox): one append at a time
+≈ 5,800 records/s; group commit ≈ 160,000–200,000 records/s. An order
+writes about 6 records, so the journal is no longer the limit.
+
+Before release, run the lease-mode load test against the production
+JetStream cluster on production-class hosts (`-jetstream`), with the bridge
+on its own host. The target is 5,000 orders/s sustained across shards with
+p99 `fix_to_okx` under 1 ms; record the result here.
+
+## Chaos suite
+
+Automated (`go test ./internal/bridge/`):
+
+| Fault | Test | Expected |
+| --- | --- | --- |
+| Leader killed mid-order | `TestFailoverKillLeaderMidOrder` | standby active < 5 s, fill reported once, no sequence reset |
+| Journal partitioned from the leader | `TestSplitBrainLeaderLosesJournal` | old leader fences itself, one active node |
+| One market data feed lost | `TestChaosOneMarketDataFeedDrops` | quotes continue from the other feed, no pull; feed resubscribes |
+| All OKX order links die mid-order, ack and push lost | `TestChaosOrderLinksDieMidOrder` | order resolved by lookup/reconciliation, fill reported once |
+| Clock skew 45 s at start / 40 s jump mid-run | `TestClockSkewSyncedAtStart`, `TestClockSkewResync` | sync before login; expired orders rejected until resync |
+| Journal disk full | `TestChaosJournalDiskFull` | orders rejected "journal unavailable"; nothing reaches OKX |

@@ -192,12 +192,15 @@ func (p *Projector) Step(ctx context.Context, max int, wait time.Duration) (int,
 		if err != nil {
 			return 0, err
 		}
-		var r journal.Record
-		if err := json.Unmarshal(m.Data(), &r); err != nil {
+		rs, err := journal.Decode(m.Data())
+		if err != nil {
 			return 0, fmt.Errorf("journal entry %d: %w", md.Sequence.Stream, err)
 		}
-		if err := apply(ctx, tx, md.Sequence.Stream, r); err != nil {
-			return 0, fmt.Errorf("journal entry %d (%s): %w", md.Sequence.Stream, r.Kind, err)
+		// Records of one batch message share its journal_seq.
+		for _, r := range rs {
+			if err := apply(ctx, tx, md.Sequence.Stream, r); err != nil {
+				return 0, fmt.Errorf("journal entry %d (%s): %w", md.Sequence.Stream, r.Kind, err)
+			}
 		}
 		top = md.Sequence.Stream
 		n++

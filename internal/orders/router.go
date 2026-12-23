@@ -58,6 +58,11 @@ type Deps struct {
 	// RequireAccountState: reject orders while the OKX account snapshot
 	// (positions, free margin) is missing or stale (fail closed).
 	RequireAccountState bool
+	// NoOKXRateLimits switches off the bridge's OKX rate limiter. Load tests
+	// against okx-fake only; never set from config.
+	NoOKXRateLimits bool
+	// OKXNow is OKX server time (okx.Clock), used for expTime; nil = Now.
+	OKXNow func() time.Time
 }
 
 // OKX request limits per instrument (shared by REST and WebSocket).
@@ -106,6 +111,8 @@ type order struct {
 	acked        bool
 	sentNew      bool
 	final        bool
+	counted      decimal.Decimal // leaves included in the working totals
+	lastPush     string          // fingerprint of the last orders-channel push
 	status       byte
 	lookupBusy   bool
 	nextLookup   time.Time
@@ -142,6 +149,7 @@ type Stats struct {
 	Received, Rejected, Sent, Filled, Canceled, Replaced, CancelRejects, Lookups, Unexplained, Open uint64
 	RateLimited                                                                                     uint64
 	JournalErrors                                                                                   uint64
+	DupPushes                                                                                       uint64            // orders-channel pushes skipped as exact repeats (one per extra link)
 	RejectsBy                                                                                       map[string]uint64 // by reason class (RejectClass)
 }
 
@@ -168,7 +176,14 @@ type Router struct {
 	// even with events queued.
 	fenced atomic.Bool
 
-	risk      riskState
+	risk riskState
+	// Group commit (AsyncJournal only): journal entries of a batch of
+	// events are published together; effects wait for their acks.
+	async    AsyncJournal
+	batching bool
+	pending  []JournalItem
+	effects  []effect
+
 	replaying bool     // rebuilding from the journal: nothing is sent
 	replayOut []Outbox // reports regenerated during a replay
 }
@@ -202,9 +217,13 @@ func New(cfg Config, d Deps) *Router {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	return &Router{cfg: cfg, d: d, ev: make(chan event, cfg.QueueSize),
+	r := &Router{cfg: cfg, d: d, ev: make(chan event, cfg.QueueSize),
 		byOKX: map[string]*order{}, byHub: map[string]*order{}, reqs: map[string]*order{}, unexplained: map[string]time.Time{},
 		limits: map[string]*rate.Limiter{}, risk: newRiskState()}
+	if d.Journal != nil {
+		r.async, _ = d.Journal.(AsyncJournal)
+	}
+	return r
 }
 
 // ---- entry points (any goroutine) ----
@@ -295,7 +314,7 @@ func (r *Router) do(f func()) bool { return r.doWait(f, 2*time.Second) }
 func (r *Router) doWait(f func(), wait time.Duration) bool {
 	done := make(chan struct{})
 	select {
-	case r.ev <- event{call: func() { f(); close(done) }}:
+	case r.ev <- event{call: func() { f(); r.flushKeep(); close(done) }}:
 	case <-time.After(time.Second):
 		return false
 	}
@@ -410,6 +429,23 @@ func (r *Router) Fenced() bool { return r.fenced.Load() }
 
 const fencedText = "bridge node is standby; not sent to OKX"
 
+// okxNow is OKX server time (expTime is judged by OKX's clock).
+func (r *Router) okxNow() time.Time {
+	if r.d.OKXNow != nil {
+		return r.d.OKXNow()
+	}
+	return r.d.Now()
+}
+
+// pushFingerprint identifies an orders-channel push for duplicate skipping.
+func pushFingerprint(u *okx.OrderUpdate) string {
+	return u.State + "|" + u.AccFillSz + "|" + u.TradeID + "|" + u.OrdID + "|" + u.ReqID + "|" +
+		u.AmendResult + "|" + u.UTime + "|" + u.Code + "|" + u.CancelSource
+}
+
+// maxBatch bounds the events that share one journal round trip.
+const maxBatch = 512
+
 // Run processes events until ctx ends.
 func (r *Router) Run(ctx context.Context) {
 	t := time.NewTicker(50 * time.Millisecond)
@@ -419,9 +455,24 @@ func (r *Router) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case e := <-r.ev:
+			r.beginBatch()
 			r.handle(ctx, e)
+			// Take whatever else is queued (bounded), so its journal entries
+			// share one acknowledgement round trip.
+		more:
+			for i := 0; i < maxBatch && r.batching; i++ {
+				select {
+				case e2 := <-r.ev:
+					r.handle(ctx, e2)
+				default:
+					break more
+				}
+			}
+			r.flush()
 		case <-t.C:
+			r.beginBatch()
 			r.checkTimers(ctx)
+			r.flush()
 		}
 	}
 }
@@ -448,7 +499,15 @@ func (r *Router) handle(ctx context.Context, e event) {
 		if r.fenced.Load() {
 			return
 		}
-		if _, ours := r.byOKX[e.update.ClOrdID]; ours {
+		if o, ours := r.byOKX[e.update.ClOrdID]; ours {
+			// Every order link carries the orders channel, so each push
+			// arrives once per link: skip exact repeats of the last one.
+			fp := pushFingerprint(e.update)
+			if fp == o.lastPush {
+				r.stats.DupPushes++
+				return
+			}
+			o.lastPush = fp
 			_ = r.journal(jOKXUpdate, jUpdateRec{U: *e.update})
 		}
 		r.onUpdate(*e.update)
@@ -664,41 +723,46 @@ func (r *Router) onNew(n NewOrder) {
 	key := hubKey(n.Session, n.ClOrdID)
 	o := &order{in: n, ent: ent, account: acct, okxID: okxID, okxType: ordType, baseQty: base, trades: map[string]bool{},
 		sentAt: now, ackDeadline: now.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
-	// The order is recorded before it is sent, so any reply can be matched.
-	// (Durable journaling of this record lands in milestone 7.)
+	// The order is recorded (and journaled) before it is sent, so any reply
+	// can be matched.
 	r.byOKX[okxID] = o
 	r.byHub[key] = o
-	if jerr := r.journal(jHubNew, jNewRec{N: n, OKXID: okxID, OKXType: ordType, Base: base, Sent: now, Account: acct}); jerr != nil {
+	r.addWorking(o)
+	recAt := r.recordNotional(n.OnBehalfOf, notional) // released again if not sent
+	drop := func() {
 		delete(r.byOKX, okxID)
 		delete(r.byHub, key)
-		r.reject(n, "journal unavailable; order not sent to OKX")
-		return
+		o.final = true
+		r.syncWorking(o)
+		r.unrecordNotional(n.OnBehalfOf, recAt, notional)
 	}
-
-	err = okx.ErrNotReady
-	if !r.fenced.Load() { // fencing wins even mid-request
-		err = gw.PlaceOrder(okxID, args, now.Add(r.cfg.ExpTime))
-	}
-	switch {
-	case err == nil:
-		r.stats.Sent++
-		r.recordNotional(n.OnBehalfOf, notional)
-		if r.d.Observe != nil && !n.Received.IsZero() {
-			r.d.Observe("fix_to_okx", r.d.Now().Sub(n.Received))
+	jerr := r.journal(jHubNew, jNewRec{N: n, OKXID: okxID, OKXType: ordType, Base: base, Sent: now, Account: acct})
+	r.after(func() {
+		err := okx.ErrNotReady
+		if !r.fenced.Load() { // fencing wins even mid-request
+			err = gw.PlaceOrder(okxID, args, r.okxNow().Add(r.cfg.ExpTime))
 		}
-	case errors.Is(err, okx.ErrSendUncertain):
-		// May have reached OKX: resolve by lookup, never resend.
-		r.stats.Sent++
-		r.recordNotional(n.OnBehalfOf, notional)
-		r.d.Log.Warn("order send uncertain; will resolve by lookup", "clOrdId", okxID, "err", err)
-		o.ackDeadline = now
-	default:
-		// Nothing was written to OKX.
-		delete(r.byOKX, okxID)
-		delete(r.byHub, key)
-		_ = r.journal(jDrop, jIDRec{OKXID: okxID})
-		r.reject(n, "OKX order link not available: %v", err)
-	}
+		switch {
+		case err == nil:
+			r.stats.Sent++
+			if r.d.Observe != nil && !n.Received.IsZero() {
+				r.d.Observe("fix_to_okx", r.d.Now().Sub(n.Received))
+			}
+		case errors.Is(err, okx.ErrSendUncertain):
+			// May have reached OKX: resolve by lookup, never resend.
+			r.stats.Sent++
+			r.d.Log.Warn("order send uncertain; will resolve by lookup", "clOrdId", okxID, "err", err)
+			o.ackDeadline = r.d.Now()
+		default:
+			// Nothing was written to OKX.
+			drop()
+			_ = r.journal(jDrop, jIDRec{OKXID: okxID})
+			r.reject(n, "OKX order link not available: %v", err)
+		}
+	}, func() {
+		drop()
+		r.reject(n, "journal unavailable; order not sent to OKX")
+	}, jerr)
 }
 
 func limitPx(ordType string, p decimal.Decimal) decimal.Decimal {
@@ -733,6 +797,9 @@ func (r *Router) limiter(key string, n int) *rate.Limiter {
 // amends, the account limit. Over the limit the request is refused, never
 // queued (back-pressure).
 func (r *Router) takeLimit(kind byte, account, instID string) (string, bool) {
+	if r.d.NoOKXRateLimits {
+		return "", true
+	}
 	per := map[byte]int{'o': InstrumentOrdersPer2s, 'a': InstrumentAmendsPer2s, 'c': InstrumentCancelsPer2s}[kind]
 	inst := r.limiter(string(kind)+"|"+account+"|"+instID, per)
 	var acct *rate.Limiter
@@ -870,7 +937,7 @@ func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
 	if p.kind == 'c' {
 		hk = hubKey(o.in.Session, p.clOrdID)
 	}
-	if err := r.journal(jPending, jPendRec{OKXID: o.okxID, Kind: string(p.kind), ID: p.id, ClOrdID: p.clOrdID, HubKey: hk}); err != nil {
+	if err := r.journalNow(jPending, jPendRec{OKXID: o.okxID, Kind: string(p.kind), ID: p.id, ClOrdID: p.clOrdID, HubKey: hk}); err != nil {
 		if p.kind == 'x' {
 			r.d.Log.Error("bridge cancel sent without a journal entry", "clOrdId", o.okxID)
 		} else {
@@ -1009,7 +1076,7 @@ func (r *Router) onReplace(q ReplaceRequest) {
 	p.id = r.nextReqID()
 	args.ReqID = p.id
 	key := hubKey(q.Session, q.ClOrdID)
-	if jerr := r.journal(jPending, jPendRec{OKXID: o.okxID, Kind: "r", ID: p.id, ClOrdID: q.ClOrdID,
+	if jerr := r.journalNow(jPending, jPendRec{OKXID: o.okxID, Kind: "r", ID: p.id, ClOrdID: q.ClOrdID,
 		NewQty: q.Qty, NewPx: q.Price, NewBase: base, HubKey: key}); jerr != nil {
 		fail(CxlOther, "journal unavailable; amend not sent")
 		return
@@ -1203,6 +1270,7 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 			r.d.Log.Error("okx reported more filled than ordered", "clOrdId", o.okxID, "cum", newCum, "qty", o.baseQty)
 		}
 		o.cumBase = newCum
+		r.syncWorking(o)
 		r.recordFill(o, delta)
 		st := byte(StatusPartial)
 		if o.cumBase.GreaterThanOrEqual(o.baseQty) {
@@ -1233,6 +1301,7 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 			r.stats.Replaced++
 			orig := o.in.ClOrdID
 			o.in.ClOrdID, o.in.Qty, o.in.Price, o.baseQty = p.clOrdID, p.newQty, p.newPx, p.newBase
+			r.syncWorking(o)
 			rep := r.report(o, ExecReplaced, o.status, "A-"+o.okxID+"-"+p.id, "")
 			rep.OrigClOrdID = orig
 			r.emit(rep)
@@ -1269,6 +1338,7 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 // finish marks o final and answers any cancel/amend still pending on it.
 func (r *Router) finish(o *order) {
 	o.final = true
+	r.syncWorking(o)
 	o.finished = r.d.Now()
 	if p := o.pend; p != nil {
 		delete(r.reqs, p.id)

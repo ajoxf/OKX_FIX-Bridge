@@ -89,6 +89,10 @@ type Options struct {
 	AccountPoll time.Duration
 	// ConfigPath, if set, is re-read by ReloadRisk.
 	ConfigPath string
+	// LoadTest: extra latency hook and no OKX rate limiter (cmd/loadtest
+	// against okx-fake only).
+	LoadTestObserve      func(stage string, d time.Duration)
+	LoadTestNoRateLimits bool
 }
 
 // Bridge is a running instance.
@@ -99,6 +103,7 @@ type Bridge struct {
 	Feeds       []*okx.PublicWS
 	Orders      *orders.Router
 	Links       map[string]*okx.LinkPool // by account
+	Clock       *okx.Clock               // local time corrected to OKX server time
 	Trades      *fixserver.TradeHandler
 
 	rest     *okx.RESTClient
@@ -145,7 +150,17 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		ep = &e
 	}
 
-	rest := &okx.RESTClient{BaseURL: ep.REST, Simulated: ep.Simulated, HTTP: o.HTTPClient}
+	clock := &okx.Clock{}
+	rest := &okx.RESTClient{BaseURL: ep.REST, Simulated: ep.Simulated, HTTP: o.HTTPClient, Clock: clock}
+	// Sync before any signed request or login; on failure keep the local
+	// clock (OKX tolerates 30 s) and retry in the sync loop.
+	syncCtx, cancelSync := context.WithTimeout(ctx, 10*time.Second)
+	if off, err := clock.Sync(syncCtx, rest); err != nil {
+		o.Logger.Warn("okx clock sync failed; using the local clock until it succeeds", "err", err)
+	} else {
+		o.Logger.Info("okx clock synced", "offset", off)
+	}
+	cancelSync()
 	inst := instruments.New(rest, c.Instruments, o.Logger)
 	loadCtx, cancelLoad := context.WithTimeout(ctx, 30*time.Second)
 	err := inst.Load(loadCtx)
@@ -155,7 +170,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{Instruments: inst, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, cfg: c, cfgPath: o.ConfigPath,
+	b := &Bridge{Instruments: inst, Clock: clock, cancel: cancel, log: o.Logger, feedState: map[string]bool{}, cfg: c, cfgPath: o.ConfigPath,
 		acctSnap: map[string]orders.AccountSnapshot{}}
 	b.metrics = newMetrics(b)
 
@@ -222,6 +237,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			l := okx.NewPrivateWS(okx.PrivateWSConfig{
 				Name: fmt.Sprintf("%s/%d", a.Name, i), URL: ep.WSPrivate,
 				APIKey: cr.APIKey, SecretKey: cr.SecretKey, Passphrase: cr.Passphrase,
+				Now: clock.Now,
 			}, o.Logger)
 			links = append(links, l)
 		}
@@ -260,7 +276,12 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		Lookup:  lk, RESTCancel: lk,
 		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
 		AccountLimit: acctLimits, Observe: b.metrics.observe, RequireAccountState: true,
+		NoOKXRateLimits: o.LoadTestNoRateLimits, OKXNow: clock.Now,
 	})
+	if o.LoadTestObserve != nil {
+		m := b.metrics.observe
+		router.SetObserve(func(stage string, d time.Duration) { m(stage, d); o.LoadTestObserve(stage, d) })
+	}
 	trades.Orders = router
 	router.SetRiskUnstarted(orders.RiskFromConfig(c))
 	b.Orders, b.Trades, b.rest, b.creds = router, trades, rest, creds
@@ -301,7 +322,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			cancel()
 			return nil, err
 		}
-		router.SetJournal(b.journal)
+		router.SetJournal(routerJournal{b.journal})
 		if err := b.connectPostgres(ctx, c, o.Secrets, o.Logger); err != nil {
 			b.journal.Close()
 			cancel()
@@ -346,6 +367,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		every = time.Hour
 	}
 	b.goRun(func() { inst.Refresh(runCtx, every) })
+	b.goRun(func() { b.clockLoop(runCtx, 5*time.Minute) })
 	caaEvery := o.CAAEvery
 	if caaEvery == 0 {
 		caaEvery = 5 * time.Second
@@ -517,6 +539,24 @@ func (b *Bridge) promote(ctx context.Context) error {
 	if b.HA.Role() != ha.Active {
 		return errors.New("demoted during promotion")
 	}
+	// Accept Logons once every account has a logged-in order link (up to
+	// 10 s; after that, orders on an account without one are rejected).
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		all := true
+		for _, rt := range b.OrderLinksReady() {
+			if rt[0] == 0 {
+				all = false
+			}
+		}
+		if all {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 	b.ready.Store(true)
 	b.log.Warn("node is ACTIVE: FIX Logons accepted, orders enabled", "took", time.Since(start))
 	return nil
@@ -663,6 +703,37 @@ func (b *Bridge) connectJournal(ctx context.Context, c *config.Config, log *slog
 	}
 	b.journal, b.fixStore = j, fs
 	return lease, nil
+}
+
+// clockLoop resyncs the OKX clock (every node: a standby signs logins too).
+// A failed sync keeps the last offset; the alert on the last-sync metric
+// tells operations.
+func (b *Bridge) clockLoop(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		_ = b.SyncClock(ctx)
+	}
+}
+
+// SyncClock measures the offset to OKX server time now.
+func (b *Bridge) SyncClock(ctx context.Context) error {
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	prev := b.Clock.Offset()
+	off, err := b.Clock.Sync(sctx, b.rest)
+	switch {
+	case err != nil:
+		b.log.Warn("okx clock sync failed; keeping the last offset", "offset", prev, "err", err)
+	case (off - prev).Abs() > 250*time.Millisecond:
+		b.log.Warn("okx clock offset moved", "from", prev, "to", off)
+	}
+	return err
 }
 
 func (b *Bridge) goRun(f func()) {
@@ -1052,4 +1123,22 @@ func (b *Bridge) OrderLinksReady() map[string][2]int {
 		out[name] = [2]int{p.Ready(), len(p.Links())}
 	}
 	return out
+}
+
+// routerJournal adapts the JetStream journal to the router's interfaces,
+// including group commit (one message per batch).
+type routerJournal struct{ j *journal.Journal }
+
+func (a routerJournal) Append(kind string, v any) (uint64, error) { return a.j.Append(kind, v) }
+
+func (a routerJournal) AppendBatch(items []orders.JournalItem) (orders.JournalAck, error) {
+	its := make([]journal.Item, len(items))
+	for i, it := range items {
+		its[i] = journal.Item{Kind: it.Kind, Data: it.Data}
+	}
+	ack, err := a.j.AppendBatchAsync(its)
+	if err != nil {
+		return nil, err
+	}
+	return ack, nil
 }

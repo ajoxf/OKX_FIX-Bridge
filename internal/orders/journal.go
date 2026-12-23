@@ -16,6 +16,25 @@ type Journal interface {
 	Append(kind string, v any) (uint64, error)
 }
 
+// JournalAck is the pending outcome of an asynchronous append.
+type JournalAck interface {
+	Wait() (uint64, error)
+}
+
+// JournalItem is one record of a batch.
+type JournalItem struct {
+	Kind string
+	Data json.RawMessage
+}
+
+// AsyncJournal is implemented by journals that support group commit: the
+// records of a batch of events are stored as one message with one
+// acknowledgement, and nothing leaves the bridge before it.
+type AsyncJournal interface {
+	Journal
+	AppendBatch(items []JournalItem) (JournalAck, error)
+}
+
 // Journal record kinds. Inputs and decisions are replayed to rebuild order
 // state; out.* entries are the reports the bridge decided to send (the
 // outbox), resent after a failover if they never reached the FIX store.
@@ -95,11 +114,28 @@ func UnexplainedExecID(u UnexplainedFill) string {
 }
 
 // SetJournal sets the write-ahead journal (before Run).
-func (r *Router) SetJournal(j Journal) { r.d.Journal = j }
+// A journal that also implements AsyncJournal gets group commit.
+func (r *Router) SetJournal(j Journal) {
+	r.d.Journal = j
+	r.async, _ = j.(AsyncJournal)
+}
 
-// journal appends unless replaying or no journal is configured.
+// journal appends unless replaying or no journal is configured. In a batch
+// (group commit) the record is buffered and published with the rest of the
+// batch as one message; effects that depend on it wait (see after).
+// Otherwise it waits for the acknowledgement.
 func (r *Router) journal(kind string, v any) error {
 	if r.d.Journal == nil || r.replaying {
+		return nil
+	}
+	if r.batching {
+		d, err := json.Marshal(v)
+		if err != nil {
+			r.stats.JournalErrors++
+			r.d.Log.Error("JOURNAL WRITE FAILED", "kind", kind, "err", err)
+			return err
+		}
+		r.pending = append(r.pending, JournalItem{Kind: kind, Data: d})
 		return nil
 	}
 	if _, err := r.d.Journal.Append(kind, v); err != nil {
@@ -108,6 +144,121 @@ func (r *Router) journal(kind string, v any) error {
 		return err
 	}
 	return nil
+}
+
+// journalNow appends and waits, for rare actions (cancel, amend, kill
+// switch) whose caller acts on the outcome at once. Effects queued before it
+// run first, so OKX and the Hub see everything in order.
+func (r *Router) journalNow(kind string, v any) error {
+	if err := r.journal(kind, v); err != nil || !r.batching {
+		return err
+	}
+	idx := len(r.pending) - 1
+	failedAt := r.drainRound()
+	r.drain()
+	if failedAt >= 0 && failedAt <= idx {
+		return fmt.Errorf("journal unavailable")
+	}
+	return nil
+}
+
+// effect is an action that leaves the bridge (a send to OKX, a report to the
+// Hub). It runs only after the journal records before it are durable; if one
+// of them failed, fail runs instead.
+type effect struct {
+	run, fail func()
+	after     int // records of the round it depends on (a prefix of r.pending)
+}
+
+// after runs run once every journal record appended so far is durable, or
+// fail if one of them (or jerr, a synchronous failure) failed.
+func (r *Router) after(run, fail func(), jerr error) {
+	switch {
+	case jerr != nil:
+		fail()
+	case r.batching:
+		r.effects = append(r.effects, effect{run: run, fail: fail, after: len(r.pending)})
+	default:
+		run()
+	}
+}
+
+func (r *Router) beginBatch() {
+	r.batching = r.async != nil && !r.replaying
+}
+
+// maxBatchBytes keeps one journal message well under the NATS payload limit
+// (1 MB by default); a larger batch is split into several messages.
+const maxBatchBytes = 256 << 10
+
+// drainRound publishes the buffered records (one message per chunk), waits
+// for them, then runs the queued effects in order, failing those that
+// depend on a failed record. It returns the index of the first failed
+// record, or -1.
+func (r *Router) drainRound() int {
+	items, effects := r.pending, r.effects
+	r.pending, r.effects = nil, nil
+	type chunk struct {
+		start int
+		ack   JournalAck
+		err   error
+	}
+	var chunks []chunk
+	for i := 0; i < len(items); {
+		j, size := i, 0
+		for j < len(items) && (j == i || size+len(items[j].Data) < maxBatchBytes) {
+			size += len(items[j].Data) + 64
+			j++
+		}
+		ack, err := r.async.AppendBatch(items[i:j])
+		chunks = append(chunks, chunk{start: i, ack: ack, err: err})
+		i = j
+	}
+	failedAt := -1
+	for _, c := range chunks {
+		err := c.err
+		if err == nil {
+			_, err = c.ack.Wait()
+		}
+		if err != nil && failedAt < 0 {
+			failedAt = c.start
+			r.stats.JournalErrors++
+			r.d.Log.Error("JOURNAL WRITE FAILED", "records", len(items)-c.start, "err", err)
+		}
+	}
+	for _, e := range effects {
+		if failedAt >= 0 && e.after > failedAt {
+			e.fail()
+		} else {
+			e.run()
+		}
+	}
+	return failedAt
+}
+
+// drain repeats drainRound until no records or effects are left (effects
+// may journal and queue more effects).
+func (r *Router) drain() {
+	for len(r.pending) > 0 || len(r.effects) > 0 {
+		r.drainRound()
+	}
+}
+
+// flushKeep makes everything so far durable and sent, staying in the batch
+// (for calls whose caller waits for their effects).
+func (r *Router) flushKeep() {
+	if r.batching {
+		r.drain()
+	}
+}
+
+// flush ends a batch: every journal entry is durable and every effect has
+// run when it returns.
+func (r *Router) flush() {
+	if r.batching {
+		r.drain()
+	}
+	r.batching = false
 }
 
 // ---- outbox: every report is journaled before it is sent ----
@@ -120,8 +271,10 @@ func (r *Router) emit(rep ExecReport) {
 		r.replayOut = append(r.replayOut, Outbox{Key: OutboxKeyExec(rep.Session, rep.ExecID), Exec: &rep})
 		return
 	}
-	_ = r.journal(jOutExec, rep) // a report is never held back for the journal
-	r.d.Reporter.Report(rep)
+	// A report is never held back for a failed journal write, but it waits
+	// for the write (and every earlier one) in a batch.
+	send := func() { r.d.Reporter.Report(rep) }
+	r.after(send, send, r.journal(jOutExec, rep))
 }
 
 func (r *Router) emitCxl(c CancelReject) {
@@ -129,8 +282,8 @@ func (r *Router) emitCxl(c CancelReject) {
 		r.replayOut = append(r.replayOut, Outbox{Key: OutboxKeyCxl(c.Session, c.ClOrdID), Cxl: &c})
 		return
 	}
-	_ = r.journal(jOutCxlRej, c)
-	r.d.Reporter.CancelReject(c)
+	send := func() { r.d.Reporter.CancelReject(c) }
+	r.after(send, send, r.journal(jOutCxlRej, c))
 }
 
 func (r *Router) emitUnexplained(u UnexplainedFill) {
@@ -138,8 +291,8 @@ func (r *Router) emitUnexplained(u UnexplainedFill) {
 		r.replayOut = append(r.replayOut, Outbox{Key: OutboxKeyUnexplained(UnexplainedExecID(u)), Unexpl: &u})
 		return
 	}
-	_ = r.journal(jOutUnexpl, u)
-	r.d.Reporter.Unexplained(u)
+	send := func() { r.d.Reporter.Unexplained(u) }
+	r.after(send, send, r.journal(jOutUnexpl, u))
 }
 
 // ---- replay ----
@@ -243,12 +396,15 @@ func (r *Router) replayOne(rec JournalRecord) (*Outbox, error) {
 			sentAt: v.Sent, ackDeadline: v.Sent.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
 		r.byOKX[v.OKXID] = o
 		r.byHub[key] = o
+		r.addWorking(o)
 	case jDrop:
 		var v jIDRec
 		if err := json.Unmarshal(rec.Data, &v); err != nil {
 			return nil, err
 		}
 		if o, ok := r.byOKX[v.OKXID]; ok {
+			o.final = true
+			r.syncWorking(o)
 			delete(r.byOKX, v.OKXID)
 			for _, k := range o.hubKeys {
 				delete(r.byHub, k)

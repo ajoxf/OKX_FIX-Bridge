@@ -83,17 +83,30 @@ Done:
   admin /api/risk, /api/kill, /api/positions; risk metrics and alerts;
   okx-fake with two sub-accounts, balances and positions.
 
+- Milestone 8a: load test harness (`cmd/loadtest`, static and lease modes,
+  `-jetstream` for an external cluster, `make loadtest-short` in CI);
+  group commit in the router (one JetStream message per batch of events,
+  effects after the ack; failed batch rejects its orders); duplicate
+  orders-channel pushes skipped; O(1) / O(log n) pre-trade risk sums; one
+  JetStream write per outbound FIX message; quickfixgo vendored with a
+  buffered outbound channel (busy-spin fix, third_party/quickfix);
+  OKX clock sync (`okx.Clock`, start + every 5 min, REST signing, WS login,
+  expTime; metrics and alerts; okx-fake enforces the 30 s window);
+  chaos suite (one MD feed lost, order links die mid-order, clock skew,
+  journal disk full, plus the failover tests). Numbers: docs/OPERATIONS.md.
+
 Still open: run market data against the real
 OKX demo (needs network access to OKX); Heartbeat / TestRequest /
 ResendRequest / sequence conformance against the oneZero spec; TLS test;
 sharding symbols across WS connections for 500 symbols (currently every feed
-carries every symbol).
+carries every symbol); proving 5,000 orders/s in lease mode on
+production-class hosts (the sandbox has 2 vCPUs).
 
-Next: milestone 8 (hardening: chaos suite, load tests to target incl.
-journal throughput, 72 h soak, pprof review, independent review of the
-order path, failover and DR drill runbook). Also open from the brief: the
-operations console with login/roles (admin API has no auth yet), WORM audit
-shipping, Dockerfile + docker-compose, TLS, oneZero spec conformance.
+Next: milestone 8b (independent review of the order path + review pack,
+fixes, Dockerfile + docker-compose, soak tool with a short soak in CI,
+failover and DR drill runbook). Also open from the brief: the operations
+console with login/roles (admin API has no auth yet), WORM audit shipping,
+TLS, oneZero spec conformance.
 
 Decisions taken (change if you disagree):
 - Config is JSON (stdlib, strict unknown-field rejection) instead of YAML; the
@@ -118,6 +131,12 @@ Decisions taken (change if you disagree):
   promotion; snapshots are a milestone 8 item if replay time grows.
 - Tests that need Postgres read `OKXBRIDGE_TEST_PG_DSN` and skip without it;
   CI runs a Postgres service.
+- quickfixgo is vendored in `third_party/quickfix` (v0.9.13 + a buffered
+  outbound channel; `replace` in go.mod). Upgrade per its PATCHES.md.
+- Milestone 8 is split in two PRs (8a performance + clock + chaos, 8b
+  review + packaging + soak + drills), agreed with the business.
+- Journal records are grouped: one JetStream message (kind `batch`) per
+  router batch; `journal.Decode` / `Replay` expand it.
 
 ## Build brief
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -38,6 +39,7 @@ type Server struct {
 	subscribes  int
 	upgrader    websocket.Upgrader
 	tr          *tradingState
+	clockOff    atomic.Int64 // server clock skew (SetClockOffset), ns
 }
 
 type fakeConn struct {
@@ -94,6 +96,7 @@ func (s *Server) Subscribes() int {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v5/public/instruments", s.serveInstruments)
+	mux.HandleFunc("/api/v5/public/time", s.serveTime)
 	mux.HandleFunc("/ws/v5/public", s.serveWS)
 	mux.HandleFunc("/ws/v5/private", s.servePrivateWS)
 	mux.HandleFunc("/api/v5/trade/order", s.serveGetOrder)
@@ -244,4 +247,21 @@ func (s *Server) pushes(fc *fakeConn) [][]byte {
 		out = append(out, msg)
 	}
 	return out
+}
+
+// DropOnePublic closes one public connection that has subscriptions,
+// simulating the loss of one of the redundant market data feeds.
+func (s *Server) DropOnePublic() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c, fc := range s.conns {
+		fc.mu.Lock()
+		n := len(fc.subs)
+		fc.mu.Unlock()
+		if n > 0 {
+			c.Close()
+			return true
+		}
+	}
+	return false
 }
