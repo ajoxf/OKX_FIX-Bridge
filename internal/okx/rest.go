@@ -18,6 +18,7 @@ type RESTClient struct {
 	BaseURL   string // e.g. https://www.okx.com
 	Simulated bool   // OKX demo: adds x-simulated-trading: 1
 	HTTP      *http.Client
+	Clock     *Clock // signing clock synced to OKX (nil: local clock)
 }
 
 type envelope struct {
@@ -116,7 +117,7 @@ func (c *RESTClient) doSigned(ctx context.Context, cr Credentials, method, reqPa
 	if err != nil {
 		return nil, err
 	}
-	ts, sig := SignREST(cr.SecretKey, time.Now(), method, reqPath, string(body))
+	ts, sig := SignREST(cr.SecretKey, c.Clock.Now(), method, reqPath, string(body))
 	req.Header.Set("OK-ACCESS-KEY", cr.APIKey)
 	req.Header.Set("OK-ACCESS-SIGN", sig)
 	req.Header.Set("OK-ACCESS-TIMESTAMP", ts)

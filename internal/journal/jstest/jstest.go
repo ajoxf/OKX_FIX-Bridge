@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/url"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -17,14 +16,24 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+// T is what the helpers need from a test (satisfied by *testing.T); the
+// load test provides its own.
+type T interface {
+	Helper()
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+	TempDir() string
+	Cleanup(func())
+}
+
 // Cluster is a set of embedded JetStream servers.
 type Cluster struct {
-	t       *testing.T
+	t       T
 	opts    []*server.Options
 	Servers []*server.Server
 }
 
-func freePort(t *testing.T) int {
+func freePort(t T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -36,7 +45,11 @@ func freePort(t *testing.T) int {
 
 // Start runs n servers (1 = standalone, 3 = cluster) and waits until
 // JetStream has a leader. Servers stop when the test ends.
-func Start(t *testing.T, n int) *Cluster {
+func Start(t T, n int) *Cluster { t.Helper(); return StartWith(t, n, nil) }
+
+// StartWith is Start with each server's options changed by mod (e.g. a
+// small JetStreamMaxStore to simulate a full disk).
+func StartWith(t T, n int, mod func(*server.Options)) *Cluster {
 	t.Helper()
 	c := &Cluster{t: t}
 	clusterPorts := make([]int, n)
@@ -56,6 +69,9 @@ func Start(t *testing.T, n int) *Cluster {
 					o.Routes = append(o.Routes, u)
 				}
 			}
+		}
+		if mod != nil {
+			mod(o)
 		}
 		c.opts = append(c.opts, o)
 	}

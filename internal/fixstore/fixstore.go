@@ -243,11 +243,39 @@ func (s *store) SaveMessage(seq int, msg []byte) error {
 	return err
 }
 
+// SaveMessageAndIncrNextSenderMsgSeqNum stores the message; in Full mode
+// the stored message is itself the durable record of the sender sequence
+// number (Refresh reads the last one), so this is one write, not two.
 func (s *store) SaveMessageAndIncrNextSenderMsgSeqNum(seq int, msg []byte) error {
 	if err := s.SaveMessage(seq, msg); err != nil {
 		return err
 	}
+	if s.mode == Full {
+		s.mu.Lock()
+		s.sender++
+		s.mu.Unlock()
+		return nil
+	}
 	return s.IncrNextSenderMsgSeqNum()
+}
+
+// lastStored returns the sequence number of the last stored message, or 0.
+func (s *store) lastStored(ctx context.Context) (int, error) {
+	if s.mode != Full {
+		return 0, nil
+	}
+	st, err := s.f.js.Stream(ctx, s.f.stream)
+	if err != nil {
+		return 0, err
+	}
+	m, err := st.GetLastMsgForSubject(ctx, s.f.prefix+".fixmsg."+s.key+".>")
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(m.Subject[strings.LastIndexByte(m.Subject, '.')+1:])
 }
 
 func (s *store) GetMessages(begin, end int) ([][]byte, error) {
@@ -298,6 +326,13 @@ func (s *store) Refresh() error {
 	}
 	ctx, cancel := s.ctx()
 	defer cancel()
+	last, err := s.lastStored(ctx)
+	if err != nil {
+		return err
+	}
+	if last+1 > snd {
+		snd = last + 1
+	}
 	created := time.Now().UTC()
 	if e, err := s.f.kv.Get(ctx, s.key+".c"); err == nil {
 		if t, perr := time.Parse(time.RFC3339Nano, string(e.Value())); perr == nil {

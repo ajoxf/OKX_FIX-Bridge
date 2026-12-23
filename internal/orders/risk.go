@@ -100,31 +100,24 @@ type PositionView struct {
 	Known                   bool
 }
 
-type fillMark struct {
-	at   time.Time
-	key  string // account|instId
-	base decimal.Decimal
-}
-
-type notionalMark struct {
-	at time.Time
-	n  decimal.Decimal
-}
-
 // riskState is owned by the Run goroutine.
 type riskState struct {
 	cfg       RiskConfig
 	kills     map[string]KillSwitch
 	snaps     map[string]AccountSnapshot
-	fills     []fillMark
+	fills     map[string]*series       // account|instId -> signed base fills since the oldest snapshot
 	rates     map[string]*rate.Limiter // client -> orders/s
 	rateLimit map[string]int
-	notional  map[string][]notionalMark // client -> last 60 s
+	notional  map[string]*series // client -> accepted notional, last 60 s
+	// working holds the leaves of live orders by account|instId (buy, sell),
+	// kept current on every change so the position check is O(1).
+	working map[string]*[2]decimal.Decimal
 }
 
 func newRiskState() riskState {
 	return riskState{kills: map[string]KillSwitch{}, snaps: map[string]AccountSnapshot{},
-		rates: map[string]*rate.Limiter{}, rateLimit: map[string]int{}, notional: map[string][]notionalMark{}}
+		rates: map[string]*rate.Limiter{}, rateLimit: map[string]int{}, notional: map[string]*series{}, fills: map[string]*series{},
+		working: map[string]*[2]decimal.Decimal{}}
 }
 
 var nilCtx = context.Background()
@@ -142,6 +135,9 @@ func (r *Router) SetRisk(rc RiskConfig) bool {
 	})
 }
 
+// SetObserve replaces the latency hook (before Run).
+func (r *Router) SetObserve(f func(stage string, d time.Duration)) { r.d.Observe = f }
+
 // SetRiskUnstarted installs risk settings before Run starts.
 func (r *Router) SetRiskUnstarted(rc RiskConfig) { r.risk.cfg = rc }
 
@@ -156,13 +152,9 @@ func (r *Router) OnAccountState(s AccountSnapshot) {
 				oldest = sn.Time
 			}
 		}
-		keep := r.risk.fills[:0]
-		for _, f := range r.risk.fills {
-			if f.at.After(oldest.Add(-time.Second)) {
-				keep = append(keep, f)
-			}
+		for _, sr := range r.risk.fills {
+			sr.prune(oldest.Add(-time.Second))
 		}
-		r.risk.fills = keep
 	})
 }
 
@@ -194,7 +186,7 @@ func (r *Router) SetKillSwitch(k KillSwitch) (int, error) {
 
 // setKill journals and applies a kill switch change (Run goroutine).
 func (r *Router) setKill(k KillSwitch) (int, error) {
-	if err := r.journal(jKill, k); err != nil {
+	if err := r.journalNow(jKill, k); err != nil {
 		return 0, err
 	}
 	return r.applyKill(k, true), nil
@@ -339,28 +331,51 @@ func (r *Router) position(acct string, e instruments.Entry) PositionView {
 		} else {
 			pv.Position = s.Cash[strings.SplitN(e.Config.InstID, "-", 2)[0]]
 		}
-		key := acct + "|" + e.Config.InstID
-		for _, f := range r.risk.fills {
-			if f.key == key && f.at.After(s.Time) {
-				pv.Position = pv.Position.Add(f.base)
-			}
+		if sr := r.risk.fills[acct+"|"+e.Config.InstID]; sr != nil {
+			pv.Position = pv.Position.Add(sr.sumAfter(s.Time))
 		}
 	}
-	for _, o := range r.byOKX {
-		if o.final || o.account != acct || o.ent.Config.InstID != e.Config.InstID {
-			continue
-		}
-		leaves := o.baseQty.Sub(o.cumBase)
-		if !leaves.IsPositive() {
-			continue
-		}
-		if o.in.Side == SideBuy {
-			pv.WorkingBuy = pv.WorkingBuy.Add(leaves)
-		} else {
-			pv.WorkingSell = pv.WorkingSell.Add(leaves)
-		}
+	if w := r.risk.working[acct+"|"+e.Config.InstID]; w != nil {
+		pv.WorkingBuy, pv.WorkingSell = w[0], w[1]
 	}
 	return pv
+}
+
+// addWorking counts a newly registered order in the working totals.
+func (r *Router) addWorking(o *order) { r.syncWorking(o) }
+
+// syncWorking brings the working totals in line with o's leaves (zero once
+// final). Call after every change to baseQty, cumBase or final.
+func (r *Router) syncWorking(o *order) {
+	leaves := decimal.Zero
+	if !o.final {
+		if l := o.baseQty.Sub(o.cumBase); l.IsPositive() {
+			leaves = l
+		}
+	}
+	if leaves.Equal(o.counted) {
+		return
+	}
+	k := o.account + "|" + o.ent.Config.InstID
+	w := r.risk.working[k]
+	if w == nil {
+		w = &[2]decimal.Decimal{}
+		r.risk.working[k] = w
+	}
+	i := 0
+	if o.in.Side != SideBuy {
+		i = 1
+	}
+	w[i] = w[i].Sub(o.counted).Add(leaves)
+	o.counted = leaves
+}
+
+// unrecordNotional releases the notional of an order that was not sent
+// (recorded at t).
+func (r *Router) unrecordNotional(client string, t time.Time, n decimal.Decimal) {
+	if sr := r.risk.notional[client]; sr != nil {
+		sr.add(t, n.Neg())
+	}
 }
 
 // recordFill keeps the position current between account snapshots.
@@ -368,7 +383,13 @@ func (r *Router) recordFill(o *order, base decimal.Decimal) {
 	if o.in.Side == SideSell {
 		base = base.Neg()
 	}
-	r.risk.fills = append(r.risk.fills, fillMark{at: r.d.Now(), key: o.account + "|" + o.ent.Config.InstID, base: base})
+	k := o.account + "|" + o.ent.Config.InstID
+	sr := r.risk.fills[k]
+	if sr == nil {
+		sr = &series{}
+		r.risk.fills[k] = sr
+	}
+	sr.add(r.d.Now(), base)
 }
 
 // preTrade runs the risk checks for a new order (or the increase of an
@@ -389,10 +410,8 @@ func (r *Router) preTrade(acct string, e instruments.Entry, client string, side 
 	now := r.d.Now()
 	if isNew && cl.NotionalPerMinute.IsPositive() {
 		sum := decimal.Zero
-		for _, m := range r.risk.notional[client] {
-			if now.Sub(m.at) < time.Minute {
-				sum = sum.Add(m.n)
-			}
+		if sr := r.risk.notional[client]; sr != nil {
+			sum = sr.sumAfter(now.Add(-time.Minute))
 		}
 		if sum.Add(notional).GreaterThan(cl.NotionalPerMinute) {
 			return fmt.Sprintf("client limit: notional per minute would be %s (limit %s)", sum.Add(notional).StringFixed(2), cl.NotionalPerMinute)
@@ -431,16 +450,16 @@ func (r *Router) preTrade(acct string, e instruments.Entry, client string, side 
 }
 
 // recordNotional counts an accepted order against its client's minute.
-func (r *Router) recordNotional(client string, n decimal.Decimal) {
+func (r *Router) recordNotional(client string, n decimal.Decimal) time.Time {
 	now := r.d.Now()
-	ms := r.risk.notional[client]
-	keep := ms[:0]
-	for _, m := range ms {
-		if now.Sub(m.at) < time.Minute {
-			keep = append(keep, m)
-		}
+	sr := r.risk.notional[client]
+	if sr == nil {
+		sr = &series{}
+		r.risk.notional[client] = sr
 	}
-	r.risk.notional[client] = append(keep, notionalMark{at: now, n: n})
+	sr.prune(now.Add(-time.Minute))
+	sr.add(now, n)
+	return now
 }
 
 func reasonSuffix(s string) string {

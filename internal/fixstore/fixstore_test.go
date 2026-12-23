@@ -85,3 +85,27 @@ func TestCheckpointStoreJumpsForward(t *testing.T) {
 	_ = a.Close()
 	_ = b.Close()
 }
+
+// Sender numbers come from the stored messages when the KV value is behind
+// (one write per outbound message), and a later explicit set still wins.
+func TestSenderSeqFromStoredMessages(t *testing.T) {
+	c := jstest.Start(t, 1)
+	id := quickfix.SessionID{BeginString: "FIX.4.4", SenderCompID: "OKXBridge_T", TargetCompID: "HUB_T"}
+	a, _ := newFactory(t, c.URLs()[0]).Create(id)
+	for i := 1; i <= 12; i++ {
+		if err := a.SaveMessageAndIncrNextSenderMsgSeqNum(i, []byte("m")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := newFactory(t, c.URLs()[0]).Create(id)
+	if b.NextSenderMsgSeqNum() != 13 {
+		t.Fatalf("sender = %d, want 13", b.NextSenderMsgSeqNum())
+	}
+	if err := b.SetNextSenderMsgSeqNum(40); err != nil {
+		t.Fatal(err)
+	}
+	c2, _ := newFactory(t, c.URLs()[0]).Create(id)
+	if c2.NextSenderMsgSeqNum() != 40 {
+		t.Fatalf("sender = %d, want 40", c2.NextSenderMsgSeqNum())
+	}
+}

@@ -26,12 +26,16 @@ cancels.
 | Resilience | Active / standby nodes (standby warm, fenced, no FIX listener; admin promote / demote), OKX rate limits enforced in the bridge, Prometheus metrics and alert rules: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Journal & failover | Write-ahead journal on NATS JetStream, JetStream lease election with self-fencing, shared FIX message store (sequence numbers survive failover), replay + resend + reconcile on takeover, Postgres copy of orders / reports / fills: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Sharding & risk | Sub-accounts routed by client (115) / symbol, each with its own key, limits and Cancel All After; pre-trade risk (kill switches, notional, client rate, net position, free-margin floor), hot reload, positions report: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
+| Performance & chaos | Group-commit journal writes, OKX clock sync, `cmd/loadtest` (+ short run in CI), chaos suite: see [`docs/OPERATIONS.md`](docs/OPERATIONS.md) ("Performance", "Chaos suite") |
 | Live testing | Live-test mode with hard caps and `cmd/live-check`: see [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md) |
 | Test tools | `internal/hubsim` + `cmd/hub-sim` (behaves like the Hub), `internal/okxfake` + `cmd/okx-fake` (fake OKX) |
 | Binary | `cmd/okx-fix-bridge`: admin API `/healthz`, `/readyz`, `/api/sessions`, `/api/marketdata`, `/api/orders`, `/api/orders/open`, `POST /api/orders/cancel-all`, `/metrics`, `/api/ha`, `POST /api/ha/promote`, `POST /api/ha/demote`, `/api/risk`, `/api/positions`, `POST /api/kill`, `POST /api/risk/reload` |
 
-Next: hardening, load and soak tests, chaos suite (milestone 8). See "Plan of work" in
-`CLAUDE.md`.
+Next: independent review of the order path, Docker packaging, soak tool,
+failover and DR drill runbook (milestone 8b). See "Plan of work" in `CLAUDE.md`.
+
+FIX engine: quickfixgo v0.9.13, vendored with one patch in
+[`third_party/quickfix`](third_party/quickfix/PATCHES.md).
 
 ## Run locally
 
