@@ -2,7 +2,7 @@
 // Every value from the server is put on the page as text (never as HTML).
 "use strict";
 
-const S = { me: null, csrf: "", tab: "monitor", timers: [], pending: 0, ha: null };
+const S = { me: null, csrf: "", tab: "monitor", timers: [], pending: 0, ha: null, env: null, clock: null };
 
 // ---------- helpers ----------
 
@@ -87,12 +87,13 @@ const n = (v) => (v === undefined || v === null || v === "" ? "—" : String(v))
 
 function table(cols, rows, opts = {}) {
   const head = el("tr", null, cols.map((c) => el("th", { class: c.num ? "num" : "", text: c.label })));
+  const cellClass = (c) => (c.num ? "num " : "") + (c.cls || "");
   const body = rows.length
     ? rows.map((r) => {
         const tr = el("tr", { class: opts.click ? "click" : "" },
           cols.map((c) => {
             const v = c.get(r);
-            return el("td", { class: c.num ? "num" : c.cls || "" }, v instanceof Node ? v : n(v));
+            return el("td", { class: cellClass(c) }, v instanceof Node ? v : n(v));
           }));
         if (opts.click) tr.addEventListener("click", () => opts.click(r));
         if (opts.rowClass) { const c = opts.rowClass(r); if (c) tr.classList.add(c); }
@@ -103,15 +104,31 @@ function table(cols, rows, opts = {}) {
 }
 
 function panel(title, body, opts = {}) {
+  const flush = body instanceof Element && body.classList.contains("scroll");
   return el("section", { class: "panel" + (opts.wide ? " wide" : "") + (opts.w2 ? " w2" : "") },
-    el("h2", null, title, el("span", { class: "spacer" }), opts.actions || null), body);
+    el("h2", null, title, el("span", { class: "spacer" }), opts.actions || null),
+    el("div", { class: "body" + (flush ? " flush" : "") }, body));
+}
+
+// The Nexus mark: two piers and a span.
+function mark() {
+  const s = el("span", { class: "mark", "aria-hidden": "true" });
+  s.innerHTML = '<svg viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="3" fill="none" stroke="#5b9be6" stroke-width="2"/>' +
+    '<path d="M8 24V9M24 24V9M8 13h16" stroke="#e4e9f0" stroke-width="3" stroke-linecap="square" fill="none"/></svg>';
+  return s;
+}
+function wordmark() { return el("div", { class: "wordmark" }, mark(), el("b", { text: "Nexus" }), el("span", { text: "FIX Bridge" })); }
+
+function band() {
+  const e = (S.me && S.me.env) || S.env || { kind: "demo", label: "Environment unknown" };
+  return el("div", { class: "band " + e.kind, role: "status" }, e.label, S.me ? el("span", { class: "node", text: "node " + S.me.node }) : null);
 }
 
 function modal(title, body, actions) {
   const back = el("div", { class: "modal-back" });
   const close = () => back.remove();
   const box = el("div", { class: "modal", role: "dialog", "aria-modal": "true" },
-    el("h3", { text: title }), body,
+    el("h3", { text: title }), el("div", { class: "mbody" }, body),
     el("div", { class: "actions" }, (() => { const a = actions(close); return [el("button", { text: a.length ? "Cancel" : "Close", onclick: close }), ...a]; })()));
   back.append(box);
   back.addEventListener("click", (e) => { if (e.target === back) close(); });
@@ -123,7 +140,15 @@ function modal(title, body, actions) {
 
 function field(label, input) { return el("div", { class: "field" }, el("label", { text: label }), input); }
 
-// ---------- login and first-time setup ----------
+// ---------- sign-in and first-time setup ----------
+
+function signinShell(form) {
+  const brand = el("div", { class: "brand" }, wordmark(),
+    el("h1", { text: "OKX liquidity on your FIX sessions." }),
+    el("p", { text: "Prices, orders and fills between FXCubic, oneZero and OKX, with pre-trade limits, kill switches and a full audit trail." }),
+    el("p", { class: "notice", text: "Authorised users only. Every sign-in and action is recorded with your name, the time and your network address." }));
+  $("#app").replaceChildren(band(), el("div", { class: "signin" }, brand, el("div", { class: "form" }, form)));
+}
 
 function loginView(msg) {
   stopTimers();
@@ -131,14 +156,14 @@ function loginView(msg) {
   const p = el("input", { type: "password", autocomplete: "current-password", required: true });
   const c = el("input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "6", placeholder: "6-digit code" });
   const err = el("p", { class: "banner bad", hidden: true });
-  const form = el("form", { class: "card" },
-    el("h1", { text: "Nexus FIX Bridge" }),
-    el("p", { class: "sub", text: "Operations console" }),
+  const form = el("form", null,
+    el("h2", { text: "Sign in" }),
+    el("p", { class: "sub", text: "Your Nexus username and password, and the 6-digit code from your authenticator app." }),
     msg ? el("p", { class: "banner warn", text: msg }) : null,
     err,
     field("Username", u), field("Password", p),
-    field("Authenticator code (leave empty at your first login)", c),
-    el("button", { class: "primary", type: "submit", text: "Log in" }));
+    field("Authenticator code (leave empty at your first sign-in)", c),
+    el("button", { class: "primary", type: "submit", text: "Sign in" }));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     err.hidden = true;
@@ -147,7 +172,7 @@ function loginView(msg) {
       setMe(me);
     } catch (x) { err.textContent = x.message; err.hidden = false; p.value = ""; c.value = ""; }
   });
-  $("#app").replaceChildren(el("div", { class: "center" }, form));
+  signinShell(form);
   u.focus();
 }
 
@@ -164,8 +189,8 @@ function setupView() {
     const nw = el("input", { type: "password", autocomplete: "new-password", minlength: "12" });
     const nw2 = el("input", { type: "password", autocomplete: "new-password" });
     const err = el("p", { class: "banner bad", hidden: true });
-    const form = el("form", { class: "card" },
-      el("h1", { text: "Choose your password" }),
+    const form = el("form", null,
+      el("h2", { text: "Choose your password" }),
       el("p", { class: "sub", text: "Step 1 of 2. At least 12 characters; a short sentence is easy to remember." }),
       err, field("Current (one-time) password", cur), field("New password", nw), field("New password again", nw2),
       el("button", { class: "primary", type: "submit", text: "Save password" }));
@@ -176,7 +201,7 @@ function setupView() {
       try { setMe(await api("POST", "/api/setup/password", { current: cur.value, new: nw.value })); }
       catch (x) { err.textContent = x.message; err.hidden = false; }
     });
-    $("#app").replaceChildren(el("div", { class: "center" }, form));
+    signinShell(form);
     cur.focus();
     return;
   }
@@ -186,16 +211,16 @@ function setupView() {
 async function totpView() {
   let b;
   try { b = await api("POST", "/api/setup/totp/begin", {}); }
-  catch (x) { $("#app").replaceChildren(el("div", { class: "center" }, el("div", { class: "card" }, el("p", { class: "banner bad", text: x.message })))); return; }
+  catch (x) { signinShell(el("form", null, el("p", { class: "banner bad", text: x.message }))); return; }
   const grouped = b.secret.match(/.{1,4}/g).join(" ");
   const code = el("input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "6", placeholder: "6-digit code" });
   const err = el("p", { class: "banner bad", hidden: true });
-  const form = el("form", { class: "card" },
-    el("h1", { text: "Set up your authenticator" }),
+  const form = el("form", null,
+    el("h2", { text: "Set up your authenticator" }),
     el("p", { class: "sub", text: "Step 2 of 2. Every login needs a code from an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…)." }),
     el("ol", { class: "steps" },
       el("li", null, "In the app, choose ", el("b", { text: "Add account" }), " → ", el("b", { text: "Enter a setup key" }), "."),
-      el("li", { text: "Account name: Nexus. Key:" })),
+      el("li", { text: "Name the account Nexus and type this key:" })),
     el("p", { class: "key", text: grouped }),
     el("p", null, "On this phone? ", el("a", { href: b.uri, text: "Open in the authenticator app" })),
     el("ol", { class: "steps", start: "3" }, el("li", { text: "Type the 6-digit code the app shows:" })),
@@ -207,34 +232,37 @@ async function totpView() {
     try { setMe(await api("POST", "/api/setup/totp/confirm", { secret: b.secret, code: code.value })); }
     catch (x) { err.textContent = x.message; err.hidden = false; code.value = ""; }
   });
-  $("#app").replaceChildren(el("div", { class: "center" }, form));
+  signinShell(form);
   code.focus();
 }
 
 // ---------- shell ----------
 
 const TABS = [
-  { id: "monitor", label: "Monitor", perm: "view", view: monitorView },
-  { id: "messages", label: "Message Log", perm: "view", view: messagesView },
-  { id: "risk", label: "Risk & Limits", perm: "view", view: riskView },
-  { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView },
-  { id: "changes", label: "Approvals", perm: "view", view: changesView },
-  { id: "audit", label: "Audit Log", perm: "audit", view: auditView },
-  { id: "users", label: "Users", perm: "users", view: usersView },
+  { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live state of this node: sessions, OKX links, prices, orders. Refreshes every 2 seconds." },
+  { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
+  { id: "risk", label: "Risk & Limits", perm: "view", view: riskView, desc: "Kill switches and pre-trade limits. Limit changes apply after an admin approves them." },
+  { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
+  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Requested changes to limits and exchange accounts." },
+  { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
+  { id: "users", label: "Users", perm: "users", view: usersView, desc: "Who can use the console, and with which role." },
 ];
 
 function appView() {
   stopTimers();
-  const roleBadge = el("span", { id: "ha-badge" });
-  const header = el("header", null,
-    el("span", { class: "brand", text: "Nexus FIX Bridge" }),
-    el("span", { class: "node", text: "node " + S.me.node }), roleBadge,
-    el("span", { class: "spacer" }),
-    el("span", { class: "user", text: S.me.user.username + " · " + S.me.user.role }),
-    el("button", { class: "small", text: "Log out", onclick: async () => { try { await api("POST", "/api/logout", {}); } catch (_) {} loginView(); } }));
-  const nav = el("nav", { id: "nav" });
+  const clock = el("span", { class: "clock" });
+  const tick = () => { clock.textContent = new Date().toISOString().slice(11, 19) + " UTC"; };
+  tick();
+  if (S.clock) clearInterval(S.clock);
+  S.clock = setInterval(tick, 1000);
+  const top = el("div", { class: "topbar" }, wordmark(),
+    el("span", { class: "sep" }), el("span", { id: "ha-badge" }),
+    el("span", { class: "spacer" }), clock, el("span", { class: "sep" }),
+    el("span", { class: "who" }, el("b", { text: S.me.user.username }), " ", S.me.user.role),
+    el("button", { class: "small", text: "Sign out", onclick: async () => { try { await api("POST", "/api/logout", {}); } catch (_) {} clearInterval(S.clock); loginView(); } }));
+  const nav = el("nav", { id: "nav", class: "rail", "aria-label": "Sections" });
   const main = el("main", { id: "main" });
-  $("#app").replaceChildren(header, nav, main);
+  $("#app").replaceChildren(band(), el("div", { class: "shell" }, top, nav, main));
   renderNav();
   showTab(S.tab);
 }
@@ -243,7 +271,7 @@ function renderNav() {
   const nav = $("#nav");
   if (!nav) return;
   nav.replaceChildren(...TABS.filter((t) => can(t.perm)).map((t) =>
-    el("button", { class: t.id === S.tab ? "on" : "", onclick: () => showTab(t.id) }, t.label,
+    el("button", { class: t.id === S.tab ? "on" : "", "aria-current": t.id === S.tab ? "page" : null, onclick: () => showTab(t.id) }, t.label,
       t.id === "changes" && S.pending > 0 ? el("span", { class: "count", text: String(S.pending) }) : null)));
 }
 
@@ -254,7 +282,7 @@ function showTab(id) {
   every(5000, pollShell);
   renderNav();
   const main = $("#main");
-  main.replaceChildren();
+  main.replaceChildren(el("div", { class: "pagehead" }, el("h1", { text: t.label }), el("p", { text: t.desc })));
   t.view(main);
 }
 
@@ -263,7 +291,7 @@ async function pollShell() {
     const [ha, pend] = await Promise.all([api("GET", "/api/ha"), api("GET", "/api/changes?status=pending")]);
     S.ha = ha;
     const b = $("#ha-badge");
-    if (b) b.replaceChildren(ha.role === "active" ? pill("ok", "ACTIVE") : pill("dim", ha.role.toUpperCase()));
+    if (b) b.replaceChildren(ha.role === "active" ? pill("ok", "Active node") : pill("warn", "Standby node"));
     if (pend.length !== S.pending) { S.pending = pend.length; renderNav(); }
   } catch (_) { /* shown by the next call */ }
 }
@@ -293,7 +321,7 @@ function monitorPanels(m, msgs) {
   if (ha.role !== "active") out.push(el("div", { class: "banner warn panel wide", text: "This node is the " + ha.role + ". Orders and kill switches are handled by the active node; open its console to act." }));
 
   out.push(panel("Node", el("dl", { class: "kv" },
-    el("dt", { text: "Role" }), el("dd", null, ha.role === "active" ? pill("ok", "ACTIVE") : pill("dim", ha.role.toUpperCase())),
+    el("dt", { text: "Role" }), el("dd", null, ha.role === "active" ? pill("ok", "Active") : pill("warn", "Standby")),
     el("dt", { text: "Since" }), el("dd", { text: fmtTime(ha.since) }),
     el("dt", { text: "Failover mode" }), el("dd", { text: ha.mode }),
     el("dt", { text: "FIX logons" }), el("dd", null, ha.accepting_logons ? pill("ok", "accepted") : pill("warn", "refused")),
@@ -318,8 +346,8 @@ function monitorPanels(m, msgs) {
   out.push(panel("Prices from OKX", table([
     { label: "Symbol", get: (q) => q.symbol },
     { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) },
-    { label: "Bid", num: true, get: (q) => q.bid },
-    { label: "Ask", num: true, get: (q) => q.ask },
+    { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
+    { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
     { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale: pulled") : pill("dim", "waiting")) },
     { label: "Subs", num: true, get: (q) => q.subscribers },
   ], m.quotes || [], { empty: "No symbol is subscribed by a counterparty." }), { w2: true }));
@@ -432,7 +460,7 @@ function demoteModal() {
   modal("Switch trading to the standby node?",
     el("div", null,
       el("p", { text: "This node steps down; the standby takes over within seconds and FXCubic / oneZero reconnect to it." }),
-      el("label", null, force, " Switch even with working orders (OKX's Cancel All After cancels them if the standby cannot)")),
+      el("label", { class: "inline" }, force, " Switch even with working orders (OKX's Cancel All After cancels them if the standby cannot)")),
     (close) => [el("button", { class: "danger", text: "Switch over", onclick: async () => {
       try { await api("POST", "/api/ha/demote", { force: force.checked }); close(); toast("This node is stepping down."); }
       catch (x) { toast(x.message, true); }
@@ -527,12 +555,12 @@ function messagesView(main) {
   q.addEventListener("keydown", (e) => { if (e.key === "Enter") reload(); });
   src.addEventListener("change", reload);
   live.addEventListener("change", () => { LOG.live = live.checked; });
-  main.append(panel("Message Log: FIX ↔ OKX, newest first",
+  main.append(panel("Messages, newest first",
     el("div", null,
       el("div", { class: "row" }, q, src,
         el("button", { text: "Search", onclick: reload }),
         el("button", { text: "Trace order", title: "Follow an order across FIX and OKX by its IDs", onclick: trace }),
-        el("label", { class: "row" }, live, " live")),
+        el("label", { class: "inline" }, live, " Live")),
       el("p", { class: "muted", text: "IN = received by Nexus, OUT = sent by Nexus. Click a row for the raw message. Passwords and OKX keys are masked; market data and heartbeats are not recorded." }),
       status,
       el("div", { class: "scroll" }, el("table", { class: "log" },
@@ -554,7 +582,7 @@ function logRow(e) {
     el("td", { class: "t", text: fmtClock(e.time) }),
     el("td", null, pill(e.source === "FIX" ? "info" : "dim", e.source)),
     el("td", { class: "dir " + e.dir, text: e.dir.toUpperCase() }),
-    el("td", { class: "muted" }, e.source === "FIX" ? sessLabel(e.channel) : el("span", { class: "mono", text: e.channel })),
+    el("td", { class: "ch" }, e.source === "FIX" ? sessLabel(e.channel) : el("span", { class: "mono", text: e.channel })),
     el("td", { text: s.label }),
     el("td", { class: "sum", text: s.text }));
   tr.addEventListener("click", () => { raw.hidden = !raw.hidden; });
@@ -696,7 +724,7 @@ async function exchangesView(main) {
     panel("Exchange accounts", table([
       { label: "Name", get: (a) => el("b", { text: a.name }) },
       { label: "Exchange", get: (a) => a.exchange },
-      { label: "Environment", get: (a) => (a.environment === "live" ? pill("warn", "LIVE") : pill("info", "demo")) },
+      { label: "Environment", get: (a) => (a.environment === "live" ? pill("warn", "Live") : pill("info", "Demo")) },
       { label: "API domain", get: (a) => a.domain },
       { label: "Vault entry", get: (a) => el("span", { class: "mono", text: a.vault_ref }) },
       { label: "Order links", num: true, get: (a) => a.links_up + " / " + a.order_links },
@@ -721,8 +749,8 @@ async function testAccount(ref) {
   try {
     const r = await api("POST", "/api/exchanges/test", { vault_ref: ref });
     close();
-    modal((r.ok ? "Passed: " : "Problems: ") + ref, el("ul", { class: "checks" }, r.checks.map((c) =>
-      el("li", { class: c.ok ? "ok" : "bad" }, el("b", { text: c.name }), " — ", c.detail))), () => []);
+    modal((r.ok ? "All checks passed: " : "Checks failed: ") + ref, el("ul", { class: "checks" }, r.checks.map((c) =>
+      el("li", { class: c.ok ? "ok" : "bad" }, el("span", { text: c.name }), el("span", { class: "detail", text: c.detail })))), () => []);
   } catch (x) { close(); toast(x.message, true); }
 }
 
@@ -742,7 +770,7 @@ function accountModal(action, a, version) {
       field("Account name", name), field("Vault entry name", vault),
       el("div", { class: "row" }, field("Order links", links), field("Max orders / 2 s", max), field("Cancel All After (s)", caa)),
       field("Free-margin floor (USD, 0 = none)", floor),
-      action === "edit" ? el("label", null, enabled, " Enabled (needs a passing connection test)") : null,
+      action === "edit" ? el("label", { class: "inline" }, enabled, " Enabled (needs a passing connection test)") : null,
       field("Reason", reason)),
     (close) => [
       el("button", { text: "Test connection", onclick: () => testAccount(vault.value.trim()) }),
@@ -890,6 +918,7 @@ async function usersView(main) {
 // ---------- start ----------
 
 (async () => {
+  try { S.env = (await (await fetch("/api/info", { credentials: "same-origin" })).json()).env; } catch (_) { /* band says unknown */ }
   try {
     const me = await api("GET", "/api/me");
     setMe(me);
