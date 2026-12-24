@@ -4,18 +4,22 @@ import "strings"
 
 // cancelSourceText is a fallback map for OKX cancelSource codes, used only
 // when OKX sends no cancelSourceReason text (its own text is always
-// preferred). Codes 0, 10, 14, 15, 36, 38 and 39 are from OKX's API changelog
-// (docs-v5/log_en); 1 is the user cancel; 20 and 31 are post-only
-// would-cross cancels as observed in the ajoxf/Stat_Arb_W3 project. Unknown
-// codes are reported as "cancelled by OKX (cancelSource N)".
+// preferred). Codes 0, 1, 14, 15, 20, 31, 32, 34, 35 and 44 are from the
+// order channel's table in OKX's v5 docs (checked 2026-12-24); 10, 36, 38
+// and 39 are from OKX's API changelog (docs-v5/log_en). Unknown codes are
+// reported as "cancelled by OKX (cancelSource N)".
 var cancelSourceText = map[string]string{
 	"0":  "cancelled by OKX system",
 	"1":  "cancelled by user",
 	"10": "option contract expired",
 	"14": "IOC order: unfilled part cancelled",
 	"15": "order price beyond the OKX price limit",
-	"20": "post-only order would have taken liquidity",
+	"20": "Cancel All After triggered (heartbeat to OKX stopped)",
 	"31": "post-only order would have taken liquidity",
+	"32": "self-trade prevention",
+	"34": "insufficient margin to settle the order",
+	"35": "cancelled: insufficient margin after another order",
+	"44": "insufficient balance of this crypto for auto conversion",
 	"36": "TP limit order cancelled because the SL order triggered",
 	"38": "market maker protection orders cancelled",
 	"39": "cancelled: market maker protection triggered",

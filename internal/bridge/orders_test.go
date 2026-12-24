@@ -107,6 +107,27 @@ func TestOrderFOKKilled(t *testing.T) {
 	}
 }
 
+// OKX (since 2026-08-20): a post-only order that would take liquidity is
+// pushed only as "canceled" (cancelSource 31), with no "live" first. Nexus
+// reports it as canceled with OKX's reason and nothing filled.
+func TestOrderPostOnlyWouldCross(t *testing.T) {
+	e := tradeEnv(t)
+	xs := send(t, e, hubsim.Order{ClOrdID: "po1", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", ExecInst: "6", Qty: "0.1", Price: "50000.1"})
+	last := xs[len(xs)-1]
+	if last.ExecType != "4" || last.OrdStatus != "4" || last.CumQty != "0" || !strings.Contains(last.Text, "post-only") ||
+		!strings.Contains(last.Text, "cancelSource 31") {
+		t.Fatalf("got %s %+v", execTypes(xs), xs)
+	}
+	for _, x := range xs {
+		if x.ExecType == "F" {
+			t.Fatalf("post-only order filled: %+v", xs)
+		}
+	}
+	if n := e.br.Orders.Stats().Open; n != 0 {
+		t.Fatalf("%d orders still working", n)
+	}
+}
+
 func TestOrderGTCRests(t *testing.T) {
 	e := tradeEnv(t)
 	if err := e.hub.SendOrder("trade", hubsim.Order{ClOrdID: "o5", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", Qty: "1", Price: "49990"}); err != nil {

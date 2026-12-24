@@ -34,8 +34,15 @@ func ResolveEndpoints(domain string, demo bool, wsHost string) (Endpoints, error
 		}
 	}
 	ws := "wss://" + host + ":443/ws/v5/"
+	// OKX recommends openapi.okx.com for global REST (changelog 2026-05-20;
+	// www.okx.com keeps working); demo REST uses the same host with the
+	// x-simulated-trading header. Regional domains are unchanged.
+	rest := "https://" + domain
+	if domain == "www.okx.com" {
+		rest = "https://openapi.okx.com"
+	}
 	return Endpoints{
-		REST:       "https://" + domain,
+		REST:       rest,
 		WSPublic:   ws + "public",
 		WSPrivate:  ws + "private",
 		WSBusiness: ws + "business",
