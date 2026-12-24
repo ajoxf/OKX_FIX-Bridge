@@ -225,6 +225,13 @@ func TestExplainCancel(t *testing.T) {
 	if got := ExplainCancel("31", "This post-only order will take liquidity"); !strings.HasPrefix(got, "This post-only") {
 		t.Errorf("OKX text must win, got %q", got)
 	}
+	// OKX's table: 20 is Cancel All After, 31 is the post-only cancel.
+	if got := ExplainCancel("20", ""); !strings.Contains(got, "Cancel All After triggered") {
+		t.Errorf("code 20: got %q", got)
+	}
+	if got := ExplainCancel("31", ""); !strings.Contains(got, "post-only order would have taken liquidity") {
+		t.Errorf("code 31: got %q", got)
+	}
 	if got := ExplainReject("51008", "Order failed. Insufficient balance"); got != "OKX 51008: Order failed. Insufficient balance" {
 		t.Errorf("got %q", got)
 	}
@@ -232,15 +239,18 @@ func TestExplainCancel(t *testing.T) {
 
 func TestResolveEndpoints(t *testing.T) {
 	e, err := ResolveEndpoints("www.okx.com", false, "")
-	if err != nil || e.WSPrivate != "wss://ws.okx.com:443/ws/v5/private" || e.Simulated {
+	if err != nil || e.WSPrivate != "wss://ws.okx.com:443/ws/v5/private" || e.Simulated || e.REST != "https://openapi.okx.com" {
 		t.Fatalf("got %+v %v", e, err)
 	}
 	e, err = ResolveEndpoints("www.okx.com", true, "")
-	if err != nil || e.WSPublic != "wss://wspap.okx.com:443/ws/v5/public" || !e.Simulated {
+	if err != nil || e.WSPublic != "wss://wspap.okx.com:443/ws/v5/public" || !e.Simulated || e.REST != "https://openapi.okx.com" {
 		t.Fatalf("got %+v %v", e, err)
 	}
 	if _, err := ResolveEndpoints("eea.okx.com", false, ""); err == nil {
 		t.Fatal("eea without ws host must error")
+	}
+	if e, err := ResolveEndpoints("eea.okx.com", false, "wseea.okx.com"); err != nil || e.REST != "https://eea.okx.com" {
+		t.Fatalf("regional REST must stay on its domain: %+v %v", e, err)
 	}
 }
 

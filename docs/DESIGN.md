@@ -36,7 +36,7 @@ Four notes:
 
 ## OKX API facts that shape the design
 
-OKX exposes REST and WebSocket only, so these constraints decide how the bridge is built. They come from the [OKX v5 API docs](https://www.okx.com/docs-v5/en/), checked 18 Dec 2026.
+OKX exposes REST and WebSocket only, so these constraints decide how the bridge is built. They come from the [OKX v5 API docs](https://www.okx.com/docs-v5/en/), checked 18 Dec 2026 and again 24 Dec 2026 (REST host `openapi.okx.com`, cancelSource table, Cancel All After range 0 or 10–120 s at 1 request per second, account configuration fields).
 
 | Constraint | OKX rule | Design consequence |
 | --- | --- | --- |
@@ -179,7 +179,7 @@ The bridge never decides on its own to chase, re-price or re-send an unfilled or
 | IOC, part fills | Fills part, cancels the rest | Fill report(s), then Canceled for the rest with LeavesQty 0 | Client gets the partial; oneZero may route the rest elsewhere |
 | FOK, cannot fill in full | Cancels the whole order | Canceled, CumQty 0, reason in Text | As IOC |
 | Limit GTC resting | Leaves it in the book | New, then fills as they happen | Stays working until filled, cancelled by oneZero, or the safety switch fires |
-| Post-only would cross | Cancels it (cancelSource 20/31) | Canceled with “post-only would have taken liquidity” | oneZero decides whether to resend |
+| Post-only would cross | Cancels it (cancelSource 31); since 20 Aug 2026 OKX pushes only “canceled”, with no “live” first | Canceled with “post-only would have taken liquidity” | oneZero decides whether to resend |
 | Rejected (balance, size, price limit) | Rejects, sCode/sMsg | Rejected with OKX’s code and message in Text | No retry by the bridge |
 | Arrived too late (expTime passed) | Drops it | Rejected “expired before reaching OKX” | Protects against filling at a stale price |
 | No reply from OKX | Unknown | Nothing yet; the bridge looks up the order by its client order ID over the orders channel, then REST | Within a few seconds it reports the true state. If OKX never received it, it reports Rejected. It never guesses a fill |

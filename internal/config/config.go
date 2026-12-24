@@ -197,7 +197,8 @@ func (f FXCubicFIX) EchoLinkIDOn() bool { return f.EchoLinkID == nil || *f.EchoL
 
 // OKXConfig holds OKX endpoints.
 type OKXConfig struct {
-	// Domain: www.okx.com (global), eea.okx.com (EEA), us.okx.com (US/AU).
+	// Domain: www.okx.com (global; REST goes to openapi.okx.com, as OKX
+	// recommends), eea.okx.com (EEA), us.okx.com (US/AU).
 	Domain string `json:"domain"`
 	// Demo routes to OKX demo trading (wspap.okx.com + x-simulated-trading: 1).
 	Demo bool `json:"demo"`
