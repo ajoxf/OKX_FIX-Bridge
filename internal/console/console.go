@@ -107,6 +107,15 @@ type Options struct {
 	AllowedNets []*net.IPNet
 	Issuer      string // authenticator label, default "Nexus FIX Bridge"
 	Now         func() time.Time
+	// Env is shown on every page, the login page included, so no one
+	// mistakes live for demo.
+	Env EnvInfo
+}
+
+// EnvInfo names the environment for the page band.
+type EnvInfo struct {
+	Kind  string `json:"kind"`  // production, live-test, demo
+	Label string `json:"label"` // e.g. "Live test: real funds, capped"
 }
 
 // Console serves the operations console.
@@ -284,6 +293,9 @@ func (c *Console) Handler() http.Handler {
 	static := http.FileServer(http.FS(sub))
 	mux.Handle("GET /", static)
 
+	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, map[string]any{"product": "Nexus FIX Bridge", "env": c.o.Env})
+	})
 	mux.HandleFunc("POST /api/login", c.login)
 	mux.HandleFunc("POST /api/logout", c.authed("", true, c.logout))
 	mux.HandleFunc("GET /api/me", c.authed("", true, c.me))
@@ -542,10 +554,11 @@ type meView struct {
 	Enrolled  bool     `json:"authenticator_set"`
 	CSRF      string   `json:"csrf,omitempty"`
 	Node      string   `json:"node"`
+	Env       EnvInfo  `json:"env"`
 }
 
 func (c *Console) meOf(u User, setup bool, csrf string) meView {
-	return meView{User: u, Perms: PermsOf(u.Role), SetupOnly: setup, Enrolled: u.Enrolled(), CSRF: csrf, Node: c.o.Node}
+	return meView{User: u, Perms: PermsOf(u.Role), SetupOnly: setup, Enrolled: u.Enrolled(), CSRF: csrf, Node: c.o.Node, Env: c.o.Env}
 }
 
 func (c *Console) me(w http.ResponseWriter, _ *http.Request, who *caller) {

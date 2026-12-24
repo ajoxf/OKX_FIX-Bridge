@@ -415,7 +415,8 @@ func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *c
 	tls := cfg.Console.TLSCertFile != ""
 	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: bridge.ConsoleBackend{B: br}, MsgLog: ml,
 		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, StartAccounts: cs.start, SecureCookies: tls,
-		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets})
+		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets,
+		Env: consoleEnv(cfg)})
 	if err != nil {
 		return nil, err
 	}
@@ -481,4 +482,16 @@ func createUser(cfgPath, name, role string, log *slog.Logger) error {
 	fmt.Printf("User %s (%s) created.\nOne-time password: %s\nAt first login they set a new password and an authenticator app.\n", u.Username, u.Role, temp)
 	_ = log
 	return nil
+}
+
+// consoleEnv names the environment for the console's band.
+func consoleEnv(cfg *config.Config) console.EnvInfo {
+	switch {
+	case cfg.Environment == config.EnvProduction:
+		return console.EnvInfo{Kind: "production", Label: "Production: live OKX, real funds"}
+	case !cfg.OKX.Demo:
+		return console.EnvInfo{Kind: "live-test", Label: "Live test: real funds, capped"}
+	default:
+		return console.EnvInfo{Kind: "demo", Label: "Demo: OKX simulated trading, no real funds"}
+	}
 }
