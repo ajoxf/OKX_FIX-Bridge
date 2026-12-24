@@ -113,11 +113,32 @@ function panel(title, body, opts = {}) {
 // The Nexus mark: two piers and a span.
 function mark() {
   const s = el("span", { class: "mark", "aria-hidden": "true" });
-  s.innerHTML = '<svg viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="3" fill="none" stroke="#5b9be6" stroke-width="2"/>' +
-    '<path d="M8 24V9M24 24V9M8 13h16" stroke="#e4e9f0" stroke-width="3" stroke-linecap="square" fill="none"/></svg>';
+  s.innerHTML = '<svg viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="3" fill="none" stroke-width="2"/>' +
+    '<path d="M8 24V9M24 24V9M8 13h16" stroke-width="3" stroke-linecap="square" fill="none"/></svg>';
   return s;
 }
 function wordmark() { return el("div", { class: "wordmark" }, mark(), el("b", { text: "Nexus" }), el("span", { text: "FIX Bridge" })); }
+
+// Day and night themes. The computer's own setting decides until the user
+// picks one; the pick is remembered in this browser.
+function savedTheme() { try { return localStorage.getItem("nexus-theme"); } catch (_) { return null; } }
+function currentTheme() {
+  return savedTheme() || (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+}
+function applyTheme(t) { document.documentElement.dataset.theme = t; }
+function themeButton() {
+  const b = el("button", { class: "small theme", type: "button" });
+  const label = () => { b.textContent = document.documentElement.dataset.theme === "light" ? "Night theme" : "Day theme"; };
+  b.addEventListener("click", () => {
+    const t = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    try { localStorage.setItem("nexus-theme", t); } catch (_) { /* this browser keeps no settings: theme lasts for the page */ }
+    applyTheme(t);
+    label();
+  });
+  label();
+  return b;
+}
+applyTheme(currentTheme());
 
 function band() {
   const e = (S.me && S.me.env) || S.env || { kind: "demo", label: "Environment unknown" };
@@ -147,7 +168,7 @@ function signinShell(form) {
     el("h1", { text: "OKX liquidity on your FIX sessions." }),
     el("p", { text: "Prices, orders and fills between FXCubic, oneZero and OKX, with pre-trade limits, kill switches and a full audit trail." }),
     el("p", { class: "notice", text: "Authorised users only. Every sign-in and action is recorded with your name, the time and your network address." }));
-  $("#app").replaceChildren(band(), el("div", { class: "signin" }, brand, el("div", { class: "form" }, form)));
+  $("#app").replaceChildren(band(), el("div", { class: "signin" }, brand, el("div", { class: "form" }, themeButton(), form)));
 }
 
 function loginView(msg) {
@@ -258,6 +279,7 @@ function appView() {
   const top = el("div", { class: "topbar" }, wordmark(),
     el("span", { class: "sep" }), el("span", { id: "ha-badge" }),
     el("span", { class: "spacer" }), clock, el("span", { class: "sep" }),
+    themeButton(), el("span", { class: "sep" }),
     el("span", { class: "who" }, el("b", { text: S.me.user.username }), " ", S.me.user.role),
     el("button", { class: "small", text: "Sign out", onclick: async () => { try { await api("POST", "/api/logout", {}); } catch (_) {} clearInterval(S.clock); loginView(); } }));
   const nav = el("nav", { id: "nav", class: "rail", "aria-label": "Sections" });
