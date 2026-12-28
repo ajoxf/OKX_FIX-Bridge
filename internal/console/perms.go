@@ -11,13 +11,15 @@ const (
 	PermExchanges   = "exchanges"    // test, add and edit OKX accounts; enable an account
 	PermUsers       = "users"        // manage users
 	PermHA          = "ha"           // switch the active node
+	// PermCounterparties: request new FIX session passwords.
+	PermCounterparties = "counterparties"
 )
 
 var rolePerms = map[string][]string{
 	RoleViewer: {PermView},
 	RoleDealer: {PermView, PermKill},
 	RoleRisk:   {PermView, PermKill, PermKillGlobal, PermRiskRequest, PermAudit},
-	RoleAdmin:  {PermView, PermKill, PermKillGlobal, PermRiskRequest, PermAudit, PermApprove, PermExchanges, PermUsers, PermHA},
+	RoleAdmin:  {PermView, PermKill, PermKillGlobal, PermRiskRequest, PermAudit, PermApprove, PermExchanges, PermUsers, PermHA, PermCounterparties},
 }
 
 // Can reports whether role has perm.

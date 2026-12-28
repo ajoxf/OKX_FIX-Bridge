@@ -50,6 +50,17 @@ Config (`configs/bridge.fxcubic.example.json`):
 "fxcubic": { "data_dictionary": "spec/FXCUBIC43.xml", "fill_exec_type": "2", "echo_link_id": true, "require_link_id": false, "hold_reports": 100000 }
 ```
 
+**Connecting with FXCubic's ONEZERO provider (agreed).** FXCubic's LP
+setup takes the oneZero format, so FXCubic can instead connect to a pair of
+ordinary oneZero-format sessions of its own (FIX 4.4, password only, no
+username), configured like the Hub's but with other CompIDs and ports
+(`deploy/livetest/bridge.json`: `NEXUS_Q`/`FXCUBIC_Q` on 10538,
+`NEXUS_T`/`FXCUBIC_T` on 10539). Behaviour is then the oneZero one
+(IOC/FOK/limit, partial fills, cancel/replace), and the sections below on
+the FXCubic dialect do not apply. The console's Counterparties page shows
+the details to give FXCubic and makes the passwords. FXCubic maps its
+instruments to the Nexus symbols on its side.
+
 ## Prices
 
 | FXCubic sends | Nexus does |

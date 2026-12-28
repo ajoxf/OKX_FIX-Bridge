@@ -587,6 +587,7 @@ func (c *Config) Validate() error {
 	roles := map[string]int{}
 	ports := map[int]bool{}
 	dialectRoles := map[string]bool{}
+	targets := map[string]bool{}
 	for i, s := range c.FIX.Sessions {
 		switch s.Role {
 		case RoleQuote, RoleTrade, RoleDropCopy:
@@ -618,9 +619,17 @@ func (c *Config) Validate() error {
 		default:
 			add("fix.sessions[%d].dialect must be onezero or fxcubic, got %q", i, s.Dialect)
 		}
+		// Each counterparty is told apart by its CompID.
+		if targets[s.TargetCompID] {
+			add("fix.sessions[%d].target_comp_id %q is used by another session", i, s.TargetCompID)
+		}
+		targets[s.TargetCompID] = true
+		// Several counterparties may use the oneZero format (the Hub, and
+		// FXCubic's ONEZERO provider), each on its own sessions; the FXCubic
+		// FIX API format has one pair.
 		pair := s.Dialect + "|" + s.Role
-		if dialectRoles[pair] {
-			add("fix.sessions[%d]: only one %s session per dialect", i, s.Role)
+		if s.Dialect == DialectFXCubic && dialectRoles[pair] {
+			add("fix.sessions[%d]: only one %s session in the fxcubic dialect", i, s.Role)
 		}
 		dialectRoles[pair] = true
 	}

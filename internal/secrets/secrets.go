@@ -6,6 +6,7 @@
 package secrets
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +35,18 @@ type Store interface {
 	Secret(ref string) (string, error)
 	// OKX returns the API key triple stored under ref, e.g. "okx/sub-01".
 	OKX(ref string) (OKXCredentials, error)
+}
+
+// Writer stores single secret values. The console uses it for counterparty
+// FIX passwords only; OKX keys are never written from the console.
+type Writer interface {
+	PutSecret(ctx context.Context, ref, value string) error
+}
+
+// Refresher is implemented by stores that keep values in memory: Forget
+// makes the next read fetch the current value.
+type Refresher interface {
+	Forget(ref string)
 }
 
 // EnvStore reads secrets from environment variables. A reference such as

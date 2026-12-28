@@ -169,8 +169,11 @@ func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.M
 	}
 	got, _ := msg.Body.GetString(tagPassword)
 	user, _ := msg.Body.GetString(tagUsername)
-	userOK := s.username == "" || subtle.ConstantTimeCompare([]byte(user), []byte(s.username)) == 1
-	if subtle.ConstantTimeCompare([]byte(got), []byte(s.password)) != 1 || !userOK {
+	a.mu.Lock()
+	wantUser, wantPw := s.username, s.password
+	a.mu.Unlock()
+	userOK := wantUser == "" || subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) == 1
+	if subtle.ConstantTimeCompare([]byte(got), []byte(wantPw)) != 1 || !userOK {
 		a.mu.Lock()
 		if st := a.status[id]; st != nil {
 			st.LogonRejects++

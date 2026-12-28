@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,12 +53,14 @@ type fakeAWS struct {
 	expiry    func() time.Time
 	lastAuth  string
 	lastToken string
+	writes    []string
 }
 
 func (f *fakeAWS) secretsHandler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		f.calls.Add(1)
-		if r.Method != http.MethodPost || r.Header.Get("X-Amz-Target") != "secretsmanager.GetSecretValue" ||
+		target := r.Header.Get("X-Amz-Target")
+		if r.Method != http.MethodPost || !writeTargets[target] && target != "secretsmanager.GetSecretValue" ||
 			r.Header.Get("Content-Type") != "application/x-amz-json-1.1" {
 			t.Errorf("bad request %s %v", r.Method, r.Header)
 		}
@@ -69,9 +72,13 @@ func (f *fakeAWS) secretsHandler(t *testing.T) http.HandlerFunc {
 			t.Errorf("bad auth %s", f.lastAuth)
 		}
 		b, _ := io.ReadAll(r.Body)
-		var in struct{ SecretId string }
+		var in struct{ SecretId, Name, SecretString string }
 		_ = json.Unmarshal(b, &in)
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		if writeTargets[target] {
+			f.write(w, target, in.SecretId, in.Name, in.SecretString)
+			return
+		}
 		f.mu.Lock()
 		if q := f.fail[in.SecretId]; len(q) > 0 {
 			st := q[0]
@@ -294,5 +301,75 @@ func TestAWSStoreConfig(t *testing.T) {
 	}
 	if s := fmt.Sprintf("%v %#v", awsCreds{SecretAccessKey: "x"}, awsCreds{SecretAccessKey: "x"}); strings.Contains(s, "x}") {
 		t.Fatalf("creds printed: %s", s)
+	}
+}
+
+var writeTargets = map[string]bool{"secretsmanager.PutSecretValue": true, "secretsmanager.CreateSecret": true}
+
+func (f *fakeAWS) write(w http.ResponseWriter, target, id, name, val string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writes = append(f.writes, target)
+	switch {
+	case id == "nexus/prod/denied" || name == "nexus/prod/denied":
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"__type":"AccessDeniedException","Message":"not authorized"}`)
+	case target == "secretsmanager.PutSecretValue":
+		if _, ok := f.secrets[id]; !ok {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"__type":"com.amazonaws.secretsmanager#ResourceNotFoundException","message":"not found"}`)
+			return
+		}
+		f.secrets[id] = val
+		fmt.Fprintf(w, `{"Name":%q}`, id)
+	default:
+		if _, ok := f.secrets[name]; ok {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"__type":"ResourceExistsException","message":"exists"}`)
+			return
+		}
+		f.secrets[name] = val
+		fmt.Fprintf(w, `{"Name":%q}`, name)
+	}
+}
+
+func TestAWSStorePutSecret(t *testing.T) {
+	f, st := newFake(t, nil, time.Now)
+	ctx := context.Background()
+	// Cached value is replaced by the new one.
+	if v, _ := st.Secret("fix/fxcubic-t"); v != "s3cret-fix" {
+		t.Fatal(v)
+	}
+	if err := st.PutSecret(ctx, "fix/fxcubic-t", "new-pass-1"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := st.Secret("fix/fxcubic-t"); v != "new-pass-1" {
+		t.Fatalf("after put: %q", v)
+	}
+	// A secret that does not exist yet is created.
+	if err := st.PutSecret(ctx, "fix/fxcubic-q", "new-pass-2"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	got, writes := f.secrets["nexus/prod/fix/fxcubic-q"], strings.Join(f.writes, ",")
+	f.mu.Unlock()
+	if got != "new-pass-2" || writes != "secretsmanager.PutSecretValue,secretsmanager.PutSecretValue,secretsmanager.CreateSecret" {
+		t.Fatalf("stored %q, calls %s", got, writes)
+	}
+	// Forget reads the current value again.
+	f.mu.Lock()
+	f.secrets["nexus/prod/fix/fxcubic-q"] = "rotated"
+	f.mu.Unlock()
+	st.Forget("fix/fxcubic-q")
+	if v, _ := st.Secret("fix/fxcubic-q"); v != "rotated" {
+		t.Fatalf("after forget: %q", v)
+	}
+	// Errors never contain the value.
+	err := st.PutSecret(ctx, "denied", "TOPSECRET-value")
+	if err == nil || strings.Contains(err.Error(), "TOPSECRET") || !strings.Contains(err.Error(), "PutSecretValue") {
+		t.Fatalf("denied: %v", err)
+	}
+	if err := st.PutSecret(ctx, "fix/x", ""); err == nil {
+		t.Fatal("empty value accepted")
 	}
 }

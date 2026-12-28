@@ -138,14 +138,16 @@ func TestLiveTestKitIsValid(t *testing.T) {
 	if c.OKX.Demo || !c.LiveTest.Enabled || c.Console.Listen == "" || c.Console.TLSCertFile == "" || c.Environment == EnvProduction {
 		t.Fatalf("live-test kit config = okx %+v live %+v console %+v env %s", c.OKX, c.LiveTest, c.Console, c.Environment)
 	}
+	// FXCubic connects with its ONEZERO provider: oneZero-format sessions
+	// of its own, beside the ones live-check uses.
 	fx := 0
 	for _, s := range c.FIX.Sessions {
-		if s.Dialect == "fxcubic" {
+		if strings.HasPrefix(s.TargetCompID, "FXCUBIC_") && s.Dialect == DialectOneZero {
 			fx++
 		}
 	}
 	if fx != 2 {
-		t.Fatalf("want the 2 FXCubic sessions, got %d", fx)
+		t.Fatalf("want the 2 FXCubic sessions in the oneZero format, got %d", fx)
 	}
 }
 
@@ -188,7 +190,8 @@ func TestFXCubicValidation(t *testing.T) {
 	for _, tc := range []struct{ from, to, want string }{
 		{`"username": "[FXCUBIC USERNAME]", "password_ref": "fix/fxcubic_t"`, `"password_ref": "fix/fxcubic_t"`, "username is required"},
 		{`"dialect": "fxcubic", "sender_comp_id": "NEXUS_T"`, `"dialect": "fix", "sender_comp_id": "NEXUS_T"`, "dialect must be"},
-		{`"role": "trade", "dialect": "fxcubic"`, `"role": "quote", "dialect": "fxcubic"`, "only one quote session per dialect"},
+		{`"role": "trade", "dialect": "fxcubic"`, `"role": "quote", "dialect": "fxcubic"`, "only one quote session in the fxcubic dialect"},
+		{`"target_comp_id": "FXCUBIC_T"`, `"target_comp_id": "FXCUBIC_Q"`, "is used by another session"},
 		{`"fill_exec_type": "2"`, `"fill_exec_type": "1"`, "fill_exec_type"},
 		{`"groups": {}`, `"groups": {"VIP": {"max_order_notional": "-1"}}`, "risk.groups.VIP"},
 	} {

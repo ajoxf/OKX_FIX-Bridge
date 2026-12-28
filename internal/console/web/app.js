@@ -264,7 +264,8 @@ const TABS = [
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "risk", label: "Risk & Limits", perm: "view", view: riskView, desc: "Kill switches and pre-trade limits. Limit changes apply after an admin approves them." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
-  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Requested changes to limits and exchange accounts." },
+  { id: "counterparties", label: "Counterparties", perm: "view", view: counterpartiesView, desc: "What each counterparty (FXCubic, oneZero) types in to connect to Nexus, and their passwords." },
+  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Requested changes to limits, exchange accounts and counterparties." },
   { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
   { id: "users", label: "Users", perm: "users", view: usersView, desc: "Who can use the console, and with which role." },
 ];
@@ -817,6 +818,69 @@ function accountSwitch(a, off) {
     } })]);
 }
 
+// ---------- counterparties ----------
+
+const ROLE_NAME = { quote: "Price", trade: "Trade", dropcopy: "Drop copy" };
+
+async function counterpartiesView(main) {
+  let r;
+  try { r = await api("GET", "/api/counterparties"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
+  const status = (s) => {
+    if (!s.listening) return pill("dim", "not listening");
+    if (s.logged_on) return pill("ok", "logged on");
+    return s.logon_rejects > 0 ? pill("bad", s.logon_rejects + " refused logons") : pill("warn", "waiting");
+  };
+  const pick = {};
+  const rows = r.sessions.map((s) => {
+    pick[s.target_comp_id] = el("input", { type: "checkbox", "aria-label": "New password for " + s.target_comp_id });
+    return s;
+  });
+  const editable = can("counterparties") && r.can_set_passwords;
+  const reason = el("input", { placeholder: "why (required; recorded)" });
+  const request = async () => {
+    const sessions = Object.entries(pick).filter(([, c]) => c.checked).map(([t]) => t);
+    if (!sessions.length) { toast("Tick the sessions that need a new password.", true); return; }
+    try {
+      const ch = await api("POST", "/api/counterparties/passwords", { sessions, reason: reason.value });
+      toast("Change #" + ch.id + " requested. Approve it in Approvals; the new passwords are shown there once.");
+      showTab("changes");
+    } catch (x) { toast(x.message, true); }
+  };
+  main.append(el("div", { class: "grid" },
+    panel("Details to give the counterparty", el("div", null,
+      el("p", { class: "muted", text: "Type these into the counterparty's LP settings (in FXCubic: the ONEZERO provider). Sender and target are from their side." }),
+      table([
+        editable ? { label: "New password", get: (s) => pick[s.target_comp_id] } : null,
+        { label: "Session", get: (s) => el("b", { text: ROLE_NAME[s.role] || s.role }) },
+        { label: "Host", get: () => el("span", { class: "muted", text: "this server's public IP" }) },
+        { label: "Port", num: true, get: (s) => s.port },
+        { label: "Their Sender Comp ID", get: (s) => el("span", { class: "mono", text: s.target_comp_id }) },
+        { label: "Their Target Comp ID", get: (s) => el("span", { class: "mono", text: s.sender_comp_id }) },
+        { label: "FIX", get: (s) => s.fix_version },
+        { label: "Status", get: status },
+      ].filter(Boolean), rows),
+      el("p", { class: "muted" }, "Enable SSL: ", el("b", { text: r.ssl ? "Yes" : "No" }),
+        r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". Nexus does not encrypt FIX yet, so FXCubic must set Enable SSL to No; the server firewall allows only FXCubic's addresses."),
+      el("p", { class: "muted", text: "Logon timeout 10 s. Map FXCubic's instruments to these Nexus symbols on the FXCubic side." })),
+      { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Request new passwords", onclick: request })) : null }),
+    panel("Passwords", el("div", null,
+      el("p", { class: "muted", text: r.can_set_passwords
+        ? "Nexus makes each new password. It is shown once, to the admin who approves the change, to read out to the counterparty by phone. Then it is kept only in " + r.vault + "."
+        : "Passwords cannot be changed from this console; your technical person sets them." }),
+      el("p", { class: "muted", text: "A new password is used from the counterparty's next logon. A session logged on now stays connected." }))),
+    panel("Pending password changes", r.pending.length ? table([{ label: "#", get: (c) => c.id }, { label: "Sessions", get: (c) => c.target.replace("new password: ", "") }, { label: "By", get: (c) => c.requested_by }],
+      r.pending, { click: () => showTab("changes") }) : el("p", { class: "muted", text: "None." }))));
+}
+
+function showPasswords(pws) {
+  const list = el("table", { class: "pwlist" }, el("tbody", null, Object.entries(pws).sort().map(([t, p]) =>
+    el("tr", null, el("td", { class: "mono", text: t }), el("td", null, el("span", { class: "key", text: p.match(/.{1,4}/g).join(" ") }))))));
+  modal("New passwords: shown once", el("div", null,
+    el("p", { class: "banner warn", text: "Read these to the counterparty by phone now. They are not shown again, here or anywhere else. Do not email or screenshot them." }),
+    list,
+    el("p", { class: "muted", text: "Spaces are for reading only; the password has none." })), () => []);
+}
+
 // ---------- approvals ----------
 
 async function changesView(main) {
@@ -830,6 +894,9 @@ async function changesView(main) {
       if (!d.length) return el("span", { class: "muted", text: "no difference from the current limits" });
       return el("ul", { class: "diff" }, d.slice(0, 40).map((x) => el("li", null, x.what + ": ", el("span", { class: "old", text: n(x.old) }), " → ", el("span", { class: "new", text: n(x.new) }))));
     }
+    if (c.kind === "password") {
+      return el("span", null, "New password for ", el("span", { class: "mono", text: (c.payload.sessions || []).join(", ") }), ", made by Nexus on approval");
+    }
     const a = c.payload.account || {};
     return el("span", { class: "mono", text: c.payload.action + " " + a.name + ": vault " + a.vault_ref + ", " + a.order_links + " links, " + a.max_orders_per_2s + "/2 s, CAA " + a.cancel_all_after_s + " s, floor " + a.free_margin_floor + ", enabled " + a.enabled });
   };
@@ -840,7 +907,7 @@ async function changesView(main) {
       details(c), self && ok ? el("p", { class: "banner warn", text: "You requested this change yourself; the approval is recorded as a self-approval." }) : null,
       field("Note", note)),
       (close) => [el("button", { class: ok ? "primary" : "danger", text: ok ? "Approve and apply" : "Reject", onclick: async () => {
-        try { const r = await api("POST", "/api/changes/" + c.id + "/" + (ok ? "approve" : "reject"), { note: note.value }); close(); toast(ok ? "Applied: " + r.result : "Rejected."); showTab("changes"); }
+        try { const r = await api("POST", "/api/changes/" + c.id + "/" + (ok ? "approve" : "reject"), { note: note.value }); close(); toast(ok ? "Applied: " + r.result : "Rejected."); showTab("changes"); if (r.passwords) showPasswords(r.passwords); }
         catch (x) { close(); toast(x.message, true); showTab("changes"); }
       } })]);
   };

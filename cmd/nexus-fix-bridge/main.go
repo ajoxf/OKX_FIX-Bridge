@@ -109,6 +109,16 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 		return err
 	}
 	defer cs.close()
+	if cs != nil && cs.store != nil {
+		// FXCubic passwords set in the console: AWS Secrets Manager when it
+		// is the vault, else sealed in the console database.
+		if w, ok := store.(secrets.Writer); ok {
+			cs.writer, cs.vault = w, "AWS Secrets Manager"
+		} else {
+			so := console.SecretOverlay{Base: store, Store: cs.store, Sealer: cs.seal}
+			store, cs.writer, cs.vault = so, so, "the Nexus database, encrypted with the console key"
+		}
+	}
 	opts := bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep, ConfigPath: cfgPath}
 	if cs != nil && cs.store != nil {
 		if cs.start, err = console.LoadStartAccounts(ctx, cs.store); err != nil {
@@ -339,6 +349,9 @@ type consoleStore struct {
 	pool  *pgxpool.Pool
 	start console.AccountsOverlay
 	seal  *console.Sealer
+	// writer saves FIX passwords set in the console; vault names it.
+	writer secrets.Writer
+	vault  string
 }
 
 func (c *consoleStore) close() {
@@ -416,7 +429,7 @@ func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *c
 	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: bridge.ConsoleBackend{B: br}, MsgLog: ml,
 		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, StartAccounts: cs.start, SecureCookies: tls,
 		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets,
-		Env: consoleEnv(cfg)})
+		Env: consoleEnv(cfg), SecretWriter: cs.writer, VaultName: cs.vault})
 	if err != nil {
 		return nil, err
 	}

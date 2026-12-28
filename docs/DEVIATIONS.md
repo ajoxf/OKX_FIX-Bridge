@@ -49,6 +49,9 @@ during conformance.
 | 41 | Admin port in production | Only `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`; every action goes through the console (login, role, audit) | No unauthenticated actions in production | Internal |
 | 42 | Message Log | The last `console.message_log_size` FIX and OKX order messages per node, in memory; market data and heartbeats are not kept; passwords and OKX keys masked | Live view for dealers; FIX logs and the journal remain the records | Internal |
 
+| 43 | FIX passwords changed in the console (brief: from env / secret store only) | An admin requests a new password for chosen sessions; on approval Nexus makes it (24 characters), saves it in the vault and shows it once to the approver, to read to the counterparty by phone. AWS Secrets Manager: `PutSecretValue` / `CreateSecret`, role limited to `fix/*`; env provider (dev, UAT, live test): sealed with the console key in Postgres, taking precedence over the environment. Used from the next Logon; never listed, logged or audited. OKX keys are still never entered in the console | The LP sets the passwords; a dealer connects a counterparty without editing files | Agreed with the business |
+| 44 | Several counterparties in the oneZero format | Any number of oneZero-format session pairs (each its own CompIDs and ports; `target_comp_id` must be unique); FXCubic connects with its ONEZERO provider on its own pair. ClOrdIDs are unique per session | FXCubic's LP setup takes the oneZero format | Agreed with the business |
+
 ## FXCubic dialect (FXCubic FIX API v1.2.2)
 
 Behaviour on sessions with `dialect: "fxcubic"`, where it differs from the

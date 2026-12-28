@@ -11,8 +11,8 @@
     "sessions": [
       { "role": "quote", "sender_comp_id": "OKXBridge_Q", "target_comp_id": "API-MentoMarkets_OKX_Q", "port": 10528, "password_ref": "fix/okx_live_q" },
       { "role": "trade", "sender_comp_id": "OKXBridge_T", "target_comp_id": "API-MentoMarkets_OKX_T", "port": 10529, "password_ref": "fix/okx_live_t" },
-      { "role": "quote", "dialect": "fxcubic", "sender_comp_id": "NEXUS_Q", "target_comp_id": "FXCUBIC_Q", "port": 10538, "username": "[FXCUBIC USERNAME]", "password_ref": "fix/fxcubic_q" },
-      { "role": "trade", "dialect": "fxcubic", "sender_comp_id": "NEXUS_T", "target_comp_id": "FXCUBIC_T", "port": 10539, "username": "[FXCUBIC USERNAME]", "password_ref": "fix/fxcubic_t" }
+      { "role": "quote", "sender_comp_id": "NEXUS_Q", "target_comp_id": "FXCUBIC_Q", "port": 10538, "password_ref": "fix/fxcubic_q" },
+      { "role": "trade", "sender_comp_id": "NEXUS_T", "target_comp_id": "FXCUBIC_T", "port": 10539, "password_ref": "fix/fxcubic_t" }
     ],
     "fxcubic": { "data_dictionary": "spec/FXCUBIC43.xml", "fill_exec_type": "2", "echo_link_id": true, "require_link_id": false, "hold_reports": 100000 }
   },

@@ -68,9 +68,18 @@ if the secrets use a customer-managed KMS key):
     "Effect": "Allow",
     "Action": "secretsmanager:GetSecretValue",
     "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/*"
+  }, {
+    "Effect": "Allow",
+    "Action": ["secretsmanager:PutSecretValue", "secretsmanager:CreateSecret"],
+    "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/fix/*"
   }]
 }
 ```
+
+The second statement lets the console save FIX session passwords it makes
+(Counterparties). Leave it out and passwords are changed in the vault by
+the technical person instead. The role never gets write access to OKX keys
+or to anything outside `fix/`.
 
 Notes:
 
@@ -90,7 +99,30 @@ Notes:
   the old active node, then delete the old key at OKX. FIX passwords are
   agreed with the counterparty first.
 - Dev and UAT may keep `"provider": "env"` (README "Run locally");
-  production refuses it.
+  production refuses it. With env, FXCubic passwords set in the console
+  are kept in Postgres (`console_overlays`, name `fix_passwords`), sealed
+  with the console key, and take precedence over the environment.
+
+### Counterparties page (FIX session details and passwords)
+
+The page lists every FIX session with what the counterparty types into its
+LP settings (FXCubic: the ONEZERO provider): port, their Sender and Target
+Comp IDs, FIX version, Enable SSL, and the live logon state. Nexus, as the
+LP, sets the passwords:
+
+1. an admin ticks the sessions and requests new passwords, with a reason;
+2. on approval Nexus makes each password (24 characters, no look-alike
+   letters), saves it in the vault (AWS Secrets Manager, or sealed in
+   Postgres with the env provider) and shows it once to the approver, who
+   reads it to the counterparty by phone; if the vault refuses, nothing
+   changes;
+3. the active node reloads the passwords at once and a standby at
+   takeover: the next Logon must use the new password; sessions logged on
+   stay connected.
+
+Passwords are never listed, logged or audited. CompIDs and ports stay in
+the settings file (they need a restart). The counterparty maps its own
+instruments to the Nexus symbols on its side.
 
 ## Operations console
 

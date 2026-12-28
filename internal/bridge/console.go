@@ -77,6 +77,22 @@ func (c ConsoleBackend) CancelAll(reason string) int { return c.B.Orders.CancelA
 // ReloadRisk re-reads the config file and the console's limits.
 func (c ConsoleBackend) ReloadRisk(by string) error { return c.B.ReloadRisk(by) }
 
+// ReloadPasswords implements console.Backend.
+func (c ConsoleBackend) ReloadPasswords(by string) error { return c.B.ReloadPasswords(by) }
+
+// LogonStatus implements console.Backend.
+func (c ConsoleBackend) LogonStatus() map[string]console.LinkLive {
+	out := map[string]console.LinkLive{}
+	for _, s := range c.B.Sessions() {
+		target := s.SessionID
+		if i := strings.LastIndex(target, "->"); i >= 0 {
+			target = target[i+2:]
+		}
+		out[target] = console.LinkLive{LoggedOn: s.LoggedOn, LogonRejects: s.LogonRejects}
+	}
+	return out
+}
+
 // HA returns the node's role.
 func (c ConsoleBackend) HA() console.HAStatus {
 	b := c.B

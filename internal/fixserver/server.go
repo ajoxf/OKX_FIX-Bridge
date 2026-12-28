@@ -134,3 +134,18 @@ func (s *Server) Status() []SessionStatus {
 	sort.Slice(st, func(i, j int) bool { return st[i].Role < st[j].Role })
 	return st
 }
+
+// SetPassword changes the password a session accepts at its next Logon (a
+// session logged on now stays logged on). It returns false when no session
+// has that TargetCompID.
+func (s *Server) SetPassword(targetCompID, password string) bool {
+	s.app.mu.Lock()
+	defer s.app.mu.Unlock()
+	found := false
+	for id, si := range s.app.sessions {
+		if id.TargetCompID == targetCompID {
+			si.password, found = password, true
+		}
+	}
+	return found
+}

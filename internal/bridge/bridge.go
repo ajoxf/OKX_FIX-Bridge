@@ -134,7 +134,10 @@ type Bridge struct {
 	pg       *pgstore.Projector
 	ready    atomic.Bool // FIX Logons accepted (active and fully taken over)
 	fixMu    sync.Mutex
-	fix      *fixserver.Server // nil while standby
+	// passwords are FIX session passwords re-read after a change in the
+	// console (by TargetCompID), under fixMu.
+	passwords map[string]string
+	fix       *fixserver.Server // nil while standby
 
 	cancel   context.CancelFunc
 	stopOnce sync.Once
@@ -440,6 +443,9 @@ func (b *Bridge) startFIX() error {
 	if err != nil {
 		return err
 	}
+	for target, pw := range b.passwords {
+		srv.SetPassword(target, pw)
+	}
 	if err := srv.Start(); err != nil {
 		return fmt.Errorf("start fix acceptor: %w", err)
 	}
@@ -545,6 +551,10 @@ func (b *Bridge) promote(ctx context.Context) error {
 		if err := b.ReloadRisk("takeover"); err != nil {
 			b.log.Error("reloading risk settings at takeover failed; keeping the settings this node has", "err", err)
 		}
+	}
+	// FIX passwords may have been changed in the console too.
+	if err := b.ReloadPasswords("takeover"); err != nil {
+		b.log.Error("reloading FIX passwords at takeover failed; keeping the passwords this node has", "err", err)
 	}
 	if err := b.startFIX(); err != nil {
 		return err
@@ -1280,4 +1290,40 @@ func (a routerJournal) AppendBatch(items []orders.JournalItem) (orders.JournalAc
 		return nil, err
 	}
 	return ack, nil
+}
+
+// ReloadPasswords re-reads every FIX session's password from the secret
+// store and uses it at the session's next Logon, without a restart
+// (sessions logged on now stay logged on). Nothing changes if any password
+// cannot be read.
+func (b *Bridge) ReloadPasswords(by string) error {
+	pws := map[string]string{}
+	var targets []string
+	for _, s := range b.cfg.FIX.Sessions {
+		if r, ok := b.sec.(secrets.Refresher); ok {
+			r.Forget(s.PasswordRef)
+		}
+		pw, err := b.sec.Secret(s.PasswordRef)
+		if err != nil {
+			return fmt.Errorf("%s password: %w", s.TargetCompID, err)
+		}
+		pws[s.TargetCompID] = pw
+		targets = append(targets, s.TargetCompID)
+	}
+	b.fixMu.Lock()
+	b.passwords = pws
+	if b.fix != nil {
+		for target, pw := range pws {
+			b.fix.SetPassword(target, pw)
+		}
+	}
+	b.fixMu.Unlock()
+	b.log.Warn("AUDIT FIX session passwords reloaded", "by", by, "sessions", targets)
+	if b.journal != nil {
+		// Never the passwords.
+		if _, err := b.journal.Append("audit.passwords", map[string]any{"by": by, "sessions": targets}); err != nil {
+			b.log.Error("audit journal write failed", "err", err)
+		}
+	}
+	return nil
 }
