@@ -140,6 +140,13 @@ Done:
   account kill switch), Approvals (any admin incl. self, recorded),
   Users; `-create-user` CLI; production admin port serves only health,
   metrics, pprof (DEVIATIONS #35–42).
+- Console Counterparties page (admin, approval, self allowed): FXCubic
+  username, session passwords and symbol names without editing files;
+  passwords go to AWS Secrets Manager (`PutSecretValue`/`CreateSecret` on
+  `fix/fxcubic_*`) or, with the env provider, sealed in Postgres
+  (`console.SecretOverlay`); applied live (`Bridge.ApplyCounterparties`,
+  next Logon) and at start/takeover; `fix.fxcubic.symbols` translates tag
+  55 at the FIX edge (DEVIATIONS #43–44).
 
 Still open: hot key rotation without a restart (today: update the
 secret, restart the standby, switch over); the 72 h soak on the business's server; run market data against the real
@@ -190,6 +197,9 @@ Decisions taken (change if you disagree):
   business; Nexus runs on EC2). The client is written on the standard
   library (SigV4 + IMDSv2) because the AWS SDK was not reachable from the
   build environment; HashiCorp Vault / Google are not implemented.
+- Counterparties page (agreed): FXCubic passwords typed in the console go
+  to the secrets store (AWS Secrets Manager; sealed in Postgres with the
+  env provider); admin only; approval with self-approval allowed.
 - Console choices (agreed with the business): built-in users + TOTP (no
   SSO yet), any admin may approve a change including their own
   (recorded), console reachable from the internet over HTTPS; first

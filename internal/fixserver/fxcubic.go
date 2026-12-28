@@ -100,7 +100,7 @@ func fxcubicExecReport(r orders.ExecReport, d Dialect) *quickfix.Message {
 	m.Body.SetString(tagExecID, r.ExecID)
 	m.Body.SetString(tagExecType, string(execType))
 	m.Body.SetString(tagOrdStatus, string(status))
-	m.Body.SetString(tagSymbol, r.Symbol)
+	m.Body.SetString(tagSymbol, d.FromHub(r.Symbol))
 	if r.Side != 0 {
 		m.Body.SetString(tagSide, string(r.Side))
 	}

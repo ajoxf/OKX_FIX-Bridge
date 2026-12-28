@@ -32,6 +32,24 @@ type Dialect struct {
 	Name       string // config.DialectOneZero or config.DialectFXCubic
 	FXCubic    config.FXCubicFIX
 	HeartBtInt int // seconds
+	// Symbols holds the counterparty's symbol names (FXCubic sessions).
+	Symbols *SymbolMap
+}
+
+// ToHub converts a symbol received on the session to the Hub symbol.
+func (d Dialect) ToHub(sym string) string {
+	if !d.IsFXCubic() {
+		return sym
+	}
+	return d.Symbols.ToHub(sym)
+}
+
+// FromHub converts a Hub symbol to the name sent on the session.
+func (d Dialect) FromHub(sym string) string {
+	if !d.IsFXCubic() {
+		return sym
+	}
+	return d.Symbols.FromHub(sym)
 }
 
 // resendWindow is FXCubicFIX.ResendWindow with its default.
@@ -169,8 +187,11 @@ func (a *app) FromAdmin(msg *quickfix.Message, id quickfix.SessionID) quickfix.M
 	}
 	got, _ := msg.Body.GetString(tagPassword)
 	user, _ := msg.Body.GetString(tagUsername)
-	userOK := s.username == "" || subtle.ConstantTimeCompare([]byte(user), []byte(s.username)) == 1
-	if subtle.ConstantTimeCompare([]byte(got), []byte(s.password)) != 1 || !userOK {
+	a.mu.Lock()
+	wantUser, wantPw := s.username, s.password
+	a.mu.Unlock()
+	userOK := wantUser == "" || subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) == 1
+	if subtle.ConstantTimeCompare([]byte(got), []byte(wantPw)) != 1 || !userOK {
 		a.mu.Lock()
 		if st := a.status[id]; st != nil {
 			st.LogonRejects++

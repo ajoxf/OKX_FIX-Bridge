@@ -264,7 +264,8 @@ const TABS = [
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "risk", label: "Risk & Limits", perm: "view", view: riskView, desc: "Kill switches and pre-trade limits. Limit changes apply after an admin approves them." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
-  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Requested changes to limits and exchange accounts." },
+  { id: "counterparties", label: "Counterparties", perm: "view", view: counterpartiesView, desc: "How FXCubic connects to Nexus: logon details and symbol names. Changes apply after an admin approves them." },
+  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Requested changes to limits, exchange accounts and counterparties." },
   { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
   { id: "users", label: "Users", perm: "users", view: usersView, desc: "Who can use the console, and with which role." },
 ];
@@ -817,6 +818,83 @@ function accountSwitch(a, off) {
     } })]);
 }
 
+// ---------- counterparties ----------
+
+const ROLE_NAME = { quote: "Prices", trade: "Trading" };
+
+async function counterpartiesView(main) {
+  let r;
+  try { r = await api("GET", "/api/counterparties"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
+  if (!r.configured) {
+    main.append(el("p", { class: "banner warn", text: "This Nexus has no FXCubic sessions in its settings file. Ask your technical person to add them (technical guide, Step 5)." }));
+    return;
+  }
+  const live = (s) => {
+    const st = r.status[s.target_comp_id];
+    if (!st) return pill("dim", "not listening");
+    if (st.logged_on) return pill("ok", "logged on");
+    return st.logon_rejects > 0 ? pill("bad", st.logon_rejects + " refused logons") : pill("warn", "waiting for FXCubic");
+  };
+  const give = panel("Give these details to FXCubic", el("div", null,
+    table([
+      { label: "Session", get: (s) => el("b", { text: ROLE_NAME[s.role] || s.role }) },
+      { label: "Host", get: () => el("span", { class: "muted", text: "this server's public IP address" }) },
+      { label: "Port", num: true, get: (s) => s.port },
+      { label: "FIX version", get: (s) => s.fix_version },
+      { label: "Their SenderCompID", get: (s) => el("span", { class: "mono", text: s.target_comp_id }) },
+      { label: "Their TargetCompID", get: (s) => el("span", { class: "mono", text: s.sender_comp_id }) },
+      { label: "Status", get: live },
+    ], r.sessions),
+    el("p", { class: "muted", text: "Username and passwords: as agreed with FXCubic and saved below. Agree passwords by phone, never by email." })), { wide: true });
+
+  const editable = can("counterparties");
+  const user = el("input", { value: r.username, placeholder: "the username FXCubic gave you", autocomplete: "off", disabled: !editable });
+  const pw = {};
+  for (const s of r.sessions) {
+    pw[s.target_comp_id] = el("input", { type: "password", autocomplete: "new-password", disabled: !editable || !r.can_save_passwords,
+      placeholder: r.can_save_passwords ? "leave blank to keep the current password" : "set by your technical person" });
+  }
+  const sym = {};
+  const symRows = r.symbols.map((x) => {
+    sym[x.hub] = el("input", { value: x.name, autocomplete: "off", disabled: !editable, "aria-label": "FXCubic's name for " + x.hub });
+    return x;
+  });
+  const reason = el("input", { placeholder: "why (required; recorded)", disabled: !editable });
+  const form = el("div", null,
+    field("Username", user),
+    r.sessions.map((s) => field("Password, " + (ROLE_NAME[s.role] || s.role).toLowerCase() + " session (" + s.target_comp_id + ")", pw[s.target_comp_id])),
+    el("p", { class: "muted", text: r.can_save_passwords
+      ? "Passwords are saved in " + r.vault + ". They are never shown again, here or anywhere else."
+      : "This Nexus cannot save passwords from the console; your technical person sets them." }),
+    el("h3", { class: "sub", text: "Symbol names at FXCubic" }),
+    el("p", { class: "muted", text: "Type each symbol exactly as FXCubic sends it. If it is the same as Nexus's name, leave it as it is." }),
+    table([
+      { label: "Nexus symbol", get: (x) => el("b", { text: x.hub }) },
+      { label: "FXCubic's name", get: (x) => sym[x.hub] },
+    ], symRows),
+    editable ? field("Reason", reason) : null);
+  const send = async () => {
+    const passwords = {};
+    for (const [t, i] of Object.entries(pw)) if (i.value) passwords[t] = i.value;
+    const symbols = {};
+    for (const [h, i] of Object.entries(sym)) symbols[h] = i.value.trim();
+    try {
+      const ch = await api("POST", "/api/counterparties/changes", { username: user.value.trim(), symbols, passwords, reason: reason.value, base_version: r.version });
+      for (const i of Object.values(pw)) i.value = "";
+      toast("Change #" + ch.id + " requested. An admin approves it in Approvals.");
+      showTab("changes");
+    } catch (x) { toast(x.message, true); }
+  };
+  const edit = panel("FXCubic logon details", form, {
+    w2: true,
+    actions: editable ? el("button", { class: "small primary", text: "Request change", onclick: send }) : el("span", { class: "muted", text: "an admin changes these" }),
+  });
+  const pend = panel("Pending changes", r.pending.length ? table([{ label: "#", get: (c) => c.id }, { label: "By", get: (c) => c.requested_by }, { label: "Reason", get: (c) => c.reason }],
+    r.pending, { click: () => showTab("changes") }) : el("p", { class: "muted", text: "None." }));
+  main.append(el("div", { class: "grid" }, give, edit, pend,
+    panel("After approval", el("p", { class: "muted", text: "Nexus uses the new details at once, without a restart. Sessions logged on now stay connected; FXCubic must use the new username and password the next time it logs on." }))));
+}
+
 // ---------- approvals ----------
 
 async function changesView(main) {
@@ -829,6 +907,14 @@ async function changesView(main) {
       const d = diffRisk(risk.limits, c.payload);
       if (!d.length) return el("span", { class: "muted", text: "no difference from the current limits" });
       return el("ul", { class: "diff" }, d.slice(0, 40).map((x) => el("li", null, x.what + ": ", el("span", { class: "old", text: n(x.old) }), " → ", el("span", { class: "new", text: n(x.new) }))));
+    }
+    if (c.kind === "counterparty") {
+      const p = c.payload || {};
+      const names = Object.entries(p.symbols || {}).filter(([h, v]) => v && v !== h).map(([h, v]) => h + " → " + v);
+      return el("ul", { class: "diff" },
+        el("li", null, "Username: ", el("span", { class: "new", text: n(p.username) })),
+        el("li", null, "Symbol names: ", el("span", { class: "new", text: names.length ? names.join(", ") : "same as Nexus" })),
+        el("li", null, "New password for: ", el("span", { class: "new", text: (p.new_passwords_for || []).length ? p.new_passwords_for.join(", ") : "none (kept)" })));
     }
     const a = c.payload.account || {};
     return el("span", { class: "mono", text: c.payload.action + " " + a.name + ": vault " + a.vault_ref + ", " + a.order_links + " links, " + a.max_orders_per_2s + "/2 s, CAA " + a.cancel_all_after_s + " s, floor " + a.free_margin_floor + ", enabled " + a.enabled });

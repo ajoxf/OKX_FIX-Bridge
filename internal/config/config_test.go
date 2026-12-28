@@ -201,3 +201,19 @@ func TestFXCubicValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckSymbolNames(t *testing.T) {
+	hub := map[string]bool{"BTCUSD": true, "ETHUSD": true}
+	good := map[string]string{"BTCUSD": "BTC/USD", "ETHUSD": "ETHUSD"}
+	if err := CheckSymbolNames(good, hub); err != nil {
+		t.Fatal(err)
+	}
+	for i, bad := range []map[string]string{
+		{"XAUUSD": "XAU"}, {"BTCUSD": "ETHUSD"}, {"BTCUSD": "A", "ETHUSD": "A"},
+		{"BTCUSD": "has space"}, {"BTCUSD": "abcdefghijklmnopqrstuvwxyz0123456789"},
+	} {
+		if err := CheckSymbolNames(bad, hub); err == nil {
+			t.Errorf("case %d accepted", i)
+		}
+	}
+}

@@ -37,6 +37,8 @@ type Options struct {
 	AcceptLogon func() bool
 	// MsgLog records order messages for the console's Message Log (nil: off).
 	MsgLog *msglog.Log
+	// Symbols holds FXCubic's symbol names (nil: from the config).
+	Symbols *SymbolMap
 }
 
 // New builds the acceptor. Session passwords are resolved from the secret
@@ -65,6 +67,9 @@ func New(o Options) (*Server, error) {
 		}
 	}
 
+	if o.Symbols == nil {
+		o.Symbols = NewSymbolMap(o.Config.FIX.FXCubic.Symbols)
+	}
 	sessions := map[quickfix.SessionID]*sessionInfo{}
 	for _, s := range o.Config.FIX.Sessions {
 		pw, err := o.Secrets.Secret(s.PasswordRef)
@@ -73,7 +78,7 @@ func New(o Options) (*Server, error) {
 		}
 		id := quickfix.SessionID{BeginString: o.Config.FIX.BeginStringOf(s), SenderCompID: s.SenderCompID, TargetCompID: s.TargetCompID}
 		sessions[id] = &sessionInfo{role: s.Role, password: pw, username: s.Username,
-			dialect: Dialect{Name: s.Dialect, FXCubic: o.Config.FIX.FXCubic, HeartBtInt: o.Config.FIX.HeartBtInt}}
+			dialect: Dialect{Name: s.Dialect, FXCubic: o.Config.FIX.FXCubic, HeartBtInt: o.Config.FIX.HeartBtInt, Symbols: o.Symbols}}
 	}
 	a := newApp(o.Logger, sessions, router)
 	a.msgs = o.MsgLog
@@ -133,4 +138,19 @@ func (s *Server) Status() []SessionStatus {
 	st := s.app.snapshot()
 	sort.Slice(st, func(i, j int) bool { return st[i].Role < st[j].Role })
 	return st
+}
+
+// SetLogon changes the username and password a session accepts at its next
+// Logon (a session logged on now stays logged on). It returns false when no
+// session has that TargetCompID.
+func (s *Server) SetLogon(targetCompID, username, password string) bool {
+	s.app.mu.Lock()
+	defer s.app.mu.Unlock()
+	found := false
+	for id, si := range s.app.sessions {
+		if id.TargetCompID == targetCompID {
+			si.username, si.password, found = username, password, true
+		}
+	}
+	return found
 }

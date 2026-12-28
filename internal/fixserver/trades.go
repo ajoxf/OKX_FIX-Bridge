@@ -221,6 +221,7 @@ func (h *TradeHandler) onNewOrderSingle(msg *quickfix.Message, id quickfix.Sessi
 	n.OnBehalfOf, _ = msg.Header.GetString(tagOnBehalfOfComp)
 	n.PossDup = possDup(msg)
 	if d := h.dialect(id); d.IsFXCubic() {
+		n.Symbol = d.ToHub(n.Symbol)
 		fxcubicOrder(&n, msg, d)
 	}
 	h.Orders.Submit(n)

@@ -10,6 +10,7 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,7 +135,11 @@ type Bridge struct {
 	pg       *pgstore.Projector
 	ready    atomic.Bool // FIX Logons accepted (active and fully taken over)
 	fixMu    sync.Mutex
-	fix      *fixserver.Server // nil while standby
+	// symbols holds FXCubic's symbol names; logons the FXCubic usernames
+	// and passwords set in the console (by TargetCompID), under fixMu.
+	symbols *fixserver.SymbolMap
+	logons  map[string]logon
+	fix     *fixserver.Server // nil while standby
 
 	cancel   context.CancelFunc
 	stopOnce sync.Once
@@ -366,6 +371,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 	b.HA = elector
 	router.SetFenced(true) // until this node has taken over (promote)
+	b.symbols = fixserver.NewSymbolMap(c.FIX.FXCubic.Symbols)
 	b.newFIX = func() (*fixserver.Server, error) {
 		opts := fixserver.Options{
 			Config: c, Secrets: o.Secrets, Logger: o.Logger,
@@ -374,6 +380,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			MemoryStore: o.MemoryStore, NullLog: o.NullLog,
 			AcceptLogon: b.ready.Load,
 			MsgLog:      o.MsgLog,
+			Symbols:     b.symbols,
 		}
 		if b.fixStore != nil {
 			opts.Store = b.fixStore
@@ -439,6 +446,9 @@ func (b *Bridge) startFIX() error {
 	srv, err := b.newFIX()
 	if err != nil {
 		return err
+	}
+	for target, l := range b.logons {
+		srv.SetLogon(target, l.username, l.password)
 	}
 	if err := srv.Start(); err != nil {
 		return fmt.Errorf("start fix acceptor: %w", err)
@@ -544,6 +554,12 @@ func (b *Bridge) promote(ctx context.Context) error {
 	if b.cfgHook != nil && b.cfgPath != "" {
 		if err := b.ReloadRisk("takeover"); err != nil {
 			b.log.Error("reloading risk settings at takeover failed; keeping the settings this node has", "err", err)
+		}
+	}
+	// FXCubic logon details may have been changed in the console too.
+	if b.cfgHook != nil && b.cfgPath != "" {
+		if err := b.ApplyCounterparties("takeover"); err != nil {
+			b.log.Error("reloading FXCubic logon details at takeover failed; keeping the details this node has", "err", err)
 		}
 	}
 	if err := b.startFIX(); err != nil {
@@ -1280,4 +1296,63 @@ func (a routerJournal) AppendBatch(items []orders.JournalItem) (orders.JournalAc
 		return nil, err
 	}
 	return ack, nil
+}
+
+// logon is the username and password an FXCubic session accepts.
+type logon struct{ username, password string }
+
+// ApplyCounterparties re-reads the FXCubic logon details (username, the
+// passwords from the secret store) and symbol names from the config file
+// plus the console's settings, and applies them without a restart: new
+// Logons must use the new details; sessions logged on now stay logged on.
+func (b *Bridge) ApplyCounterparties(by string) error {
+	if b.cfgPath == "" {
+		return errors.New("no config file to reload")
+	}
+	nc, err := config.Load(b.cfgPath)
+	if err != nil {
+		return err
+	}
+	if b.cfgHook != nil {
+		if err := b.cfgHook(nc); err != nil {
+			return fmt.Errorf("console settings: %w", err)
+		}
+	}
+	logons := map[string]logon{}
+	for _, s := range nc.FIX.Sessions {
+		if s.Dialect != config.DialectFXCubic {
+			continue
+		}
+		if r, ok := b.sec.(secrets.Refresher); ok {
+			r.Forget(s.PasswordRef)
+		}
+		pw, err := b.sec.Secret(s.PasswordRef)
+		if err != nil {
+			return fmt.Errorf("%s password: %w", s.TargetCompID, err)
+		}
+		logons[s.TargetCompID] = logon{username: s.Username, password: pw}
+	}
+	b.symbols.Set(nc.FIX.FXCubic.Symbols)
+	b.fixMu.Lock()
+	b.logons = logons
+	if b.fix != nil {
+		for target, l := range logons {
+			b.fix.SetLogon(target, l.username, l.password)
+		}
+	}
+	b.fixMu.Unlock()
+	targets := make([]string, 0, len(logons))
+	for t := range logons {
+		targets = append(targets, t)
+	}
+	sort.Strings(targets)
+	b.log.Warn("AUDIT FXCubic logon details and symbol names reloaded", "by", by, "sessions", targets, "symbols", nc.FIX.FXCubic.Symbols)
+	if b.journal != nil {
+		// Never the passwords.
+		if _, err := b.journal.Append("audit.counterparties", map[string]any{"by": by, "sessions": targets,
+			"symbols": nc.FIX.FXCubic.Symbols}); err != nil {
+			b.log.Error("audit journal write failed", "err", err)
+		}
+	}
+	return nil
 }

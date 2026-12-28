@@ -335,3 +335,102 @@ func imdsDo(c *http.Client, req *http.Request) (string, error) {
 	}
 	return string(b), nil
 }
+
+// Forget implements Refresher.
+func (s *AWSStore) Forget(ref string) {
+	s.mu.Lock()
+	delete(s.cache, ref)
+	s.mu.Unlock()
+}
+
+// PutSecret implements Writer: it stores value as the secret's text
+// (PutSecretValue, or CreateSecret when the secret does not exist yet).
+// Errors never contain the value.
+func (s *AWSStore) PutSecret(ctx context.Context, ref, value string) error {
+	if value == "" {
+		return errors.New("aws secrets: empty value")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := s.cfg.Prefix + ref
+	put := func(target string, body map[string]string) (string, error) {
+		var err error
+		var typ string
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return "", fmt.Errorf("aws secrets: %s: %w", name, ctx.Err())
+				case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+				}
+			}
+			var retry bool
+			typ, retry, err = s.write(ctx, target, name, body)
+			if err == nil || !retry {
+				return typ, err
+			}
+		}
+		return typ, err
+	}
+	typ, err := put("secretsmanager.PutSecretValue", map[string]string{"SecretId": name, "SecretString": value})
+	if typ == "ResourceNotFoundException" {
+		_, err = put("secretsmanager.CreateSecret", map[string]string{"Name": name, "SecretString": value,
+			"Description": "Nexus FIX Bridge: FIX session password (set in the console)"})
+	}
+	if err != nil {
+		return err
+	}
+	s.cache[ref] = value
+	return nil
+}
+
+// write makes one Secrets Manager call that changes a secret. It returns
+// the AWS error type, if any, and whether a retry may succeed. Caller holds
+// s.mu.
+func (s *AWSStore) write(ctx context.Context, target, name string, payload map[string]string) (typ string, retry bool, err error) {
+	cr, err := s.credentials(ctx)
+	if err != nil {
+		return "", true, err
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return "", false, fmt.Errorf("aws secrets: %s: bad request", name)
+	}
+	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	req.Header.Set("X-Amz-Target", target)
+	signV4(req, body, cr, s.cfg.Region, "secretsmanager", s.cfg.Now())
+	resp, err := s.cfg.HTTP.Do(req)
+	if err != nil {
+		return "", true, fmt.Errorf("aws secrets: %s: %s failed: %w", name, target, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusOK {
+		return "", false, nil
+	}
+	var e awsError
+	_ = json.Unmarshal(data, &e)
+	typ = e.Type
+	if i := strings.LastIndexByte(typ, '#'); i >= 0 {
+		typ = typ[i+1:]
+	}
+	msg := e.Message
+	if msg == "" {
+		msg = e.Msg
+	}
+	switch {
+	case typ == "ResourceNotFoundException":
+		return typ, false, fmt.Errorf("%w: aws secret %s", ErrNotFound, name)
+	case typ == "AccessDeniedException":
+		return typ, false, fmt.Errorf("aws secrets: access denied to %s: the instance role needs secretsmanager:PutSecretValue and secretsmanager:CreateSecret on it (docs/OPERATIONS.md)", name)
+	case typ == "ExpiredTokenException" || typ == "UnrecognizedClientException" || typ == "InvalidSignatureException":
+		s.creds = awsCreds{}
+		return typ, true, fmt.Errorf("aws secrets: %s: %s", name, typ)
+	case typ == "ThrottlingException" || resp.StatusCode >= 500:
+		return typ, true, fmt.Errorf("aws secrets: %s: %s %s", name, resp.Status, typ)
+	default:
+		// msg is AWS's text about the request, never the value.
+		return typ, false, fmt.Errorf("aws secrets: %s: %s %s: %s", name, resp.Status, typ, msg)
+	}
+}

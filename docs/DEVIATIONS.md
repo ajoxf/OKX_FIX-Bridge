@@ -49,6 +49,9 @@ during conformance.
 | 41 | Admin port in production | Only `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`; every action goes through the console (login, role, audit) | No unauthenticated actions in production | Internal |
 | 42 | Message Log | The last `console.message_log_size` FIX and OKX order messages per node, in memory; market data and heartbeats are not kept; passwords and OKX keys masked | Live view for dealers; FIX logs and the journal remain the records | Internal |
 
+| 43 | FIX passwords set in the console (brief: from env / secret store only) | An admin may set FXCubic's session passwords in the console, after approval. With AWS Secrets Manager they are written to the vault (`PutSecretValue` / `CreateSecret`, limited to `fix/fxcubic_*`); with the env provider (dev, UAT, live test) they are sealed with the console key in Postgres and take precedence over the environment. Never shown again; OKX keys are still never entered in the console | A non-technical dealer can connect FXCubic without editing files | Agreed with the business |
+| 44 | Counterparty symbol names | FXCubic may use its own names for Nexus symbols (`fix.fxcubic.symbols`); tag 55 is translated at the FIX edge both ways | FXCubic's symbol may differ from the Hub's | Internal |
+
 ## FXCubic dialect (FXCubic FIX API v1.2.2)
 
 Behaviour on sessions with `dialect: "fxcubic"`, where it differs from the

@@ -41,9 +41,20 @@ type QuoteHandler struct {
 	Engine *marketdata.Engine
 	Log    *slog.Logger
 
-	roleOf func(quickfix.SessionID) string
+	roleOf    func(quickfix.SessionID) string
+	dialectOf func(quickfix.SessionID) Dialect
 
 	sessions sessionIndex
+}
+
+// SetDialectLookup implements DialectAware.
+func (h *QuoteHandler) SetDialectLookup(f func(quickfix.SessionID) Dialect) { h.dialectOf = f }
+
+func (h *QuoteHandler) dialect(id quickfix.SessionID) Dialect {
+	if h.dialectOf == nil {
+		return Dialect{}
+	}
+	return h.dialectOf(id)
 }
 
 // sessionIndex maps SessionID.String() back to a SessionID for sending.
@@ -110,7 +121,7 @@ func (h *QuoteHandler) onMarketDataRequest(msg *quickfix.Message, id quickfix.Se
 		if err != nil {
 			return err
 		}
-		sub := marketdata.Subscription{Session: id.String(), MDReqID: reqID, HubSymbol: sym, Depth: depth}
+		sub := marketdata.Subscription{Session: id.String(), MDReqID: reqID, HubSymbol: h.dialect(id).ToHub(sym), Depth: depth}
 		if subType == "0" {
 			// Snapshot only: subscribe, the engine sends the current book at
 			// once, then drop the subscription.
@@ -158,7 +169,7 @@ func (h *QuoteHandler) Publish(sub marketdata.Subscription, snap marketdata.Snap
 	m := quickfix.NewMessage()
 	m.Header.SetString(tagMsgType, "W")
 	m.Body.SetString(tagMDReqID, sub.MDReqID)
-	m.Body.SetString(tagSymbol, snap.HubSymbol)
+	m.Body.SetString(tagSymbol, h.dialect(id).FromHub(snap.HubSymbol))
 	g := quickfix.NewRepeatingGroup(tagNoMDEntries, quickfix.GroupTemplate{
 		quickfix.GroupElement(tagMDEntryType), quickfix.GroupElement(tagMDEntryPx),
 		quickfix.GroupElement(tagMDEntrySize), quickfix.GroupElement(tagMDEntryPositionNo),

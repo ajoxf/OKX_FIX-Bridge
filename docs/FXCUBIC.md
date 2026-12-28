@@ -50,6 +50,14 @@ Config (`configs/bridge.fxcubic.example.json`):
 "fxcubic": { "data_dictionary": "spec/FXCUBIC43.xml", "fill_exec_type": "2", "echo_link_id": true, "require_link_id": false, "hold_reports": 100000 }
 ```
 
+Username, passwords and FXCubic's symbol names can be set in the console
+(Counterparties, admin, applied after approval without a restart;
+[`OPERATIONS.md`](OPERATIONS.md#counterparties-page-fxcubic-logon-details)).
+`fix.fxcubic.symbols` maps a Hub symbol to FXCubic's name when they
+differ, e.g. `{"BTCUSD": "BTC/USD"}`: tag 55 is translated on every
+message to and from the FXCubic sessions; oneZero sessions keep the Hub
+symbol.
+
 ## Prices
 
 | FXCubic sends | Nexus does |

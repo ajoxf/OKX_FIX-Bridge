@@ -68,9 +68,18 @@ if the secrets use a customer-managed KMS key):
     "Effect": "Allow",
     "Action": "secretsmanager:GetSecretValue",
     "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/*"
+  }, {
+    "Effect": "Allow",
+    "Action": ["secretsmanager:PutSecretValue", "secretsmanager:CreateSecret"],
+    "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/fix/fxcubic_*"
   }]
 }
 ```
+
+The second statement lets an admin set FXCubic's passwords in the console
+(Counterparties). Leave it out and the console asks the technical person
+to set them in the vault instead. The role never gets write access to OKX
+keys or to anything outside `fix/fxcubic_*`.
 
 Notes:
 
@@ -90,7 +99,26 @@ Notes:
   the old active node, then delete the old key at OKX. FIX passwords are
   agreed with the counterparty first.
 - Dev and UAT may keep `"provider": "env"` (README "Run locally");
-  production refuses it.
+  production refuses it. With env, FXCubic passwords set in the console
+  are kept in Postgres (`console_overlays`, name `fix_passwords`), sealed
+  with the console key, and take precedence over the environment.
+
+### Counterparties page (FXCubic logon details)
+
+An admin enters FXCubic's username, the two session passwords and
+FXCubic's name for each symbol, with a reason. The change waits in
+Approvals; on approval:
+
+1. new passwords are written to the vault (AWS Secrets Manager, or sealed
+   in Postgres with the env provider); if that fails nothing changes;
+2. the username and symbol names are saved as the `counterparties`
+   overlay (shared by the nodes, applied at start and at every takeover);
+3. the active node uses them at once: the next FXCubic Logon must carry
+   the new username and password; sessions logged on stay connected.
+
+Passwords are never shown again: the change list shows only which
+sessions got a new one, and the audit log records the same. CompIDs and
+ports stay in the settings file (they need a restart).
 
 ## Operations console
 

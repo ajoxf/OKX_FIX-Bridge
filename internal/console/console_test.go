@@ -39,6 +39,9 @@ type fakeBackend struct {
 	start   AccountsOverlay
 	applied *config.Config
 	demoted bool
+	// counterparties
+	cpApplied []string
+	cpErr     error
 }
 
 func (b *fakeBackend) Monitor() any { return map[string]string{"status": "fine"} }
@@ -86,6 +89,15 @@ func (b *fakeBackend) Demote(force bool) error {
 	return nil
 }
 func (b *fakeBackend) Promote() error { return nil }
+func (b *fakeBackend) ApplyCounterparties(by string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cpApplied = append(b.cpApplied, by)
+	return b.cpErr
+}
+func (b *fakeBackend) LogonStatus() map[string]LinkLive {
+	return map[string]LinkLive{"FXCUBIC_Q": {LoggedOn: true}}
+}
 
 type env struct {
 	t     *testing.T
@@ -99,6 +111,11 @@ type env struct {
 
 func newEnv(t *testing.T, nets ...string) *env {
 	t.Helper()
+	return newEnvOpts(t, nil, nets...)
+}
+
+func newEnvOpts(t *testing.T, opt func(*Options), nets ...string) *env {
+	t.Helper()
 	clock := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	e := &env{t: t, st: NewMemStore(), clock: &clock}
 	e.be = &fakeBackend{st: e.st}
@@ -110,8 +127,12 @@ func newEnv(t *testing.T, nets ...string) *env {
 	}
 	ml := msglog.New(100)
 	ml.RecordFIX("in", "FIX.4.4:A->B", "8=FIX.4.4\x0135=D\x0111=CL1\x01")
-	con, err := New(Options{Store: e.st, Sealer: seal, Backend: e.be, MsgLog: ml, Node: "n1", ConfigPath: examplePath, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		AllowedNets: allowed, Now: e.now})
+	o := Options{Store: e.st, Sealer: seal, Backend: e.be, MsgLog: ml, Node: "n1", ConfigPath: examplePath, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		AllowedNets: allowed, Now: e.now}
+	if opt != nil {
+		opt(&o)
+	}
+	con, err := New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
