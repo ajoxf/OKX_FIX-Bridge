@@ -71,15 +71,15 @@ if the secrets use a customer-managed KMS key):
   }, {
     "Effect": "Allow",
     "Action": ["secretsmanager:PutSecretValue", "secretsmanager:CreateSecret"],
-    "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/fix/fxcubic_*"
+    "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:nexus/prod/fix/*"
   }]
 }
 ```
 
-The second statement lets an admin set FXCubic's passwords in the console
-(Counterparties). Leave it out and the console asks the technical person
-to set them in the vault instead. The role never gets write access to OKX
-keys or to anything outside `fix/fxcubic_*`.
+The second statement lets the console save FIX session passwords it makes
+(Counterparties). Leave it out and passwords are changed in the vault by
+the technical person instead. The role never gets write access to OKX keys
+or to anything outside `fix/`.
 
 Notes:
 
@@ -103,22 +103,26 @@ Notes:
   are kept in Postgres (`console_overlays`, name `fix_passwords`), sealed
   with the console key, and take precedence over the environment.
 
-### Counterparties page (FXCubic logon details)
+### Counterparties page (FIX session details and passwords)
 
-An admin enters FXCubic's username, the two session passwords and
-FXCubic's name for each symbol, with a reason. The change waits in
-Approvals; on approval:
+The page lists every FIX session with what the counterparty types into its
+LP settings (FXCubic: the ONEZERO provider): port, their Sender and Target
+Comp IDs, FIX version, Enable SSL, and the live logon state. Nexus, as the
+LP, sets the passwords:
 
-1. new passwords are written to the vault (AWS Secrets Manager, or sealed
-   in Postgres with the env provider); if that fails nothing changes;
-2. the username and symbol names are saved as the `counterparties`
-   overlay (shared by the nodes, applied at start and at every takeover);
-3. the active node uses them at once: the next FXCubic Logon must carry
-   the new username and password; sessions logged on stay connected.
+1. an admin ticks the sessions and requests new passwords, with a reason;
+2. on approval Nexus makes each password (24 characters, no look-alike
+   letters), saves it in the vault (AWS Secrets Manager, or sealed in
+   Postgres with the env provider) and shows it once to the approver, who
+   reads it to the counterparty by phone; if the vault refuses, nothing
+   changes;
+3. the active node reloads the passwords at once and a standby at
+   takeover: the next Logon must use the new password; sessions logged on
+   stay connected.
 
-Passwords are never shown again: the change list shows only which
-sessions got a new one, and the audit log records the same. CompIDs and
-ports stay in the settings file (they need a restart).
+Passwords are never listed, logged or audited. CompIDs and ports stay in
+the settings file (they need a restart). The counterparty maps its own
+instruments to the Nexus symbols on its side.
 
 ## Operations console
 

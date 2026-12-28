@@ -1,10 +1,8 @@
 package bridge
 
 import (
-	"encoding/json"
 	"io"
 	"net"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +15,6 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/journal/jstest"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okxfake"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
-	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
 // FXCubic dialect, end to end: the FXCubic FIX API conformance test
@@ -480,76 +477,5 @@ func TestFXCubicFailover(t *testing.T) {
 			mustFill(t, f.order(t, hubsim.Order{ClOrdID: "after", Symbol: "XAUUSD", Side: "2", OrdType: "2", Qty: "1", Price: "2600.00"}), "1")
 			return
 		}
-	}
-}
-
-// Logon details and symbol names changed in the console apply without a
-// restart: the connected sessions keep trading, now under FXCubic's names,
-// and the next Logon must use the new username and password.
-func TestFXCubicCounterpartyChangeLive(t *testing.T) {
-	f := setupFXCubic(t, nil)
-	path := t.TempDir() + "/bridge.json"
-	raw, err := json.Marshal(f.cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := config.Load(path); err != nil {
-		t.Fatalf("config round trip: %v", err)
-	}
-	f.br.cfgPath = path
-	f.br.cfgHook = func(c *config.Config) error {
-		for i := range c.FIX.Sessions {
-			if c.FIX.Sessions[i].Dialect == config.DialectFXCubic {
-				c.FIX.Sessions[i].Username = "mento-lp"
-			}
-		}
-		c.FIX.FXCubic.Symbols = map[string]string{"XAUUSD": "XAU/USD"}
-		return c.Validate()
-	}
-	f.br.sec = secrets.EnvStore{Lookup: func(k string) (string, bool) {
-		if k == secrets.EnvName("fix/fxcubic_t") {
-			return "ft-new", true
-		}
-		return testSecrets.Lookup(k)
-	}}
-	if err := f.br.ApplyCounterparties("test"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Connected sessions keep going, with FXCubic's names both ways; the
-	// oneZero Hub keeps the Hub symbol.
-	f.subscribe(t, "md", "XAU/USD")
-	x := f.order(t, hubsim.Order{ClOrdID: "n1", Symbol: "XAU/USD", Side: "1", OrdType: "2", Qty: "1", Price: "2600.10"})
-	mustFill(t, x, "1")
-	if x.Symbol != "XAU/USD" {
-		t.Fatalf("report symbol %q", x.Symbol)
-	}
-	if o := f.fake.Orders(); len(o) != 1 {
-		t.Fatalf("OKX orders: %+v", o)
-	}
-
-	// The next Logon needs the new details.
-	_, tr := fxcSessions(f.cfg)
-	f.fxc.Stop()
-	logon := func(user, pw string) error {
-		c, err := hubsim.Start(quiet(), 2, "", []hubsim.Session{{Name: "trade", SenderCompID: tr.TargetCompID, TargetCompID: tr.SenderCompID,
-			Host: "127.0.0.1", Port: tr.Port, Password: pw, Username: user, BeginString: "FIX.4.3", DataDictionary: "../../spec/FXCUBIC43.xml"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Stop()
-		return c.WaitLogon(3*time.Second, "trade")
-	}
-	if err := logon("fxcubic", "ft"); err == nil {
-		t.Fatal("old username and password still accepted")
-	}
-	if err := logon("mento-lp", "ft"); err == nil {
-		t.Fatal("old password still accepted")
-	}
-	if err := logon("mento-lp", "ft-new"); err != nil {
-		t.Fatalf("new details refused: %v", err)
 	}
 }

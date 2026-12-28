@@ -77,8 +77,8 @@ func (c ConsoleBackend) CancelAll(reason string) int { return c.B.Orders.CancelA
 // ReloadRisk re-reads the config file and the console's limits.
 func (c ConsoleBackend) ReloadRisk(by string) error { return c.B.ReloadRisk(by) }
 
-// ApplyCounterparties implements console.Backend.
-func (c ConsoleBackend) ApplyCounterparties(by string) error { return c.B.ApplyCounterparties(by) }
+// ReloadPasswords implements console.Backend.
+func (c ConsoleBackend) ReloadPasswords(by string) error { return c.B.ReloadPasswords(by) }
 
 // LogonStatus implements console.Backend.
 func (c ConsoleBackend) LogonStatus() map[string]console.LinkLive {

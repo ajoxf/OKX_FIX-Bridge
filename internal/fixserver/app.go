@@ -32,24 +32,6 @@ type Dialect struct {
 	Name       string // config.DialectOneZero or config.DialectFXCubic
 	FXCubic    config.FXCubicFIX
 	HeartBtInt int // seconds
-	// Symbols holds the counterparty's symbol names (FXCubic sessions).
-	Symbols *SymbolMap
-}
-
-// ToHub converts a symbol received on the session to the Hub symbol.
-func (d Dialect) ToHub(sym string) string {
-	if !d.IsFXCubic() {
-		return sym
-	}
-	return d.Symbols.ToHub(sym)
-}
-
-// FromHub converts a Hub symbol to the name sent on the session.
-func (d Dialect) FromHub(sym string) string {
-	if !d.IsFXCubic() {
-		return sym
-	}
-	return d.Symbols.FromHub(sym)
 }
 
 // resendWindow is FXCubicFIX.ResendWindow with its default.

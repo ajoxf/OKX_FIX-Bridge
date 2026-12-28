@@ -10,8 +10,8 @@ short version:
 cd deploy/livetest
 cp live.env.example live.env && chmod 600 live.env   # fill in every CHANGE
 mkdir -p tls && cp /path/console.crt /path/console.key tls/
-# edit bridge.json if needed: CompIDs, caps (FXCubic's username, passwords
-# and symbol names can instead be set later in the console: Counterparties)
+# edit bridge.json if needed: CompIDs, caps (FXCubic's passwords can be
+# made later in the console: Counterparties)
 docker compose up --build -d
 docker compose exec bridge nexus-fix-bridge -config /etc/nexus/bridge.json -create-user <name> -role admin
 docker compose exec bridge live-check -symbol BTCUSD -qty 0.0001        # no-fill checks

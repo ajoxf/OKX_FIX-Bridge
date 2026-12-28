@@ -11,8 +11,7 @@ const (
 	PermExchanges   = "exchanges"    // test, add and edit OKX accounts; enable an account
 	PermUsers       = "users"        // manage users
 	PermHA          = "ha"           // switch the active node
-	// PermCounterparties: request changes to FXCubic logon details and
-	// symbol names.
+	// PermCounterparties: request new FIX session passwords.
 	PermCounterparties = "counterparties"
 )
 

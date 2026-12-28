@@ -89,7 +89,7 @@ func (b *fakeBackend) Demote(force bool) error {
 	return nil
 }
 func (b *fakeBackend) Promote() error { return nil }
-func (b *fakeBackend) ApplyCounterparties(by string) error {
+func (b *fakeBackend) ReloadPasswords(by string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cpApplied = append(b.cpApplied, by)

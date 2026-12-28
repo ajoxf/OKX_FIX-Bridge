@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -148,10 +147,6 @@ type FXCubicFIX struct {
 	// next Logon, flagged PossResend (97=Y), for FXCubic to dedupe by
 	// ExecID. Default 2 x heartbeat + 5 s; "-1s" turns it off.
 	ResendWindow Duration `json:"resend_window"`
-	// Symbols maps a Hub symbol to FXCubic's name for it, when the two
-	// differ (e.g. "BTCUSD": "BTC/USD"). Unlisted symbols use the Hub name.
-	// Editable in the console (Counterparties).
-	Symbols map[string]string `json:"symbols,omitempty"`
 }
 
 // Session dialects.
@@ -592,6 +587,7 @@ func (c *Config) Validate() error {
 	roles := map[string]int{}
 	ports := map[int]bool{}
 	dialectRoles := map[string]bool{}
+	targets := map[string]bool{}
 	for i, s := range c.FIX.Sessions {
 		switch s.Role {
 		case RoleQuote, RoleTrade, RoleDropCopy:
@@ -623,9 +619,17 @@ func (c *Config) Validate() error {
 		default:
 			add("fix.sessions[%d].dialect must be onezero or fxcubic, got %q", i, s.Dialect)
 		}
+		// Each counterparty is told apart by its CompID.
+		if targets[s.TargetCompID] {
+			add("fix.sessions[%d].target_comp_id %q is used by another session", i, s.TargetCompID)
+		}
+		targets[s.TargetCompID] = true
+		// Several counterparties may use the oneZero format (the Hub, and
+		// FXCubic's ONEZERO provider), each on its own sessions; the FXCubic
+		// FIX API format has one pair.
 		pair := s.Dialect + "|" + s.Role
-		if dialectRoles[pair] {
-			add("fix.sessions[%d]: only one %s session per dialect", i, s.Role)
+		if s.Dialect == DialectFXCubic && dialectRoles[pair] {
+			add("fix.sessions[%d]: only one %s session in the fxcubic dialect", i, s.Role)
 		}
 		dialectRoles[pair] = true
 	}
@@ -742,9 +746,6 @@ func (c *Config) Validate() error {
 			add("live_test.symbols: %q is not a configured instrument", sym)
 		}
 	}
-	if err := CheckSymbolNames(c.FIX.FXCubic.Symbols, symbols); err != nil {
-		add("fix.fxcubic.symbols: %v", err)
-	}
 	if p := c.Orders.ClOrdIDPrefix; len(p) != 2 || !isAlnum(p) || !(p[0] >= 'A' && p[0] <= 'Z' || p[0] >= 'a' && p[0] <= 'z') {
 		add("orders.clordid_prefix must be 2 alphanumeric characters starting with a letter")
 	}
@@ -773,47 +774,6 @@ func (c *Config) Session(role string) (FIXSession, bool) {
 func isAlnum(s string) bool {
 	for _, r := range s {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
-			return false
-		}
-	}
-	return true
-}
-
-// CheckSymbolNames checks a Hub symbol -> counterparty name map: every key a
-// configured Hub symbol, every name 1-32 characters of letters, digits and
-// . _ / -, no name used twice, and no name that is a different Hub symbol.
-func CheckSymbolNames(names map[string]string, hub map[string]bool) error {
-	used := map[string]string{}
-	keys := make([]string, 0, len(names))
-	for k := range names {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, h := range keys {
-		n := names[h]
-		if !hub[h] {
-			return fmt.Errorf("%q is not a configured instrument", h)
-		}
-		if !validSymbolName(n) {
-			return fmt.Errorf("name %q for %s: use 1 to 32 letters, digits or . _ / -", n, h)
-		}
-		if o, ok := used[n]; ok {
-			return fmt.Errorf("name %q is given to both %s and %s", n, o, h)
-		}
-		if hub[n] && n != h {
-			return fmt.Errorf("name %q for %s is another instrument's symbol", n, h)
-		}
-		used[n] = h
-	}
-	return nil
-}
-
-func validSymbolName(s string) bool {
-	if len(s) < 1 || len(s) > 32 {
-		return false
-	}
-	for _, r := range s {
-		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '/' || r == '-') {
 			return false
 		}
 	}

@@ -43,9 +43,9 @@ type Backend interface {
 	HA() HAStatus
 	Demote(force bool) error
 	Promote() error
-	// ApplyCounterparties re-reads the FXCubic logon details and symbol
-	// names (file + console settings + secret store) and uses them.
-	ApplyCounterparties(by string) error
+	// ReloadPasswords re-reads the FIX session passwords from the secret
+	// store and uses them at each session's next Logon.
+	ReloadPasswords(by string) error
 	// LogonStatus is each FIX session's state, by TargetCompID.
 	LogonStatus() map[string]LinkLive
 }
@@ -116,8 +116,8 @@ type Options struct {
 	// Env is shown on every page, the login page included, so no one
 	// mistakes live for demo.
 	Env EnvInfo
-	// SecretWriter saves counterparty FIX passwords set in the console
-	// (nil: passwords cannot be set here). VaultName says where, for the page.
+	// SecretWriter saves FIX session passwords made in the console (nil:
+	// passwords cannot be changed here). VaultName says where, for the page.
 	SecretWriter secrets.Writer
 	VaultName    string
 }
@@ -191,15 +191,6 @@ func ApplyConsoleSettings(st Store, start AccountsOverlay, cfg *config.Config, l
 	if skipped := ApplyRisk(cfg, ov); len(skipped) > 0 && log != nil {
 		log.Warn("console risk settings for unknown entries skipped", "entries", skipped)
 	}
-	co, err := st.Overlay(ctx, OverlayCounterparties)
-	if err != nil {
-		return fmt.Errorf("read counterparty settings: %w", err)
-	}
-	cov, err := decodeOverlay[CounterpartyOverlay](co)
-	if err != nil {
-		return fmt.Errorf("counterparty settings: %w", err)
-	}
-	ApplyCounterparties(cfg, cov)
 	return cfg.Validate()
 }
 
@@ -342,7 +333,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exchanges/changes", c.authed(PermExchanges, false, c.exchangeRequest))
 
 	mux.HandleFunc("GET /api/counterparties", c.authed(PermView, false, c.counterparties))
-	mux.HandleFunc("POST /api/counterparties/changes", c.authed(PermCounterparties, false, c.counterpartyRequest))
+	mux.HandleFunc("POST /api/counterparties/passwords", c.authed(PermCounterparties, false, c.passwordRequest))
 
 	mux.HandleFunc("GET /api/ha", c.authed(PermView, false, func(w http.ResponseWriter, _ *http.Request, _ *caller) {
 		writeJSON(w, 200, c.o.Backend.HA())
@@ -877,9 +868,6 @@ func (c *Console) changesList(w http.ResponseWriter, r *http.Request, _ *caller)
 		fail(w, 500, err.Error())
 		return
 	}
-	for i := range cs {
-		cs[i] = publicChange(cs[i])
-	}
 	writeJSON(w, 200, nonNil(cs))
 }
 
@@ -923,14 +911,15 @@ func (c *Console) approve(w http.ResponseWriter, r *http.Request, who *caller) {
 	self := ch.RequestedBy == who.user.Username
 	target := fmt.Sprintf("#%d %s %s", ch.ID, ch.Kind, ch.Target)
 	var result string
+	var passwords map[string]string
 	var err error
 	switch ch.Kind {
 	case "risk":
 		result, err = c.applyRisk(r.Context(), ch, who.user.Username)
 	case "account":
 		result, err = c.applyAccount(r.Context(), ch, who.user.Username)
-	case "counterparty":
-		result, err = c.applyCounterparty(r.Context(), ch, who.user.Username)
+	case "password":
+		result, passwords, err = c.applyPasswords(r.Context(), ch, who.user.Username)
 	default:
 		err = fmt.Errorf("unknown change kind %q", ch.Kind)
 	}
@@ -951,7 +940,12 @@ func (c *Console) approve(w http.ResponseWriter, r *http.Request, who *caller) {
 	}
 	details["result"] = result
 	c.audit(r, who, "", "", "change.approve", target, "ok", details)
-	writeJSON(w, 200, map[string]string{"status": ChangeApplied, "result": result})
+	out := map[string]any{"status": ChangeApplied, "result": result}
+	if passwords != nil {
+		// Shown once, to the approver, who gives them to the counterparty.
+		out["passwords"] = passwords
+	}
+	writeJSON(w, 200, out)
 }
 
 func (c *Console) applyRisk(ctx context.Context, ch Change, by string) (string, error) {
