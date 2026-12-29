@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -276,4 +277,38 @@ func (c *Console) applyMarket(ctx context.Context, ch Change, by string) (string
 			l.MaxOrderQty, l.MaxNetPosition, l.PriceCollarPct), nil
 	}
 	return req.Symbol + ": trading off now, prices only", nil
+}
+
+// symbolsCSV lists every market with OKX's rules and the trading limits.
+func (c *Console) symbolsCSV(w http.ResponseWriter, r *http.Request, _ *caller) {
+	cfg, err := c.effectiveConfig(r.Context())
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	syms := c.o.Backend.Symbols()
+	sort.Slice(syms, func(i, j int) bool { return syms[i].Config.HubSymbol < syms[j].Config.HubSymbol })
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="nexus-symbols.csv"`)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"symbol", "type", "quote", "quantity_unit", "contract_value", "min_order", "step", "price_tick", "okx_state",
+		"trading", "max_order_qty", "max_net_position", "price_collar_pct", "max_order_value", "account"})
+	for _, s := range syms {
+		o := s.OKX
+		if o == nil {
+			o = &OKXInstrument{}
+		}
+		parts := strings.Split(s.Config.HubSymbol, "-")
+		quote, unit := "", parts[0]
+		if len(parts) > 1 {
+			quote = parts[1]
+		}
+		if o.CtValCcy != "" {
+			unit = o.CtValCcy
+		}
+		l := limitsOf(cfg, s.Config.HubSymbol)
+		_ = cw.Write([]string{s.Config.HubSymbol, o.InstType, quote, unit, o.CtVal, o.MinBase, o.StepBase, o.TickSz, o.State,
+			fmt.Sprint(l.Trading), l.MaxOrderQty.String(), l.MaxNetPosition.String(), l.PriceCollarPct.String(), l.MaxOrderNotional.String(), s.Config.Account})
+	}
+	cw.Flush()
 }

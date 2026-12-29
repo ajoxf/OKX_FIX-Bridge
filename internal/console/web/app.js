@@ -1044,47 +1044,82 @@ function accountSwitch(a, off) {
 
 // ---------- symbols ----------
 
-const SYM = { q: "", type: "", trading: false };
+const SYM = { q: "", type: "", quote: "", trading: false, state: "", page: 0, size: 100 };
+const TYPE_WORD = { SPOT: "Spot", SWAP: "Perpetual swaps", FUTURES: "Dated futures" };
 
 async function symbolsView(main) {
   let r;
   try { r = await api("GET", "/api/symbols"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
   const admin = can("approve");
   const all = r.symbols;
+  const typeOf = (x) => (x.okx ? x.okx.inst_type : "");
+  const quoteOf = (x) => x.symbol.split("-")[1] || "";
   const unit = (x) => (x.okx && x.okx.ct_val_ccy) || x.symbol.split("-")[0];
   const on = all.filter((x) => x.limits.trading).length;
   const q = el("input", { class: "grow", type: "search", placeholder: "Search, e.g. BTC, XAU, ETH-USDT-SWAP", value: SYM.q });
-  const type = el("select", null, [["", "All types"], ["SPOT", "Spot"], ["SWAP", "Perpetual swaps"], ["FUTURES", "Dated futures"]]
-    .map(([v, t]) => el("option", { value: v, text: t, selected: v === SYM.type })));
   const only = el("input", { type: "checkbox", checked: SYM.trading });
+  const liveOnly = el("input", { type: "checkbox", checked: SYM.state === "live" });
+  const size = el("select", null, [[100, "100 a page"], [500, "500 a page"], [0, "All on one page"]]
+    .map(([v, t]) => el("option", { value: v, text: t, selected: v === SYM.size })));
+  const typeBar = el("div", { class: "subtabs", role: "tablist" });
+  const quoteBar = el("div", { class: "chips" });
   const body = el("div");
+  const count = (f) => all.filter(f).length;
+  const pass = (x, skip) => (!SYM.q || x.symbol.includes(SYM.q)) && (skip === "type" || !SYM.type || typeOf(x) === SYM.type) &&
+    (skip === "quote" || !SYM.quote || quoteOf(x) === SYM.quote) && (!SYM.trading || x.limits.trading) && (!SYM.state || (x.okx && x.okx.state === SYM.state));
   const draw = () => {
-    SYM.q = q.value.trim().toUpperCase(); SYM.type = type.value; SYM.trading = only.checked;
-    const rows = all.filter((x) => (!SYM.q || x.symbol.includes(SYM.q)) && (!SYM.type || (x.okx && x.okx.inst_type === SYM.type)) && (!SYM.trading || x.limits.trading));
+    SYM.q = q.value.trim().toUpperCase(); SYM.trading = only.checked; SYM.state = liveOnly.checked ? "live" : ""; SYM.size = Number(size.value);
+    // Type tabs, with counts under the other filters.
+    typeBar.replaceChildren(...[["", "All"], ["SPOT", "Spot"], ["SWAP", "Perpetual swaps"], ["FUTURES", "Dated futures"]].map(([v, t]) =>
+      el("button", { role: "tab", class: SYM.type === v ? "on" : "", onclick: () => { SYM.type = v; SYM.quote = ""; SYM.page = 0; draw(); } },
+        t + " ", el("span", { class: "muted", text: count((x) => pass(x, "type") && (!v || typeOf(x) === v)).toLocaleString() }))));
+    // Quote / settle currency chips, most markets first.
+    const quotes = {};
+    all.forEach((x) => { if (pass(x, "quote")) quotes[quoteOf(x)] = (quotes[quoteOf(x)] || 0) + 1; });
+    const qs = Object.entries(quotes).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    if (SYM.quote && !quotes[SYM.quote]) SYM.quote = "";
+    quoteBar.replaceChildren(el("span", { class: "muted", text: SYM.type === "SPOT" || !SYM.type ? "Quoted in: " : "Settled in: " }),
+      el("button", { class: "chip" + (SYM.quote ? "" : " on"), text: "All", onclick: () => { SYM.quote = ""; SYM.page = 0; draw(); } }),
+      ...qs.map(([c, n]) => el("button", { class: "chip" + (SYM.quote === c ? " on" : ""), onclick: () => { SYM.quote = c; SYM.page = 0; draw(); } },
+        c + " ", el("span", { class: "muted", text: String(n) }))));
+    const rows = all.filter((x) => pass(x));
+    const per = SYM.size || rows.length || 1;
+    const pages = Math.max(1, Math.ceil(rows.length / per));
+    if (SYM.page >= pages) SYM.page = pages - 1;
+    const from = SYM.page * per, shown = rows.slice(from, from + per);
+    const nav = (top) => pages > 1 ? el("span", { class: "row" },
+      el("button", { class: "small", text: "‹ Previous", disabled: SYM.page === 0, onclick: () => { SYM.page--; draw(); if (!top) window.scrollTo(0, 0); } }),
+      el("span", { class: "muted", text: "page " + (SYM.page + 1) + " of " + pages }),
+      el("button", { class: "small", text: "Next ›", disabled: SYM.page >= pages - 1, onclick: () => { SYM.page++; draw(); if (!top) window.scrollTo(0, 0); } })) : null;
     body.replaceChildren(
-      el("p", { class: "muted", text: rows.length.toLocaleString() + " of " + all.length.toLocaleString() + " markets" + (rows.length > 100 ? ", showing the first 100: type to narrow down" : "") }),
+      el("div", { class: "row spread" },
+        el("p", { class: "muted", text: rows.length.toLocaleString() + " of " + all.length.toLocaleString() + " markets" + (rows.length ? " (showing " + (from + 1).toLocaleString() + "–" + (from + shown.length).toLocaleString() + ")" : "") }), nav(true)),
       table([
         { label: "Symbol for FXCubic", get: (x) => el("b", { class: "mono", text: x.symbol }) },
-        { label: "Type", get: (x) => (x.okx ? { SPOT: "Spot", SWAP: "Swap", FUTURES: "Future" }[x.okx.inst_type] || x.okx.inst_type : "—") },
+        { label: "Type", get: (x) => ({ SPOT: "Spot", SWAP: "Perp", FUTURES: "Future" }[typeOf(x)] || "—") },
+        { label: "Quote", get: (x) => quoteOf(x) },
         { label: "Quantity in", get: (x) => unit(x) + (x.okx && x.okx.ct_val ? " (1 contract = " + x.okx.ct_val + ")" : "") },
         { label: "Min order", num: true, get: (x) => (x.okx ? x.okx.min_base : "—") },
         { label: "Step", num: true, get: (x) => (x.okx ? x.okx.step_base : "—") },
         { label: "Price tick", num: true, get: (x) => (x.okx ? x.okx.tick_sz : "—") },
         { label: "OKX", get: (x) => (!x.okx ? "—" : x.okx.state === "live" ? pill("ok", "live") : pill("bad", x.okx.state)) },
-        { label: "Prices", get: () => pill("ok", "on") },
         { label: "Trading", get: (x) => (x.limits.trading ? pill("ok", "on") : pill("dim", "off")) },
         { label: "Max order", num: true, get: (x) => (x.limits.trading ? x.limits.max_order_qty : "") },
         { label: "Max position", num: true, get: (x) => (x.limits.trading ? x.limits.max_net_position : "") },
         { label: "", get: (x) => admin ? el("button", { class: "small", text: x.limits.trading ? "Change…" : "Turn trading on…", onclick: () => tradingModal(x, r) }) : null },
-      ], rows.slice(0, 100), { empty: "No market matches." }));
+      ], shown, { empty: "No market matches." }),
+      pages > 1 ? el("div", { class: "row end" }, nav(false)) : null);
   };
-  q.addEventListener("input", draw); type.addEventListener("change", draw); only.addEventListener("change", draw);
+  q.addEventListener("input", () => { SYM.page = 0; draw(); });
+  [only, liveOnly, size].forEach((c) => c.addEventListener("change", () => { SYM.page = 0; draw(); }));
   draw();
   main.append(el("div", { class: "grid" },
     panel("OKX markets over FIX", el("div", null,
       el("p", { class: "muted" }, "Every OKX market is offered to FXCubic under its OKX name. In FXCubic's ONEZERO provider, map each instrument 1:1 to the name in the first column. Prices flow for every market FXCubic asks for. Orders are accepted only where trading is on: ",
         el("b", { text: on + (on === 1 ? " market" : " markets") }), " now."),
-      el("div", { class: "row" }, q, type, el("label", { class: "inline" }, only, " Trading on only")),
+      typeBar, quoteBar,
+      el("div", { class: "row" }, q, el("label", { class: "inline" }, only, " Trading on only"), el("label", { class: "inline" }, liveOnly, " Live at OKX only"), size,
+        el("button", { class: "small", text: "Download CSV", onclick: () => { window.location.href = "/api/symbols.csv"; } })),
       body), { wide: true }),
     panel("Good to know", el("ul", { class: "steps" },
       el("li", { text: "Quantities are in coins or ounces, never OKX contracts. FXCubic sets contract size 1." }),
