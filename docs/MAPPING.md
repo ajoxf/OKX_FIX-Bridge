@@ -126,3 +126,11 @@ MarketDataRequestReject (Y): 281 = `0` unknown symbol or market data disabled,
 
 OKX side: channel `books5` (default) or `bbo-tbt` on `/ws/v5/public`, two
 independent connections (feeds A and B) carrying the same subscriptions.
+
+## Fees and maker / taker (recorded in Nexus, not sent over FIX)
+
+| Nexus (Postgres `fills`, console) | OKX field | Unit |
+| --- | --- | --- |
+| liquidity maker / taker | `execType` M / T (orders channel, `/trade/fills`) | |
+| fee | `fillFee` (orders channel), `fee` (`/trade/fills`) | fee coin; negative = charged, positive = rebate |
+| fee_ccy | `fillFeeCcy`, `feeCcy` | spot buy: base coin; spot sell: quote coin; derivatives: settle coin |

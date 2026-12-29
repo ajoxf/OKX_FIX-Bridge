@@ -196,6 +196,21 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	if x := byID["rest"]; x.Status != "cancelled" {
 		t.Fatalf("resting order timing: %+v", x)
 	}
+	// Every fill: maker or taker and OKX's fee, from the orders channel.
+	fv := mon["fills"].([]orders.FillView)
+	fb := map[string]orders.FillView{}
+	for _, x := range fv {
+		fb[x.ClOrdID] = x
+	}
+	if x := fb["m-buy"]; x.Liquidity != "taker" || x.FeeCcy != "BTC" || !strings.HasPrefix(x.Fee, "-") || x.TradeID == "" {
+		t.Fatalf("market buy fill: %+v", x)
+	}
+	if x := fb["m-sell"]; x.Liquidity != "taker" || x.FeeCcy != "USDT" || !strings.HasPrefix(x.Fee, "-") {
+		t.Fatalf("market sell fill: %+v", x)
+	}
+	if tot := mon["fill_totals"].(orders.FillTotals); tot.Taker < 4 || tot.Fees["BTC"] == "" || tot.Fees["USDT"] == "" {
+		t.Fatalf("fill totals: %+v", tot)
+	}
 	var mdq *marketdata.Quote
 	for _, q := range mon["quotes"].([]marketdata.Quote) {
 		if q.Symbol == "BTC-USDT" {

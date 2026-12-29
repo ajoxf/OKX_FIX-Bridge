@@ -82,7 +82,8 @@ func TestProjection(t *testing.T) {
 		}
 	}
 	must(j.Append(orders.KindHubNew, orders.NewRecord{N: n, OKXID: "BA1", OKXType: "limit", Base: n.Qty, Sent: time.Now()}))
-	fill := okx.OrderUpdate{InstID: "BTC-USDT", ClOrdID: "BA1", OrdID: "500", Side: "buy", TradeID: "t1", FillPx: "49990", FillSz: "0.5", FillTime: "1700000000000"}
+	fill := okx.OrderUpdate{InstID: "BTC-USDT", ClOrdID: "BA1", OrdID: "500", Side: "buy", TradeID: "t1", FillPx: "49990", FillSz: "0.5", FillTime: "1700000000000",
+		ExecType: "T", FillFee: "-0.0005", FillFeeCcy: "BTC"}
 	must(j.Append(orders.KindOKXUpdate, orders.UpdateRecord{U: fill}))
 	must(j.Append(orders.KindOKXUpdate, orders.UpdateRecord{U: fill})) // the same push from a second link
 	rep := orders.ExecReport{Session: "S", ClOrdID: "o1", OrderID: "500", ExecID: "T-BA1-t1", ExecType: 'F', OrdStatus: '2',
@@ -91,7 +92,7 @@ func TestProjection(t *testing.T) {
 	must(j.Append(orders.KindOutExec, rep)) // resent after a failover
 	must(j.Append(orders.KindOKXFills, orders.FillsRecord{Account: "OKX-UAT", Fills: []okx.Fill{
 		{InstID: "BTC-USDT", TradeID: "t1", ClOrdID: "BA1", FillPx: "49990", FillSz: "0.5"},
-		{InstID: "BTC-USDT-SWAP", TradeID: "x9", FillPx: "50010", FillSz: "7", Side: "sell"},
+		{InstID: "BTC-USDT-SWAP", TradeID: "x9", FillPx: "50010", FillSz: "7", Side: "sell", ExecType: "M", Fee: "-2.8", FeeCcy: "USDT"},
 	}}))
 	must(j.Append(orders.KindOutUnexpl, orders.UnexplainedFill{Account: "OKX-UAT", InstID: "BTC-USDT-SWAP", TradeID: "x9", Px: "50010", Qty: "0.07", Side: '2', Time: time.Now()}))
 	must(j.Append(orders.KindOutCxlRej, orders.CancelReject{Session: "S", ClOrdID: "c1", OrigClOrdID: "o1", OrderID: "500", OrdStatus: '2', ResponseTo: '1', Reason: 0, Text: "too late", TransactTime: time.Now()}))
@@ -110,6 +111,12 @@ func TestProjection(t *testing.T) {
 	}
 	if got := count(t, pool, `SELECT count(*) FROM fills WHERE trade_id='t1' AND account='OKX-UAT' AND fill_sz=0.5`); got != 1 {
 		t.Fatalf("fills t1 = %d", got)
+	}
+	if got := count(t, pool, `SELECT count(*) FROM fills WHERE trade_id='t1' AND liquidity='taker' AND fee=-0.0005 AND fee_ccy='BTC'`); got != 1 {
+		t.Fatalf("t1 fee: %d", got)
+	}
+	if got := count(t, pool, `SELECT count(*) FROM fills WHERE trade_id='x9' AND liquidity='maker' AND fee=-2.8 AND fee_ccy='USDT'`); got != 1 {
+		t.Fatalf("x9 fee: %d", got)
 	}
 	if got := count(t, pool, `SELECT count(*) FROM fills WHERE trade_id='x9' AND unexplained AND fill_sz=7`); got != 1 {
 		t.Fatalf("unexplained fill = %d", got)

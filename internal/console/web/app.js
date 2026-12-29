@@ -477,6 +477,25 @@ function monitorPanels(m, msgs) {
       { label: "Total", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
     ], tm.slice(0, 20), { click: (t) => traceInLog([t.cl_ord_id]), empty: "No orders sent to OKX since this node started." })), { wide: true }));
 
+  const ft = m.fill_totals || { fills: 0, maker: 0, taker: 0, unknown: 0, fees: {} };
+  const fees = Object.entries(ft.fees || {});
+  out.push(panel("Fills today (UTC, this node)", el("div", null,
+    el("dl", { class: "kv" },
+      el("dt", { text: "Fills" }), el("dd", { text: String(ft.fills) }),
+      el("dt", { text: "Maker / taker" }), el("dd", { text: ft.maker + " / " + ft.taker + (ft.unknown ? " (" + ft.unknown + " not stated by OKX)" : "") }),
+      el("dt", { text: "Fees paid to OKX" }), el("dd", { text: fees.length ? fees.map(([c, v]) => feeText(v) + " " + c).join(", ") : "none" })),
+    table([
+      { label: "Time (UTC)", get: (f) => fmtClock(f.time) },
+      { label: "ClOrdID", get: (f) => el("span", { class: "mono", text: f.cl_ord_id }) },
+      { label: "Symbol", get: (f) => f.symbol },
+      { label: "Side", get: (f) => f.side },
+      { label: "Qty", num: true, get: (f) => f.qty },
+      { label: "Price", num: true, get: (f) => f.px },
+      { label: "Maker / taker", get: (f) => (f.liquidity === "maker" ? pill("ok", "maker") : f.liquidity === "taker" ? pill("dim", "taker") : "—") },
+      { label: "Fee", num: true, title: "What OKX charged for this fill (a rebate shows with +).", get: (f) => (f.fee_ccy ? feeText(f.fee) + " " + f.fee_ccy : "—") },
+      { label: "OKX trade", get: (f) => el("span", { class: "mono muted", text: f.trade_id }) },
+    ], (m.fills || []).slice(0, 20), { click: (f) => traceInLog([f.cl_ord_id]), empty: "No fills since this node started." })), { wide: true }));
+
   out.push(panel("Working orders", table([
     { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },
     { label: "Symbol", get: (o) => o.Symbol },
@@ -509,6 +528,9 @@ function monitorPanels(m, msgs) {
   return out;
 }
 
+// OKX reports fees negative when charged: show the charge as a plain
+// amount and a rebate with "+".
+const feeText = (v) => { const n = Number(v); if (!isFinite(n)) return v; return n <= 0 ? String(v).replace(/^-/, "") : "+" + v; };
 const fmtMs = (v) => (!v ? "—" : v < 1 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v).toLocaleString());
 const msPair = (last, avg) => (last || avg ? fmtMs(last) + " / " + fmtMs(avg) : "—");
 

@@ -792,3 +792,25 @@ func TestOrderTimings(t *testing.T) {
 		t.Fatalf("ring: %d %+v %+v", len(tm), tm[0], tm[len(tm)-1])
 	}
 }
+
+func TestFillsMakerTakerAndFees(t *testing.T) {
+	f := newFixture(t)
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	id := f.okxID()
+	f.ack("111")
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.4", FillSz: "0.4", FillPx: "49999.9",
+		AvgPx: "49999.9", TradeID: "t1", ExecType: "T", FillFee: "-0.0004", FillFeeCcy: "BTC", FillTime: "1700000000123"})
+	// The same trade from a second link: counted once.
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.4", FillSz: "0.4", FillPx: "49999.9",
+		AvgPx: "49999.9", TradeID: "t1", ExecType: "T", FillFee: "-0.0004", FillFeeCcy: "BTC", FillTime: "1700000000123"})
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "filled", AccFillSz: "1", FillSz: "0.6", FillPx: "50000",
+		AvgPx: "49999.96", TradeID: "t2", ExecType: "M", FillFee: "0.00012", FillFeeCcy: "BTC"})
+	fills, tot := f.r.Fills()
+	if len(fills) != 2 || fills[0].TradeID != "t2" || fills[0].Liquidity != "maker" || fills[1].Liquidity != "taker" ||
+		fills[1].Fee != "-0.0004" || fills[1].Qty != "0.4" || fills[1].Time.UnixMilli() != 1700000000123 || fills[1].Side != "buy" {
+		t.Fatalf("fills: %+v", fills)
+	}
+	if tot.Fills != 2 || tot.Maker != 1 || tot.Taker != 1 || tot.Fees["BTC"] != "-0.00028" {
+		t.Fatalf("totals: %+v", tot)
+	}
+}

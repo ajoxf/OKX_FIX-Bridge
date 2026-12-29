@@ -25,7 +25,13 @@ var _ console.Backend = ConsoleBackend{}
 // Monitor returns everything the Monitor tab shows.
 func (c ConsoleBackend) Monitor() any {
 	b := c.B
+	fills, totals := b.Orders.Fills()
+	if len(fills) > 50 {
+		fills = fills[:50]
+	}
 	return map[string]any{
+		"fills":         fills,
+		"fill_totals":   totals,
 		"time":          time.Now().UTC(),
 		"ha":            c.HA(),
 		"sessions":      b.Sessions(),

@@ -19,20 +19,27 @@ import (
 // OrderUpdate is one push from the private "orders" channel. Sizes are in
 // OKX units (contracts for SWAP/FUTURES).
 type OrderUpdate struct {
-	InstID             string `json:"instId"`
-	OrdID              string `json:"ordId"`
-	ClOrdID            string `json:"clOrdId"`
-	Px                 string `json:"px"`
-	Sz                 string `json:"sz"`
-	OrdType            string `json:"ordType"`
-	Side               string `json:"side"`
-	State              string `json:"state"` // live, partially_filled, filled, canceled, mmp_canceled
-	AccFillSz          string `json:"accFillSz"`
-	AvgPx              string `json:"avgPx"`
-	FillPx             string `json:"fillPx"`
-	FillSz             string `json:"fillSz"`
-	TradeID            string `json:"tradeId"`
-	FillTime           string `json:"fillTime"`
+	InstID    string `json:"instId"`
+	OrdID     string `json:"ordId"`
+	ClOrdID   string `json:"clOrdId"`
+	Px        string `json:"px"`
+	Sz        string `json:"sz"`
+	OrdType   string `json:"ordType"`
+	Side      string `json:"side"`
+	State     string `json:"state"` // live, partially_filled, filled, canceled, mmp_canceled
+	AccFillSz string `json:"accFillSz"`
+	AvgPx     string `json:"avgPx"`
+	FillPx    string `json:"fillPx"`
+	FillSz    string `json:"fillSz"`
+	TradeID   string `json:"tradeId"`
+	FillTime  string `json:"fillTime"`
+	// Per fill: fee (negative = charged, positive = rebate) and its coin,
+	// and execType T (taker) or M (maker). Fee/FeeCcy: whole order so far.
+	FillFee            string `json:"fillFee"`
+	FillFeeCcy         string `json:"fillFeeCcy"`
+	ExecType           string `json:"execType"`
+	Fee                string `json:"fee"`
+	FeeCcy             string `json:"feeCcy"`
 	CancelSource       string `json:"cancelSource"`
 	CancelSourceReason string `json:"cancelSourceReason"`
 	UTime              string `json:"uTime"`
