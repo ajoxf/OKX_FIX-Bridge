@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/console"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/marketdata"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okxfake"
@@ -48,7 +49,12 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	dsn := os.Getenv("OKXBRIDGE_TEST_PG_DSN") // fills stored without a journal, when set
+	started := time.Now().Add(-time.Second)
 	sec := secrets.EnvStore{Lookup: func(k string) (string, bool) {
+		if k == secrets.EnvName("db/bridge") && dsn != "" {
+			return dsn, true
+		}
 		v, ok := map[string]string{
 			secrets.EnvName("fix/okx_live_q"):                "q",
 			secrets.EnvName("fix/okx_live_t"):                "t",
@@ -210,6 +216,26 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	}
 	if tot := mon["fill_totals"].(orders.FillTotals); tot.Taker < 4 || tot.Fees["BTC"] == "" || tot.Fees["USDT"] == "" {
 		t.Fatalf("fill totals: %+v", tot)
+	}
+	if dsn != "" {
+		var h console.FillHistory
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			h, err = (ConsoleBackend{B: br}).FillHistory(t.Context(), console.FillQuery{From: started.Add(-24 * time.Hour), To: time.Now().Add(time.Hour), Symbol: "BTC-USDT"})
+			n := 0
+			for _, r := range h.Rows {
+				if r.ClOrdID == "m-buy" && !r.Time.Before(started) && r.Liquidity == "taker" && r.FeeCcy == "BTC" && r.Qty == "0.0001" && r.Client == client {
+					n++
+				}
+			}
+			if err == nil && h.Source == "database" && n == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("fills in the database: %v %+v", err, h)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 	var mdq *marketdata.Quote
 	for _, q := range mon["quotes"].([]marketdata.Quote) {

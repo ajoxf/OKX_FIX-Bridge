@@ -161,7 +161,9 @@ Done:
   switched on per market with limits (`risk.markets` + `markets` overlay,
   live; DEVIATIONS #48); Settings tab = Risk & Limits + Users; every
   fill recorded with maker/taker and OKX's fee (Postgres `fills`,
-  migration 00003; Monitor > Fills today; not sent over FIX, agreed); Counterparties page
+  migration 00003; written directly when there is no journal; Monitor >
+  Fills today and a Fills tab with totals and CSV; not sent over FIX,
+  agreed); Counterparties page
   renamed FIX Connections; speed on Monitor (prices: OKX → Nexus and
   Nexus → FIX ms per symbol; orders: FIX → OKX, OKX answer, total ms for
   the latest 200). Next: an Update button

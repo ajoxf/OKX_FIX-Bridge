@@ -28,6 +28,12 @@ type FillView struct {
 	Account   string    `json:"account"`
 }
 
+// FillRecord is a fill with the OKX identifiers, for storage.
+type FillRecord struct {
+	FillView
+	Session, InstID, OKXClOrdID, OKXOrdID, OKXSide, OKXPx, OKXSz string
+}
+
 // FillTotals are the fills of the current UTC day on this node.
 type FillTotals struct {
 	Day     string            `json:"day"`
@@ -125,7 +131,16 @@ func (r *Router) noteFill(o *order, u okx.OrderUpdate) {
 		side = "sell"
 	}
 	qty := r.toHub(o, o.ent.Spec.SzToBase(decOr0(u.FillSz)))
-	r.fills.add(FillView{Time: at.UTC(), ClOrdID: o.in.ClOrdID, Client: o.in.OnBehalfOf, Symbol: o.in.Symbol, Side: side,
+	fv := FillView{Time: at.UTC(), ClOrdID: o.in.ClOrdID, Client: o.in.OnBehalfOf, Symbol: o.in.Symbol, Side: side,
 		Qty: qty.String(), Px: u.FillPx, Liquidity: liquidity(u.ExecType), Fee: u.FillFee, FeeCcy: u.FillFeeCcy,
-		TradeID: u.TradeID, Account: o.account}, r.d.Now())
+		TradeID: u.TradeID, Account: o.account}
+	r.fills.add(fv, r.d.Now())
+	if r.d.OnFill != nil {
+		okxSide := u.Side
+		if okxSide == "" {
+			okxSide = side
+		}
+		r.d.OnFill(FillRecord{FillView: fv, Session: o.in.Session, InstID: o.ent.Config.InstID, OKXClOrdID: o.okxID, OKXOrdID: o.ordID,
+			OKXSide: okxSide, OKXPx: u.FillPx, OKXSz: u.FillSz})
+	}
 }

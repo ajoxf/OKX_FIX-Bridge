@@ -218,7 +218,16 @@ coin. Source: the private orders channel; a fill whose push was missed is
 taken from `/api/v5/trade/fills` at reconciliation, with its fee. Stored per
 OKX trade in Postgres (`fills.liquidity`, `fee`, `fee_ccy`, unique per
 tradeId) and shown on Monitor > Fills today (maker/taker count, fees by
-coin, latest fills). Not sent to the counterparties over FIX (agreed).
+coin, latest fills). Not sent to the counterparties over FIX (agreed). Without a journal (the
+live-test kit) Nexus writes each fill to Postgres itself, with the
+counterparty's symbol, ClOrdID, client and FIX quantity (queued, never
+blocking the order path; retried until stored).
+
+Fills tab: every fill for a date range (UTC), filtered by symbol and maker
+/ taker; totals (fills, maker / taker, fees by coin) and per symbol
+(bought, sold, average prices); **Download CSV** (all rows, oldest first,
+audited as `fills.export`). Without a database it shows what this node saw
+since it started.
 Check: the day's fees in Monitor match OKX's Trade history for the
 sub-account (Orders > Order history > Trade history, fee column).
 

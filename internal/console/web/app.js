@@ -264,6 +264,7 @@ const TABS = [
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
   { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, by the name FXCubic maps to. Prices for all; trading where switched on." },
+  { id: "fills", label: "Fills", perm: "view", view: fillsView, desc: "Every fill Nexus got on OKX: maker or taker, and what OKX charged." },
   { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "The FIX details FXCubic (or another platform) types in to connect to Nexus, and the session passwords." },
   // Approvals tab shown only while a change from before is still waiting.
   { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested before changes were applied at once.", hidden: () => !S.pending },
@@ -1041,6 +1042,60 @@ function tradingModal(x, r) {
         close(); toast(out.result || "Saved."); showTab("symbols");
       } catch (e) { toast(e.message, true); }
     } })]);
+}
+
+// ---------- fills ----------
+
+const today = () => new Date().toISOString().slice(0, 10);
+const FILLS = { day: "", to: "", symbol: "", liquidity: "" };
+
+async function fillsView(main) {
+  const from = el("input", { type: "date", value: FILLS.day || today() });
+  const to = el("input", { type: "date", value: FILLS.to || FILLS.day || today() });
+  const sym = el("input", { type: "search", placeholder: "Symbol, e.g. BTC", value: FILLS.symbol });
+  const liq = el("select", null, [["", "Maker and taker"], ["maker", "Maker only"], ["taker", "Taker only"]]
+    .map(([v, t]) => el("option", { value: v, text: t, selected: v === FILLS.liquidity })));
+  const qs = () => "day=" + from.value + "&to=" + to.value + (sym.value.trim() ? "&symbol=" + encodeURIComponent(sym.value.trim()) : "") + (liq.value ? "&liquidity=" + liq.value : "");
+  const box = el("div", { class: "grid" });
+  const load = async () => {
+    FILLS.day = from.value; FILLS.to = to.value; FILLS.symbol = sym.value.trim(); FILLS.liquidity = liq.value;
+    let r;
+    try { r = await api("GET", "/api/fills?" + qs()); } catch (x) { box.replaceChildren(el("p", { class: "banner bad", text: x.message })); return; }
+    const s = r.summary;
+    const fees = Object.entries(s.fees || {});
+    box.replaceChildren(
+      panel("Summary", el("div", null,
+        el("dl", { class: "kv" },
+          el("dt", { text: "Fills" }), el("dd", { text: s.fills.toLocaleString() }),
+          el("dt", { text: "Maker / taker" }), el("dd", { text: s.maker + " / " + s.taker + (s.unknown ? " (" + s.unknown + " not stated by OKX)" : "") }),
+          el("dt", { text: "Fees paid to OKX" }), el("dd", { text: fees.length ? fees.map(([c, v]) => feeText(v) + " " + c).join(", ") : "none" })),
+        el("p", { class: "muted", text: r.source === "database" ? "Every fill, from the Nexus database." : "Fills this node saw since it started (no database is connected)." }))),
+      panel("By symbol", table([
+        { label: "Symbol", get: (x) => el("b", { class: "mono", text: x.symbol }) },
+        { label: "Fills", num: true, get: (x) => x.fills },
+        { label: "Bought", num: true, get: (x) => x.bought },
+        { label: "Avg buy", num: true, get: (x) => x.buy_avg || "—" },
+        { label: "Sold", num: true, get: (x) => x.sold },
+        { label: "Avg sell", num: true, get: (x) => x.sell_avg || "—" },
+      ], s.symbols || [], { empty: "No fills." }), { w2: true }),
+      panel("Fills" + (r.total_rows > r.rows.length ? " (newest " + r.rows.length.toLocaleString() + " of " + r.total_rows.toLocaleString() + "; the CSV has all)" : ""), table([
+        { label: "Time (UTC)", get: (f) => fmtTime(f.time) },
+        { label: "Symbol", get: (f) => el("span", { class: "mono", text: f.symbol }) },
+        { label: "Side", get: (f) => f.side },
+        { label: "Qty", num: true, get: (f) => f.qty },
+        { label: "Price", num: true, get: (f) => f.px },
+        { label: "Maker / taker", get: (f) => (f.liquidity === "maker" ? pill("ok", "maker") : f.liquidity === "taker" ? pill("dim", "taker") : "—") },
+        { label: "Fee", num: true, title: "What OKX charged for this fill (a rebate shows with +).", get: (f) => (f.fee_ccy ? feeText(f.fee) + " " + f.fee_ccy : "—") },
+        { label: "ClOrdID", get: (f) => el("span", { class: "mono", text: f.cl_ord_id || "—" }) },
+        { label: "Client", get: (f) => f.client || "—" },
+        { label: "OKX trade", get: (f) => el("span", { class: "mono muted", text: f.trade_id }) },
+      ], r.rows, { click: (f) => f.cl_ord_id && traceInLog([f.cl_ord_id]), rowClass: (f) => (f.unexplained ? "reject" : ""), empty: "No fills in this period." }), { wide: true }));
+  };
+  const csv = el("button", { text: "Download CSV", onclick: () => { window.location.href = "/api/fills.csv?" + qs(); } });
+  main.append(el("div", { class: "row filters" },
+    field("From", from), field("To", to), field("Symbol", sym), field("Maker / taker", liq),
+    el("button", { class: "primary", text: "Show", onclick: load }), csv), box);
+  load();
 }
 
 // ---------- counterparties ----------

@@ -57,6 +57,9 @@ type Deps struct {
 	// Observe, when set, records stage latencies: "fix_to_okx" (FIX order
 	// received to OKX request written) and "okx_ack" (written to OKX ack).
 	Observe func(stage string, d time.Duration)
+	// OnFill, when set, gets every new OKX trade of a Nexus order (from the
+	// router's goroutine: it must not block).
+	OnFill func(FillRecord)
 	// Journal, when set, is written before every action (write-ahead).
 	Journal Journal
 	// RequireAccountState: reject orders while the OKX account snapshot

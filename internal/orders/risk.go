@@ -159,6 +159,9 @@ func (r *Router) SetRisk(rc RiskConfig) bool {
 // SetObserve replaces the latency hook (before Run).
 func (r *Router) SetObserve(f func(stage string, d time.Duration)) { r.d.Observe = f }
 
+// SetOnFill sets the fill hook (before Run).
+func (r *Router) SetOnFill(f func(FillRecord)) { r.d.OnFill = f }
+
 // SetRiskUnstarted installs risk settings before Run starts.
 func (r *Router) SetRiskUnstarted(rc RiskConfig) { r.risk.cfg = rc }
 

@@ -142,3 +142,8 @@ func (s *SetupBackend) Symbols() []console.SymbolStatus {
 	}
 	return out
 }
+
+// FillHistory implements console.Backend (not trading: nothing to show).
+func (s *SetupBackend) FillHistory(context.Context, console.FillQuery) (console.FillHistory, error) {
+	return console.FillHistory{Rows: []console.FillRow{}, Source: "memory"}, nil
+}
