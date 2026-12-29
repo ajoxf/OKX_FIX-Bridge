@@ -163,7 +163,8 @@ Done:
   fill recorded with maker/taker and OKX's fee (Postgres `fills`,
   migration 00003; written directly when there is no journal; Monitor >
   Fills today and a Fills tab with totals and CSV; not sent over FIX,
-  agreed); Counterparties page
+  agreed); Orders tab (every order's final state and reason, `order_log`
+  migration 00004, CSV); Counterparties page
   renamed FIX Connections; speed on Monitor (prices: OKX → Nexus and
   Nexus → FIX ms per symbol; orders: FIX → OKX, OKX answer, total ms for
   the latest 200). Next: an Update button

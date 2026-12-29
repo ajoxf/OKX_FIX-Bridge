@@ -134,6 +134,7 @@ type Bridge struct {
 	pg       *pgstore.Projector
 	fillPool *pgxpool.Pool // fills written directly (no journal)
 	fillCh   chan orders.FillRecord
+	orderCh  chan orders.OrderRow
 	ready    atomic.Bool // FIX Logons accepted (active and fully taken over)
 	fixMu    sync.Mutex
 	// passwords are FIX session passwords re-read after a change in the
@@ -376,8 +377,11 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			return nil, err
 		}
 	}
-	if b.fillPool != nil {
+	if b.fillDB() != nil {
+		// Fills and order states for the console's Fills and Orders tabs.
+		b.fillCh, b.orderCh = make(chan orders.FillRecord, 10000), make(chan orders.OrderRow, 10000)
 		router.SetOnFill(b.queueFill)
+		router.SetOnOrder(b.queueOrder)
 	}
 	b.HA = elector
 	router.SetFenced(true) // until this node has taken over (promote)
@@ -442,7 +446,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		b.goRun(func() { b.projectorLoop(runCtx) })
 	}
 	b.goRun(func() { b.haLoop(runCtx) })
-	if b.fillPool != nil {
+	if b.fillCh != nil {
 		b.goRun(func() { b.fillLoop(runCtx) })
 	}
 	return b, nil
@@ -468,7 +472,7 @@ func (b *Bridge) connectFillStore(ctx context.Context, c *config.Config, sec sec
 		pool.Close()
 		return fmt.Errorf("postgres migrations: %w", err)
 	}
-	b.fillPool, b.fillCh = pool, make(chan orders.FillRecord, 10000)
+	b.fillPool = pool
 	return nil
 }
 
@@ -482,9 +486,54 @@ func (b *Bridge) queueFill(f orders.FillRecord) {
 	}
 }
 
-// fillLoop writes queued fills, retrying each until it is stored.
+// queueOrder hands an order's state to the writer without blocking.
+func (b *Bridge) queueOrder(o orders.OrderRow) {
+	select {
+	case b.orderCh <- o:
+	default:
+		b.log.Warn("order state not stored: writer queue full (Orders tab may lag)", "clordid", o.ClOrdID)
+	}
+}
+
+// fillLoop writes queued fills and order states, retrying each until it
+// is stored.
 func (b *Bridge) fillLoop(ctx context.Context) {
-	defer b.fillPool.Close()
+	pool := b.fillDB()
+	if b.fillPool != nil {
+		defer b.fillPool.Close()
+	}
+	write := func(ctx context.Context, what string, f func(context.Context) error) error {
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return f(wctx)
+	}
+	store := func(what, id string, f func(context.Context) error) {
+		for attempt := 0; ; attempt++ {
+			err := write(ctx, what, f)
+			if err == nil {
+				return
+			}
+			if ctx.Err() != nil {
+				if err := write(context.Background(), what, f); err != nil {
+					b.log.Error(what+" not stored at shutdown", "id", id, "err", err)
+				}
+				return
+			}
+			if attempt%10 == 0 {
+				b.log.Error("storing "+what+" failed; retrying", "id", id, "err", err)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	fill := func(f orders.FillRecord) {
+		store("fill", f.TradeID, func(c context.Context) error { return pgstore.RecordFill(c, pool, f.Account, f) })
+	}
+	order := func(o orders.OrderRow) {
+		store("order", o.Key, func(c context.Context) error { return pgstore.RecordOrder(c, pool, o) })
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -492,31 +541,17 @@ func (b *Bridge) fillLoop(ctx context.Context) {
 			for {
 				select {
 				case f := <-b.fillCh:
-					wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					if err := pgstore.RecordFill(wctx, b.fillPool, f.Account, f); err != nil {
-						b.log.Error("fill not stored at shutdown", "trade", f.TradeID, "err", err)
-					}
-					cancel()
+					fill(f)
+				case o := <-b.orderCh:
+					order(o)
 				default:
 					return
 				}
 			}
 		case f := <-b.fillCh:
-			for attempt := 0; ; attempt++ {
-				wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				err := pgstore.RecordFill(wctx, b.fillPool, f.Account, f)
-				cancel()
-				if err == nil || ctx.Err() != nil {
-					break
-				}
-				if attempt%10 == 0 {
-					b.log.Error("storing fill failed; retrying", "trade", f.TradeID, "err", err)
-				}
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-				}
-			}
+			fill(f)
+		case o := <-b.orderCh:
+			order(o)
 		}
 	}
 }

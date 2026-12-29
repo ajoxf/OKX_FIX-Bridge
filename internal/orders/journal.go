@@ -279,6 +279,7 @@ func (r *Router) emit(rep ExecReport) {
 	// OKX meanwhile); a report without a fill (reject, cancel, new) is sent
 	// at once, as holding it back would leave the counterparty guessing
 	// (DEVIATIONS #34).
+	r.noteReport(rep)
 	send := func() { r.d.Reporter.Report(rep) }
 	fail := send
 	if rep.LastQty != "" {

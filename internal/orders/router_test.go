@@ -814,3 +814,30 @@ func TestFillsMakerTakerAndFees(t *testing.T) {
 		t.Fatalf("totals: %+v", tot)
 	}
 }
+
+func TestOrderLog(t *testing.T) {
+	f := newFixture(t)
+	// Filled IOC, then a reject before sending, then a duplicate ClOrdID.
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	id := f.okxID()
+	f.ack("111")
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.4", FillSz: "0.4", FillPx: "50000", AvgPx: "50000", TradeID: "t1"})
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "canceled", AccFillSz: "0.4", AvgPx: "50000", CancelSource: "14"})
+	f.submit(ioc("c2", "NOPE", "sell", "1", "1"))
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	rows := f.r.Orders()
+	if len(rows) != 3 {
+		t.Fatalf("rows: %+v", rows)
+	}
+	dup, rej, c1 := rows[0], rows[1], rows[2]
+	if c1.ClOrdID != "c1" || c1.Status != "part filled, rest cancelled" || c1.Filled != "0.4" || c1.AvgPx != "50000" ||
+		c1.OrderID != "111" || c1.Type != "limit IOC" || c1.Side != "buy" || c1.Text == "" {
+		t.Fatalf("c1: %+v", c1)
+	}
+	if rej.ClOrdID != "c2" || rej.Status != "rejected" || !strings.Contains(rej.Text, "unknown symbol") || rej.OrderID != "NONE" {
+		t.Fatalf("c2: %+v", rej)
+	}
+	if dup.ClOrdID != "c1" || dup.Status != "rejected" || !strings.Contains(dup.Text, "duplicate") || dup.Key == c1.Key {
+		t.Fatalf("dup: %+v", dup)
+	}
+}

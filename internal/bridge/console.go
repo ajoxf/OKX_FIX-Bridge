@@ -315,3 +315,27 @@ func (c ConsoleBackend) FillHistory(ctx context.Context, q console.FillQuery) (c
 	}
 	return console.FillHistory{Rows: out, Source: "memory"}, nil
 }
+
+// OrderHistory implements console.Backend: from the database when there is
+// one, else what this node saw since it started.
+func (c ConsoleBackend) OrderHistory(ctx context.Context, q console.OrderQuery) (console.OrderHistory, error) {
+	b := c.B
+	if pool := b.fillDB(); pool != nil {
+		const max = 10000
+		rows, err := pgstore.QueryOrders(ctx, pool, pgstore.OrderFilter{From: q.From, To: q.To, Symbol: q.Symbol, Status: q.Status, Limit: max})
+		if err != nil {
+			return console.OrderHistory{}, err
+		}
+		return console.OrderHistory{Rows: rows, Source: "database", Truncated: len(rows) == max}, nil
+	}
+	sym := strings.ToUpper(q.Symbol)
+	var out []orders.OrderRow
+	for _, o := range b.Orders.Orders() {
+		if o.First.Before(q.From) || !o.First.Before(q.To) || (sym != "" && !strings.Contains(strings.ToUpper(o.Symbol), sym)) ||
+			(q.Status != "" && !strings.HasPrefix(o.Status, q.Status)) {
+			continue
+		}
+		out = append(out, o)
+	}
+	return console.OrderHistory{Rows: out, Source: "memory"}, nil
+}

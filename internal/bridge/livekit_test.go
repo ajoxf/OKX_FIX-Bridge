@@ -261,6 +261,39 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	rejected(order(hubsim.Order{ClOrdID: "gold", Symbol: "XAU-USDT-SWAP", Side: "1", OrdType: "2", TIF: "3", Qty: "0.01", Price: "2600.10"}), "trading disabled for XAU-USDT-SWAP")
 	rejected(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "duplicate ClOrdID")
 
+	// 6b. The Orders tab: every order with its final state and reason
+	// (database when there is one, else this node's memory).
+	want := map[string]string{"m-buy": "filled", "ioc-miss": "cancelled", "big": "rejected", "gold": "rejected", "rest3": "", "rest2": "cancelled", "rest": "replaced"}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h, err := (ConsoleBackend{B: br}).OrderHistory(t.Context(), console.OrderQuery{From: started.Add(-time.Hour), To: time.Now().Add(time.Hour)})
+		got := map[string]orders.OrderRow{}
+		dups := 0
+		for _, o := range h.Rows {
+			if o.Last.Before(started) {
+				continue
+			}
+			if strings.Contains(o.Key, "|dup") {
+				dups++
+				continue
+			}
+			got[o.ClOrdID] = o
+		}
+		ok := err == nil && dups >= 1 && (dsn == "" || h.Source == "database")
+		for id, st := range want {
+			if st != "" && got[id].Status != st {
+				ok = false
+			}
+		}
+		if ok && strings.Contains(got["gold"].Text, "trading disabled") && got["m-buy"].Filled == "0.0001" && got["m-buy"].Client == client {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("orders: %v %+v", err, got)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
 	// 7. A kill switch stops FXCubic's orders at once; prices keep flowing.
 	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTC-USDT", On: true, Reason: "test", By: "test"}); err != nil {
 		t.Fatal(err)

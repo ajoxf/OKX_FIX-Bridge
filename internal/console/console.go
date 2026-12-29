@@ -54,6 +54,8 @@ type Backend interface {
 	Symbols() []SymbolStatus
 	// FillHistory returns the OKX fills of Nexus orders, newest first.
 	FillHistory(ctx context.Context, q FillQuery) (FillHistory, error)
+	// OrderHistory returns the counterparties' orders, newest first.
+	OrderHistory(ctx context.Context, q OrderQuery) (OrderHistory, error)
 }
 
 // Setup is set when Nexus could not start trading and runs only the
@@ -362,6 +364,8 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/symbols/trading", c.authed(PermApprove, false, c.marketRequest))
 	mux.HandleFunc("GET /api/fills", c.authed(PermView, false, c.fills))
 	mux.HandleFunc("GET /api/fills.csv", c.authed(PermView, false, c.fillsCSV))
+	mux.HandleFunc("GET /api/orders", c.authed(PermView, false, c.ordersList))
+	mux.HandleFunc("GET /api/orders.csv", c.authed(PermView, false, c.ordersCSV))
 
 	mux.HandleFunc("GET /api/counterparties", c.authed(PermView, false, c.counterparties))
 	mux.HandleFunc("POST /api/counterparties/passwords", c.authed(PermCounterparties, false, c.passwordRequest))

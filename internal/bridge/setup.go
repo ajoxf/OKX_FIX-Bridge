@@ -147,3 +147,8 @@ func (s *SetupBackend) Symbols() []console.SymbolStatus {
 func (s *SetupBackend) FillHistory(context.Context, console.FillQuery) (console.FillHistory, error) {
 	return console.FillHistory{Rows: []console.FillRow{}, Source: "memory"}, nil
 }
+
+// OrderHistory implements console.Backend (not trading: nothing to show).
+func (s *SetupBackend) OrderHistory(context.Context, console.OrderQuery) (console.OrderHistory, error) {
+	return console.OrderHistory{Source: "memory"}, nil
+}

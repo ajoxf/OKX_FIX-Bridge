@@ -223,6 +223,15 @@ live-test kit) Nexus writes each fill to Postgres itself, with the
 counterparty's symbol, ClOrdID, client and FIX quantity (queued, never
 blocking the order path; retried until stored).
 
+Orders tab: every counterparty order for a date range (UTC), with its
+latest state (working, part filled, filled, cancelled, part filled and rest
+cancelled, rejected, replaced), filled quantity, average price and the
+reason Nexus or OKX gave; a summary of why orders did not fill (reasons
+grouped, numbers left out); **Download CSV** (audited as `orders.export`).
+Written by the active node after every report it sends (Postgres
+`order_log`, migration 00004; one row per session, ClOrdID and day; off the
+order path, retried); without a database, this node's last 2,000 orders.
+
 Fills tab: every fill for a date range (UTC), filtered by symbol and maker
 / taker; totals (fills, maker / taker, fees by coin) and per symbol
 (bought, sold, average prices); **Download CSV** (all rows, oldest first,

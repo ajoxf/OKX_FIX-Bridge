@@ -264,6 +264,7 @@ const TABS = [
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
   { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, by the name FXCubic maps to. Prices for all; trading where switched on." },
+  { id: "orders", label: "Orders", perm: "view", view: ordersView, desc: "Every order FXCubic sent, with its final state and the reason when it did not fill." },
   { id: "fills", label: "Fills", perm: "view", view: fillsView, desc: "Every fill Nexus got on OKX: maker or taker, and what OKX charged." },
   { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "The FIX details FXCubic (or another platform) types in to connect to Nexus, and the session passwords." },
   // Approvals tab shown only while a change from before is still waiting.
@@ -1044,8 +1045,60 @@ function tradingModal(x, r) {
     } })]);
 }
 
+// ---------- orders ----------
+
+const ORDERS = { day: "", to: "", symbol: "", status: "" };
+const STATUS_PILL = { filled: "ok", rejected: "bad", working: "warn", "part filled": "warn" };
+
+async function ordersView(main) {
+  const from = el("input", { type: "date", value: ORDERS.day || today() });
+  const to = el("input", { type: "date", value: ORDERS.to || ORDERS.day || today() });
+  const sym = el("input", { type: "search", placeholder: "Symbol, e.g. BTC", value: ORDERS.symbol });
+  const st = el("select", null, [["", "All states"], ["filled", "Filled"], ["part filled", "Part filled"], ["cancelled", "Cancelled"], ["rejected", "Rejected"], ["working", "Working"], ["replaced", "Replaced"]]
+    .map(([v, t]) => el("option", { value: v, text: t, selected: v === ORDERS.status })));
+  const qs = () => "day=" + from.value + "&to=" + to.value + (sym.value.trim() ? "&symbol=" + encodeURIComponent(sym.value.trim()) : "") + (st.value ? "&status=" + encodeURIComponent(st.value) : "");
+  const box = el("div", { class: "grid" });
+  const load = async () => {
+    ORDERS.day = from.value; ORDERS.to = to.value; ORDERS.symbol = sym.value.trim(); ORDERS.status = st.value;
+    let r;
+    try { r = await api("GET", "/api/orders?" + qs()); } catch (x) { box.replaceChildren(el("p", { class: "banner bad", text: x.message })); return; }
+    const s = r.summary;
+    const by = Object.entries(s.by_status || {}).sort((a, b) => b[1] - a[1]);
+    box.replaceChildren(
+      panel("Summary", el("div", null,
+        el("dl", { class: "kv" }, el("dt", { text: "Orders" }), el("dd", { text: s.orders.toLocaleString() }),
+          ...by.flatMap(([k, n]) => [el("dt", { text: k[0].toUpperCase() + k.slice(1) }), el("dd", { text: n.toLocaleString() })])),
+        el("p", { class: "muted", text: r.source === "database" ? "Every order, from the Nexus database." : "Orders this node saw since it started (no database is connected)." }))),
+      panel("Why orders did not fill", (s.reasons || []).length ? table([
+        { label: "Reason", get: (x) => x.text.replace(/#(\.#)?/g, "…") },
+        { label: "Orders", num: true, get: (x) => x.count },
+      ], s.reasons) : el("p", { class: "muted", text: "Every order in this period filled." }), { w2: true }),
+      panel("Orders" + (r.total_rows > r.rows.length ? " (newest " + r.rows.length.toLocaleString() + " of " + r.total_rows.toLocaleString() + "; the CSV has all)" : ""), table([
+        { label: "Received (UTC)", get: (o) => el("span", { class: "nowrap", text: shortTime(o.first) }) },
+        { label: "ClOrdID", get: (o) => el("span", { class: "mono nowrap", text: o.cl_ord_id }) },
+        { label: "Client", get: (o) => el("span", { class: "nowrap", text: o.client || "—" }) },
+        { label: "Symbol", get: (o) => el("span", { class: "mono nowrap", text: o.symbol }) },
+        { label: "Side", get: (o) => o.side },
+        { label: "Type", get: (o) => el("span", { class: "nowrap", text: o.type }) },
+        { label: "Qty", num: true, get: (o) => o.qty },
+        { label: "Price", num: true, get: (o) => o.price || "—" },
+        { label: "State", get: (o) => pill(STATUS_PILL[o.status] || "dim", o.status) },
+        { label: "Filled", num: true, get: (o) => o.filled },
+        { label: "Avg price", num: true, get: (o) => (o.avg_px && o.avg_px !== "0" ? o.avg_px : "—") },
+        { label: "Reason", get: (o) => (o.status === "filled" ? "" : el("span", { class: "muted", text: o.text })) },
+      ], r.rows, { click: (o) => traceInLog([o.cl_ord_id]), empty: "No orders in this period." }), { wide: true }));
+  };
+  main.append(el("div", { class: "row filters" },
+    field("From", from), field("To", to), field("Symbol", sym), field("State", st),
+    el("button", { class: "primary", text: "Show", onclick: load }),
+    el("button", { text: "Download CSV", onclick: () => { window.location.href = "/api/orders.csv?" + qs(); } })), box);
+  load();
+}
+
 // ---------- fills ----------
 
+// "12-29 16:42:38.123" (UTC): the date picker shows the year.
+const shortTime = (t) => (t ? t.slice(5, 10) + " " + t.slice(11, 23) : "—");
 const today = () => new Date().toISOString().slice(0, 10);
 const FILLS = { day: "", to: "", symbol: "", liquidity: "" };
 
@@ -1079,8 +1132,8 @@ async function fillsView(main) {
         { label: "Avg sell", num: true, get: (x) => x.sell_avg || "—" },
       ], s.symbols || [], { empty: "No fills." }), { w2: true }),
       panel("Fills" + (r.total_rows > r.rows.length ? " (newest " + r.rows.length.toLocaleString() + " of " + r.total_rows.toLocaleString() + "; the CSV has all)" : ""), table([
-        { label: "Time (UTC)", get: (f) => fmtTime(f.time) },
-        { label: "Symbol", get: (f) => el("span", { class: "mono", text: f.symbol }) },
+        { label: "Time (UTC)", get: (f) => el("span", { class: "nowrap", text: shortTime(f.time) }) },
+        { label: "Symbol", get: (f) => el("span", { class: "mono nowrap", text: f.symbol }) },
         { label: "Side", get: (f) => f.side },
         { label: "Qty", num: true, get: (f) => f.qty },
         { label: "Price", num: true, get: (f) => f.px },

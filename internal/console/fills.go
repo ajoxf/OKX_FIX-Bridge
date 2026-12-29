@@ -209,3 +209,35 @@ func csvSafe(s string) string {
 	}
 	return s
 }
+
+// RejectClassText groups reasons whose text differs only in numbers (one
+// line per kind of reason in the summary).
+func RejectClassText(t string) string {
+	b := make([]rune, 0, len(t))
+	inNum := false
+	for _, r := range t {
+		if r >= '0' && r <= '9' || (inNum && (r == '.' || r == ',')) {
+			if !inNum {
+				b = append(b, '#')
+			}
+			inNum = true
+			continue
+		}
+		inNum = false
+		b = append(b, r)
+	}
+	s := string(b)
+	if len(s) > 120 {
+		s = s[:120] + "…"
+	}
+	return s
+}
+
+func sortReasons(r []reasonCount) {
+	sort.Slice(r, func(i, j int) bool {
+		if r[i].Count != r[j].Count {
+			return r[i].Count > r[j].Count
+		}
+		return r[i].Text < r[j].Text
+	})
+}

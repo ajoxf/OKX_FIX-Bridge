@@ -63,3 +63,45 @@ func TestFillsTab(t *testing.T) {
 		t.Fatalf("audit: %+v", a)
 	}
 }
+
+func TestOrdersTab(t *testing.T) {
+	e := newEnv(t)
+	_, vs := e.onboard("vic", RoleViewer)
+	viewer := e.login("vic", vs)
+	at := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	e.be.orderRows = []orders.OrderRow{
+		{Key: "s|c3", ClOrdID: "c3", Symbol: "BTC-USDT", Status: "rejected", Text: "order quantity 0.002 exceeds the limit of 0.001 for BTC-USDT", First: at, Last: at},
+		{Key: "s|c2", ClOrdID: "c2", Symbol: "BTC-USDT", Status: "rejected", Text: "order quantity 0.005 exceeds the limit of 0.001 for BTC-USDT", First: at, Last: at},
+		{Key: "s|c1", ClOrdID: "=c1", Symbol: "BTC-USDT", Status: "filled", Filled: "0.001", AvgPx: "94000", First: at, Last: at},
+	}
+	st, v := viewer.do("GET", "/api/orders?day=2026-12-29&status=rejected&symbol=btc", nil)
+	if st != 200 || v["total_rows"].(float64) != 3 {
+		t.Fatalf("orders: %d %v", st, v)
+	}
+	if q := e.be.lastOrderQuery; q.Status != "rejected" || q.Symbol != "btc" || !q.From.Equal(at.Truncate(24*time.Hour)) {
+		t.Fatalf("query: %+v", q)
+	}
+	sum := v["summary"].(map[string]any)
+	reasons := sum["reasons"].([]any)
+	if sum["by_status"].(map[string]any)["rejected"].(float64) != 2 || len(reasons) != 1 ||
+		reasons[0].(map[string]any)["count"].(float64) != 2 || !strings.Contains(reasons[0].(map[string]any)["text"].(string), "exceeds the limit") {
+		t.Fatalf("summary: %v", sum)
+	}
+	if st, _ := viewer.do("GET", "/api/orders?status=lost", nil); st != 400 {
+		t.Fatalf("bad status: %d", st)
+	}
+	req, _ := http.NewRequest("GET", viewer.e.srv.URL+"/api/orders.csv?day=2026-12-29", nil)
+	resp, err := viewer.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if resp.StatusCode != 200 || len(lines) != 4 || !strings.Contains(lines[1], "'=c1") || !strings.Contains(lines[0], "received_utc") {
+		t.Fatalf("csv:\n%s", b)
+	}
+	if a := e.audits("orders.export"); len(a) != 1 {
+		t.Fatalf("audit: %+v", a)
+	}
+}

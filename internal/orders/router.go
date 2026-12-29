@@ -60,6 +60,8 @@ type Deps struct {
 	// OnFill, when set, gets every new OKX trade of a Nexus order (from the
 	// router's goroutine: it must not block).
 	OnFill func(FillRecord)
+	// OnOrder, when set, gets an order's latest state after each report.
+	OnOrder func(OrderRow)
 	// Journal, when set, is written before every action (write-ahead).
 	Journal Journal
 	// RequireAccountState: reject orders while the OKX account snapshot
@@ -211,6 +213,7 @@ type Router struct {
 	replaying bool // rebuilding from the journal: nothing is sent
 	timings   timingRing
 	fills     fillLog
+	orderLog  orderLog
 	replayOut []Outbox  // reports regenerated during a replay
 	replayAt  time.Time // journal time of the record being replayed
 }
