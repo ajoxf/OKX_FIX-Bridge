@@ -369,7 +369,7 @@ func TestCSRFAndRoles(t *testing.T) {
 	}
 }
 
-func TestRiskChangeApproval(t *testing.T) {
+func TestRiskChangeAppliedAtOnce(t *testing.T) {
 	e := newEnv(t)
 	_, rs := e.onboard("rita", RoleRisk)
 	_, as := e.onboard("ann", RoleAdmin)
@@ -388,21 +388,16 @@ func TestRiskChangeApproval(t *testing.T) {
 	view.Instruments["BTCUSD"] = il
 	view.Clients["NEWCLIENT"] = config.ClientLimits{OrdersPerSecond: 7}
 
-	if st, _ := risk.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": ""}); st != 400 {
+	// Only an admin changes limits now that there is no approval step.
+	if st, _ := risk.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "x", "base_version": 0}); st != 403 {
+		t.Fatalf("risk role changed limits: %d", st)
+	}
+	if st, _ := admin.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": ""}); st != 400 {
 		t.Fatalf("no reason accepted: %d", st)
 	}
-	st, ch := risk.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "client onboarding", "base_version": 0})
-	if st != 200 || ch["status"] != "pending" {
-		t.Fatalf("request: %d %v", st, ch)
-	}
-	id := int64(ch["id"].(float64))
-	// Risk cannot approve.
-	if st, _ := risk.do("POST", fmt.Sprintf("/api/changes/%d/approve", id), map[string]string{}); st != 403 {
-		t.Fatalf("risk approved: %d", st)
-	}
-	st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", id), map[string]string{"note": "ok"})
+	st, out := admin.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "client onboarding", "base_version": 0})
 	if st != 200 || out["status"] != "applied" {
-		t.Fatalf("approve: %d %v", st, out)
+		t.Fatalf("change: %d %v", st, out)
 	}
 	if len(e.be.reloads) != 1 || e.be.applied.Risk.Defaults.MaxOrderNotional.String() != "12345" ||
 		e.be.applied.Risk.Clients["NEWCLIENT"].OrdersPerSecond != 7 {
@@ -413,27 +408,42 @@ func TestRiskChangeApproval(t *testing.T) {
 			t.Fatalf("instrument limit: %s", in.MaxOrderQty)
 		}
 	}
-	// Approving twice is refused; a request on the old version fails.
-	if st, _ := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", id), map[string]string{}); st != 409 {
-		t.Fatalf("double approve: %d", st)
+	// Approving an applied change is refused; a change on an old version fails.
+	if st, _ := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(out["id"].(float64))), map[string]string{}); st != 409 {
+		t.Fatalf("approve applied change: %d", st)
 	}
-	_, ch2 := risk.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "stale", "base_version": 0})
-	if st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch2["id"].(float64))), map[string]string{}); st != 422 ||
+	if st, out := admin.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "stale", "base_version": 0}); st != 422 ||
 		!strings.Contains(out["error"].(string), "changed after this request") {
-		t.Fatalf("stale approve: %d %v", st, out)
+		t.Fatalf("stale change: %d %v", st, out)
 	}
-	// Self-approval is allowed and recorded.
-	_, ch3 := admin.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "self", "base_version": 1})
-	if st, _ := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch3["id"].(float64))), map[string]string{}); st != 200 {
-		t.Fatalf("self approve: %d", st)
+	if _, pend := admin.do("GET", "/api/changes?status=pending", nil); strings.TrimSpace(fmt.Sprint(pend["_raw"])) != "[]" {
+		t.Fatalf("pending left: %v", pend)
 	}
-	ap := e.audits("change.approve")
-	if len(ap) != 3 || !strings.Contains(string(ap[0].Details), `"self_approved":true`) {
-		t.Fatalf("approve audit: %+v", ap)
+	ap := e.audits("change.apply")
+	if len(ap) != 2 || !strings.Contains(string(ap[0].Details), "stale") {
+		t.Fatalf("apply audit: %+v", ap)
 	}
 }
 
-func TestAccountRequestAndTest(t *testing.T) {
+// A change requested before changes were applied at once can still be
+// approved.
+func TestOldPendingChangeApproval(t *testing.T) {
+	e := newEnv(t)
+	_, as := e.onboard("ann", RoleAdmin)
+	admin := e.login("ann", as)
+	_, cur := admin.do("GET", "/api/risk", nil)
+	b, _ := json.Marshal(cur["limits"])
+	ch, err := e.st.CreateChange(context.Background(), Change{Kind: "risk", Target: "limits", Payload: b,
+		Status: ChangePending, RequestedBy: "ann", RequestedAt: time.Now().UTC(), Reason: "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", ch.ID), map[string]string{}); st != 200 || out["status"] != "applied" {
+		t.Fatalf("approve: %d %v", st, out)
+	}
+}
+
+func TestAccountChangeAndTest(t *testing.T) {
 	e := newEnv(t)
 	_, as := e.onboard("ann", RoleAdmin)
 	admin := e.login("ann", as)
@@ -442,13 +452,9 @@ func TestAccountRequestAndTest(t *testing.T) {
 		t.Fatalf("test: %d %v", st, rep)
 	}
 	acct := config.Account{Name: "OKX-SUB2", VaultRef: "okx/sub-02", OrderLinks: 2, MaxOrdersPer2s: 100, CancelAllAfterS: 15, Enabled: true}
-	st, ch := admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "add", "account": acct, "reason": "second sub-account"})
-	if st != 200 {
-		t.Fatalf("request: %d %v", st, ch)
-	}
-	st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch["id"].(float64))), map[string]string{})
-	if st != 200 || !strings.Contains(out["result"].(string), "restart") {
-		t.Fatalf("approve: %d %v", st, out)
+	st, out := admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "add", "account": acct, "reason": "second sub-account"})
+	if st != 200 || out["status"] != "applied" || !strings.Contains(out["result"].(string), "restart") {
+		t.Fatalf("add: %d %v", st, out)
 	}
 	st, ex := admin.do("GET", "/api/exchanges", nil)
 	w := ex["waiting_restart"].([]any)
@@ -466,14 +472,12 @@ func TestAccountRequestAndTest(t *testing.T) {
 	}
 	// Enabling needs a passing connection test.
 	acct.Enabled = true
-	_, ch = admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "edit", "account": acct, "reason": "go live", "base_version": 1})
-	if st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch["id"].(float64))), map[string]string{}); st != 422 ||
+	if st, out := admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "edit", "account": acct, "reason": "go live", "base_version": 1}); st != 422 ||
 		!strings.Contains(out["error"].(string), "vault entry found") {
 		t.Fatalf("enable without a working key: %d %v", st, out)
 	}
 	acct.VaultRef = "okx/good"
-	_, ch = admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "edit", "account": acct, "reason": "go live", "base_version": 1})
-	if st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch["id"].(float64))), map[string]string{}); st != 200 {
+	if st, out := admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "edit", "account": acct, "reason": "go live", "base_version": 1}); st != 200 {
 		t.Fatalf("enable: %d %v", st, out)
 	}
 	if st, _ := admin.do("POST", "/api/exchanges/changes", map[string]any{"action": "add", "account": config.Account{Name: "OKX-UAT", VaultRef: "x", OrderLinks: 1}, "reason": "dup"}); st != 409 {

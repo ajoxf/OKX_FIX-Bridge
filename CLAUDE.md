@@ -132,12 +132,12 @@ Done:
   limit, sessions in Postgres (idle / max age), CSRF token, strict CSP,
   optional allowed_networks; roles viewer/dealer/risk/admin; audit log
   (Postgres + JSON log line); Monitor, Message Log (`internal/msglog`
-  ring of FIX and OKX order messages, masked), Risk & Limits (requests
-  stored as changes; overlay in Postgres applied on approval, at start
+  ring of FIX and OKX order messages, masked), Risk & Limits (changes
+  stored; overlay in Postgres applied when an admin saves, at start
   and at takeover), kill switches incl. new `account` scope, Exchanges
   (connection test: vault, WS login, trade on, withdraw off, IP-bound,
   net mode, clock, balance; add/edit applied at next start; disable =
-  account kill switch), Approvals (any admin incl. self, recorded),
+  account kill switch), no approval step (admin changes apply when saved, audited),
   Users; `-create-user` CLI; production admin port serves only health,
   metrics, pprof (DEVIATIONS #35–42).
 - Console Counterparties page: every FIX session with the details to give
@@ -213,8 +213,8 @@ Decisions taken (change if you disagree):
   FXCubic connects with its ONEZERO provider (oneZero format, own
   sessions); FXCubic maps instruments to Nexus symbols on its side.
 - Console choices (agreed with the business): built-in users + TOTP (no
-  SSO yet), any admin may approve a change including their own
-  (recorded), console reachable from the internet over HTTPS; first
+  SSO yet), no approval step (an admin's change applies when saved,
+  audited; agreed, one user while the system is brought up), console reachable from the internet over HTTPS; first
   release covers login/roles/audit, Monitor + Message Log, Risk + kill
   switches, Exchanges. Console state lives in Postgres (migration 00002);
   pages are plain HTML/JS embedded in the binary (no build step, no
