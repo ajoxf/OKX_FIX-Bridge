@@ -261,6 +261,7 @@ with open(tmp, "w") as f:
 os.chmod(tmp, 0o600)
 os.replace(tmp, "live.env")
 PY
+umask 022
 ok "secrets saved in live.env (only you can read it)"
 unset OKX_KEY OKX_SECRET OKX_PASS
 
@@ -279,8 +280,10 @@ tail, n2 = re.subn(r'("enabled"\s*:\s*)(true|false)', r"\g<1>" + ("true" if mode
 if n1 != 1 or n2 != 1:
     sys.exit("bridge.json: could not find okx.demo or live_test.enabled")
 open(p + ".tmp", "w").write(head + tail)
+os.chmod(p + ".tmp", 0o644)  # Nexus runs as another user inside its container
 os.replace(p + ".tmp", p)
 PY
+chmod 644 bridge.json
 ok "bridge.json set for $MODE"
 
 # ---------------------------------------------------------------- 7. start
