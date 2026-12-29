@@ -3,8 +3,23 @@
 Runs Nexus FIX Bridge and its Postgres on one Linux server with Docker, on a
 **live OKX sub-account** (real funds) in live-test mode, with the operations
 console over HTTPS and the FXCubic sessions. The step-by-step guide for the
-technical team is the "Starting Nexus on a live OKX account" document; the
-short version:
+technical team is the "Starting Nexus on a live OKX account" document.
+
+**Guided setup (no Linux knowledge needed).** On a fresh Ubuntu server, paste:
+
+```sh
+git clone https://github.com/ajoxf/OKX_FIX-Bridge.git && bash OKX_FIX-Bridge/deploy/livetest/setup.sh
+```
+
+`setup.sh` asks demo or live, the console's web name and the OKX key, then
+installs Docker, gets the console certificate (Let's Encrypt, or self-signed
+if port 80 is closed), writes `live.env` (made-up values for the console key,
+database and FIX passwords, kept on every later run), sets `bridge.json` for
+demo or live, starts Nexus and creates the first admin login. Run it again
+at any time, e.g. to switch from demo to live. To install a newer Nexus
+afterwards: `git stash && git pull && git stash pop`, then run it again.
+
+The manual version:
 
 ```sh
 cd deploy/livetest

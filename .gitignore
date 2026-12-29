@@ -11,3 +11,5 @@ docs/*ATFX*.json
 deploy/compose/dev.env
 deploy/livetest/live.env
 deploy/livetest/tls/
+deploy/livetest/.console-name
+deploy/livetest/*.tmp
