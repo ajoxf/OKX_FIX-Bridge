@@ -237,6 +237,15 @@ func (s *Server) SetMargin(key, totalEq, adjEq, imr string) {
 	a.totalEq, a.adjEq, a.imr = totalEq, adjEq, imr
 }
 
+// SetCash sets an account's cash balance in one currency (e.g. a USDT-only
+// live-test sub-account: SetCash(key, "BTC", "0")).
+func (s *Server) SetCash(key, ccy, amount string) {
+	t := s.trading()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.acct(key).cash[ccy] = decimal.RequireFromString(amount)
+}
+
 // Orders returns the clOrdIds of every order the fake has seen.
 func (s *Server) Orders() []string {
 	t := s.trading()
