@@ -50,10 +50,8 @@ type Backend interface {
 	LogonStatus() map[string]LinkLive
 	// OpenOrders is the number of orders working at OKX.
 	OpenOrders() int
-	// Symbols is the symbol map this node runs, with OKX's rules.
+	// Symbols is every market this node offers over FIX, with OKX's rules.
 	Symbols() []SymbolStatus
-	// LookupInstrument asks OKX for one instrument's rules.
-	LookupInstrument(ctx context.Context, instID string) (OKXInstrument, error)
 }
 
 // Setup is set when Nexus could not start trading and runs only the
@@ -200,7 +198,6 @@ func (c *Console) ConfigHook(cfg *config.Config) error {
 // stored risk overlay to cfg and validates the result.
 func ApplyConsoleSettings(st Store, start StartSettings, cfg *config.Config, log *slog.Logger) error {
 	ApplyAccounts(cfg, start.Accounts)
-	ApplySymbols(cfg, start.Symbols)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	o, err := st.Overlay(ctx, OverlayRisk)
@@ -214,6 +211,11 @@ func ApplyConsoleSettings(st Store, start StartSettings, cfg *config.Config, log
 	if skipped := ApplyRisk(cfg, ov); len(skipped) > 0 && log != nil {
 		log.Warn("console risk settings for unknown entries skipped", "entries", skipped)
 	}
+	_, mov, err := loadMarkets(ctx, st)
+	if err != nil {
+		return err
+	}
+	ApplyMarkets(cfg, mov)
 	return cfg.Validate()
 }
 
@@ -355,8 +357,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exchanges/test", c.authed(PermExchanges, false, c.exchangeTest))
 	mux.HandleFunc("POST /api/exchanges/changes", c.authed(PermExchanges, false, c.exchangeRequest))
 	mux.HandleFunc("GET /api/symbols", c.authed(PermView, false, c.symbols))
-	mux.HandleFunc("POST /api/symbols/lookup", c.authed(PermView, false, c.symbolLookup))
-	mux.HandleFunc("POST /api/symbols/changes", c.authed(PermApprove, false, c.symbolRequest))
+	mux.HandleFunc("POST /api/symbols/trading", c.authed(PermApprove, false, c.marketRequest))
 
 	mux.HandleFunc("GET /api/counterparties", c.authed(PermView, false, c.counterparties))
 	mux.HandleFunc("POST /api/counterparties/passwords", c.authed(PermCounterparties, false, c.passwordRequest))
@@ -746,7 +747,6 @@ func (c *Console) baseConfig() (*config.Config, error) {
 		return nil, err
 	}
 	ApplyAccounts(cfg, c.o.Start.Accounts)
-	ApplySymbols(cfg, c.o.Start.Symbols)
 	return cfg, nil
 }
 
@@ -957,8 +957,8 @@ func (c *Console) decide(w http.ResponseWriter, r *http.Request, who *caller, ch
 		result, err = c.applyRisk(r.Context(), ch, who.user.Username)
 	case "account":
 		result, err = c.applyAccount(r.Context(), ch, who.user.Username)
-	case "symbol":
-		result, err = c.applySymbol(r.Context(), ch, who.user.Username)
+	case "market":
+		result, err = c.applyMarket(r.Context(), ch, who.user.Username)
 	case "password":
 		result, passwords, err = c.applyPasswords(r.Context(), ch, who.user.Username)
 	default:

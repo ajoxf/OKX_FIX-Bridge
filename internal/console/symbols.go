@@ -6,57 +6,98 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
-	"time"
-
-	"github.com/shopspring/decimal"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
-	"github.com/ajoxf/OKX_FIX-Bridge/internal/instruments"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 )
 
-// OverlaySymbols holds the symbol map (Nexus symbol → OKX instrument)
-// edited in the console. Like accounts, it is applied when a node starts:
-// the price feeds and order routes are set up then.
-const OverlaySymbols = "symbols"
+// OverlayMarkets holds the trading switch and limits of OKX markets
+// offered under their OKX name (okx_markets), set on the Symbols tab. It is
+// applied at start, on every risk reload and at takeover, like the risk
+// overlay.
+const OverlayMarkets = "markets"
 
-// SymbolsOverlay replaces or adds instruments by Nexus symbol; a null entry
-// removes one (also one from the config file).
-type SymbolsOverlay struct {
-	Symbols map[string]*config.Instrument `json:"symbols,omitempty"`
+// MarketsOverlay replaces markets' limits by symbol (the OKX instId); a
+// null entry removes one (back to prices only).
+type MarketsOverlay struct {
+	Markets map[string]*config.MarketLimits `json:"markets,omitempty"`
 }
 
 // StartSettings are the console settings a node applies only at start.
 type StartSettings struct {
 	Accounts AccountsOverlay
-	Symbols  SymbolsOverlay
 }
 
-// OKXInstrument is OKX's rules for one instrument, as the console shows them.
+// LoadStart reads the settings a node starts with.
+func LoadStart(ctx context.Context, st Store) (StartSettings, error) {
+	a, err := LoadStartAccounts(ctx, st)
+	return StartSettings{Accounts: a}, err
+}
+
+// ApplyMarkets applies ov to c: limits of a symbol configured in the
+// instruments list go to that instrument, the others to risk.markets.
+// Nothing applies when okx_markets is off.
+func ApplyMarkets(c *config.Config, ov MarketsOverlay) {
+	if !c.OKXMarkets.Enabled || len(ov.Markets) == 0 {
+		return
+	}
+	m := map[string]config.MarketLimits{}
+	for k, v := range c.Risk.Markets {
+		m[k] = v
+	}
+	for sym, l := range ov.Markets {
+		own := false
+		for i := range c.Instruments {
+			in := &c.Instruments[i]
+			if in.HubSymbol == sym && l != nil {
+				own = true
+				in.Trading, in.PriceCollarPct, in.MaxOrderQty = l.Trading, l.PriceCollarPct, l.MaxOrderQty
+				in.MaxNetPosition, in.MaxOrderNotional = l.MaxNetPosition, l.MaxOrderNotional
+			}
+		}
+		switch {
+		case own:
+		case l == nil:
+			delete(m, sym)
+		default:
+			m[sym] = *l
+		}
+	}
+	c.Risk.Markets = m
+}
+
+func loadMarkets(ctx context.Context, st Store) (Overlay, MarketsOverlay, error) {
+	o, err := st.Overlay(ctx, OverlayMarkets)
+	if err != nil {
+		return o, MarketsOverlay{}, err
+	}
+	ov, err := decodeOverlay[MarketsOverlay](o)
+	if err != nil {
+		return o, ov, fmt.Errorf("market settings: %w", err)
+	}
+	return o, ov, nil
+}
+
+// OKXInstrument is OKX's rules for one market, as the console shows them.
 type OKXInstrument struct {
 	InstID   string `json:"inst_id"`
 	InstType string `json:"inst_type"`
 	State    string `json:"state"`
 	TickSz   string `json:"tick_sz"`
-	LotSz    string `json:"lot_sz"`
-	MinSz    string `json:"min_sz"`
 	CtVal    string `json:"ct_val,omitempty"`
 	CtValCcy string `json:"ct_val_ccy,omitempty"`
 	// MinBase / StepBase are the smallest order and the order step in base
 	// units (coins, ounces), the unit FIX quantities use.
 	MinBase  string `json:"min_base"`
 	StepBase string `json:"step_base"`
-	Problem  string `json:"problem,omitempty"`
 }
 
 // OKXInstrumentOf converts OKX's rules for the console.
 func OKXInstrumentOf(sp okx.InstrumentSpec) OKXInstrument {
 	o := OKXInstrument{InstID: sp.InstID, InstType: sp.InstType, State: sp.State, TickSz: sp.TickSz.String(),
-		LotSz: sp.LotSz.String(), MinSz: sp.MinSz.String(), CtValCcy: sp.CtValCcy, Problem: sp.Problem,
-		MinBase: sp.MinSz.String(), StepBase: sp.LotSz.String()}
+		CtValCcy: sp.CtValCcy, MinBase: sp.MinSz.String(), StepBase: sp.LotSz.String()}
 	if sp.InstType != "SPOT" && sp.CtVal.IsPositive() {
 		o.CtVal = sp.CtVal.String()
 		o.MinBase, o.StepBase = sp.MinSz.Mul(sp.CtVal).String(), sp.LotSz.Mul(sp.CtVal).String()
@@ -64,167 +105,89 @@ func OKXInstrumentOf(sp okx.InstrumentSpec) OKXInstrument {
 	return o
 }
 
-// SymbolStatus is one symbol the node runs.
+// SymbolStatus is one market the node offers over FIX.
 type SymbolStatus struct {
 	Config config.Instrument `json:"config"`
 	OKX    *OKXInstrument    `json:"okx,omitempty"`
 }
 
-// LoadStart reads the settings a node starts with.
-func LoadStart(ctx context.Context, st Store) (StartSettings, error) {
-	a, err := LoadStartAccounts(ctx, st)
-	if err != nil {
-		return StartSettings{}, err
-	}
-	o, err := st.Overlay(ctx, OverlaySymbols)
-	if err != nil {
-		return StartSettings{}, err
-	}
-	s, err := decodeOverlay[SymbolsOverlay](o)
-	if err != nil {
-		return StartSettings{}, fmt.Errorf("symbol settings: %w", err)
-	}
-	return StartSettings{Accounts: a, Symbols: s}, nil
+// symbolRow is one row of the Symbols tab.
+type symbolRow struct {
+	Symbol  string              `json:"symbol"`
+	Account string              `json:"account"`
+	Prices  bool                `json:"prices"`
+	Limits  config.MarketLimits `json:"limits"`
+	OKX     *OKXInstrument      `json:"okx,omitempty"`
 }
-
-// ApplySymbols applies ov to c. On a live-test node, symbols added or
-// changed in the console join the live-test symbol list (they start with
-// trading off; the per-order value cap still applies); removed ones leave it.
-func ApplySymbols(c *config.Config, ov SymbolsOverlay) {
-	names := make([]string, 0, len(ov.Symbols))
-	for n := range ov.Symbols {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		in := ov.Symbols[n]
-		idx := -1
-		for i := range c.Instruments {
-			if c.Instruments[i].HubSymbol == n {
-				idx = i
-			}
-		}
-		lt := -1
-		for i, s := range c.LiveTest.Symbols {
-			if s == n {
-				lt = i
-			}
-		}
-		if in == nil {
-			if idx >= 0 {
-				c.Instruments = append(c.Instruments[:idx:idx], c.Instruments[idx+1:]...)
-			}
-			if lt >= 0 {
-				c.LiveTest.Symbols = append(c.LiveTest.Symbols[:lt:lt], c.LiveTest.Symbols[lt+1:]...)
-			}
-			continue
-		}
-		x := *in
-		x.HubSymbol = n
-		if idx >= 0 {
-			c.Instruments[idx] = x
-		} else {
-			c.Instruments = append(c.Instruments, x)
-		}
-		if c.LiveTest.Enabled && lt < 0 {
-			c.LiveTest.Symbols = append(c.LiveTest.Symbols, n)
-		}
-	}
-}
-
-// SymbolRequest is the payload of a "symbol" change.
-type SymbolRequest struct {
-	Action string            `json:"action"` // add, edit, remove
-	Symbol config.Instrument `json:"symbol"`
-}
-
-var symbolRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/\-]{0,31}$`)
 
 func (c *Console) symbols(w http.ResponseWriter, r *http.Request, _ *caller) {
-	o, err := c.o.Store.Overlay(r.Context(), OverlaySymbols)
+	cfg, err := c.effectiveConfig(r.Context())
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	ov, _ := decodeOverlay[SymbolsOverlay](o)
-	running := c.o.Backend.Symbols()
-	run := map[string]config.Instrument{}
-	for _, s := range running {
-		run[s.Config.HubSymbol] = s.Config
-	}
-	// Saved in the console, not yet running on this node.
-	type wait struct {
-		Symbol  string             `json:"symbol"`
-		Removed bool               `json:"removed"`
-		Config  *config.Instrument `json:"config,omitempty"`
-	}
-	waiting := []wait{}
-	names := make([]string, 0, len(ov.Symbols))
-	for n := range ov.Symbols {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		in := ov.Symbols[n]
-		cur, ok := run[n]
-		switch {
-		case in == nil && ok:
-			waiting = append(waiting, wait{Symbol: n, Removed: true})
-		case in != nil && (!ok || !sameMapping(cur, *in)):
-			x := *in
-			x.HubSymbol = n
-			waiting = append(waiting, wait{Symbol: n, Config: &x})
-		}
-	}
-	cfg, _ := c.baseConfig()
-	var accts []string
-	lt := map[string]any{"enabled": false}
-	if cfg != nil {
-		for _, a := range cfg.Accounts {
-			accts = append(accts, a.Name)
-		}
-		if cfg.LiveTest.Enabled {
-			lt = map[string]any{"enabled": true, "max_order_notional": cfg.LiveTest.MaxOrderNotional, "symbols": cfg.LiveTest.Symbols}
-		}
-	}
-	sort.Slice(running, func(i, j int) bool { return running[i].Config.HubSymbol < running[j].Config.HubSymbol })
-	writeJSON(w, 200, map[string]any{"symbols": running, "waiting_restart": waiting, "accounts": accts,
-		"live_test": lt, "version": o.Version})
-}
-
-// sameMapping compares what the Symbols tab edits (limits are edited live
-// on Risk & Limits).
-func sameMapping(a, b config.Instrument) bool {
-	return a.InstID == b.InstID && a.InstType == b.InstType && a.TdMode == b.TdMode && a.Account == b.Account &&
-		a.LotMultiplier.Equal(b.LotMultiplier) && a.MarketData == b.MarketData
-}
-
-func (c *Console) symbolLookup(w http.ResponseWriter, r *http.Request, _ *caller) {
-	var in struct {
-		InstID string `json:"inst_id"`
-	}
-	if err := decode(r, &in); err != nil {
-		fail(w, 400, err.Error())
-		return
-	}
-	id := strings.ToUpper(strings.TrimSpace(in.InstID))
-	if id == "" {
-		fail(w, 400, "type an OKX instrument, e.g. BTC-USDT")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	sp, err := c.o.Backend.LookupInstrument(ctx, id)
+	o, _, err := loadMarkets(r.Context(), c.o.Store)
 	if err != nil {
-		fail(w, 422, err.Error())
+		fail(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, sp)
+	rows := []symbolRow{}
+	for _, s := range c.o.Backend.Symbols() {
+		rows = append(rows, symbolRow{Symbol: s.Config.HubSymbol, Account: s.Config.Account, Prices: s.Config.MarketData,
+			Limits: limitsOf(cfg, s.Config.HubSymbol), OKX: s.OKX})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Symbol < rows[j].Symbol })
+	lt := map[string]any{"enabled": false}
+	if cfg.LiveTest.Enabled {
+		lt = map[string]any{"enabled": true, "max_order_notional": cfg.LiveTest.MaxOrderNotional}
+	}
+	writeJSON(w, 200, map[string]any{"symbols": rows, "okx_markets": cfg.OKXMarkets, "live_test": lt, "version": o.Version})
 }
 
-func (c *Console) symbolRequest(w http.ResponseWriter, r *http.Request, who *caller) {
+// effectiveConfig is the config file with the console's settings, as the
+// node runs it.
+func (c *Console) effectiveConfig(ctx context.Context) (*config.Config, error) {
+	cfg, err := c.baseConfig()
+	if err != nil {
+		return nil, err
+	}
+	o, err := c.o.Store.Overlay(ctx, OverlayRisk)
+	if err != nil {
+		return nil, err
+	}
+	rov, err := decodeOverlay[RiskOverlay](o)
+	if err != nil {
+		return nil, err
+	}
+	ApplyRisk(cfg, rov)
+	_, mov, err := loadMarkets(ctx, c.o.Store)
+	if err != nil {
+		return nil, err
+	}
+	ApplyMarkets(cfg, mov)
+	return cfg, nil
+}
+
+// limitsOf is a symbol's trading switch and limits in cfg.
+func limitsOf(cfg *config.Config, sym string) config.MarketLimits {
+	for _, in := range cfg.Instruments {
+		if in.HubSymbol == sym {
+			return config.MarketLimits{Trading: in.Trading, PriceCollarPct: in.PriceCollarPct, MaxOrderQty: in.MaxOrderQty,
+				MaxNetPosition: in.MaxNetPosition, MaxOrderNotional: in.MaxOrderNotional}
+		}
+	}
+	return cfg.Risk.Markets[sym]
+}
+
+// MarketRequest is the payload of a "market" change.
+type MarketRequest struct {
+	Symbol string              `json:"symbol"`
+	Limits config.MarketLimits `json:"limits"`
+}
+
+func (c *Console) marketRequest(w http.ResponseWriter, r *http.Request, who *caller) {
 	var in struct {
-		SymbolRequest
+		MarketRequest
 		Reason      string
 		BaseVersion int64 `json:"base_version"`
 	}
@@ -236,21 +199,27 @@ func (c *Console) symbolRequest(w http.ResponseWriter, r *http.Request, who *cal
 		fail(w, 400, "give a reason")
 		return
 	}
-	s := &in.Symbol
-	s.HubSymbol = strings.TrimSpace(s.HubSymbol)
-	s.InstID = strings.ToUpper(strings.TrimSpace(s.InstID))
-	if !symbolRe.MatchString(s.HubSymbol) {
-		fail(w, 400, "the Nexus symbol must be 1 to 32 letters, digits or . _ / - (e.g. BTCUSD)")
+	known := false
+	for _, s := range c.o.Backend.Symbols() {
+		if s.Config.HubSymbol == in.Symbol {
+			known = true
+		}
+	}
+	if !known {
+		fail(w, 404, "no OKX market "+in.Symbol)
 		return
 	}
-	switch in.Action {
-	case "add", "edit", "remove":
-	default:
-		fail(w, 400, "action must be add, edit or remove")
+	l := in.Limits
+	if l.Trading && (!l.MaxOrderQty.IsPositive() || !l.MaxNetPosition.IsPositive() || !l.PriceCollarPct.IsPositive()) {
+		fail(w, 400, "to trade, give a max order, a max net position and a price collar, each above 0")
 		return
 	}
-	payload, _ := json.Marshal(in.SymbolRequest)
-	ch, err := c.o.Store.CreateChange(r.Context(), Change{Kind: "symbol", Target: in.Action + " " + s.HubSymbol, Payload: payload,
+	payload, _ := json.Marshal(in.MarketRequest)
+	what := "trading off"
+	if l.Trading {
+		what = "trading on"
+	}
+	ch, err := c.o.Store.CreateChange(r.Context(), Change{Kind: "market", Target: in.Symbol + " " + what, Payload: payload,
 		BaseVersion: in.BaseVersion, Status: ChangePending, RequestedBy: who.user.Username, RequestedAt: c.o.Now().UTC(), Reason: in.Reason})
 	if err != nil {
 		fail(w, 500, err.Error())
@@ -259,131 +228,52 @@ func (c *Console) symbolRequest(w http.ResponseWriter, r *http.Request, who *cal
 	c.applyNow(w, r, who, ch)
 }
 
-// currentSymbols is the config as the next start would build it, with the
-// stored symbol overlay.
-func (c *Console) currentSymbols(ctx context.Context) (*config.Config, Overlay, SymbolsOverlay, error) {
-	o, err := c.o.Store.Overlay(ctx, OverlaySymbols)
-	if err != nil {
-		return nil, o, SymbolsOverlay{}, err
-	}
-	ov, err := decodeOverlay[SymbolsOverlay](o)
-	if err != nil {
-		return nil, o, ov, err
-	}
-	if ov.Symbols == nil {
-		ov.Symbols = map[string]*config.Instrument{}
-	}
-	base, err := config.Load(c.o.ConfigPath)
-	if err != nil {
-		return nil, o, ov, err
-	}
-	acc, err := LoadStartAccounts(ctx, c.o.Store) // the accounts the next start will have
-	if err != nil {
-		return nil, o, ov, err
-	}
-	ApplyAccounts(base, acc)
-	ApplySymbols(base, ov)
-	return base, o, ov, nil
-}
-
-func (c *Console) applySymbol(ctx context.Context, ch Change, by string) (string, error) {
-	var req SymbolRequest
+func (c *Console) applyMarket(ctx context.Context, ch Change, by string) (string, error) {
+	var req MarketRequest
 	if err := json.Unmarshal(ch.Payload, &req); err != nil {
 		return "", err
 	}
-	cfg, o, ov, err := c.currentSymbols(ctx)
+	old, ov, err := loadMarkets(ctx, c.o.Store)
 	if err != nil {
 		return "", err
 	}
-	if o.Version != ch.BaseVersion {
+	if old.Version != ch.BaseVersion {
 		return "", errors.New("symbols were changed after this page was opened; open Symbols again")
 	}
-	sym := req.Symbol.HubSymbol
-	var cur *config.Instrument
-	for i := range cfg.Instruments {
-		if cfg.Instruments[i].HubSymbol == sym {
-			cur = &cfg.Instruments[i]
-		}
+	if ov.Markets == nil {
+		ov.Markets = map[string]*config.MarketLimits{}
 	}
-	switch req.Action {
-	case "remove":
-		if cur == nil {
-			return "", fmt.Errorf("there is no symbol %s", sym)
-		}
-		ov.Symbols[sym] = nil
-	case "add", "edit":
-		if req.Action == "add" && cur != nil {
-			return "", fmt.Errorf("%s exists; use Edit", sym)
-		}
-		if req.Action == "edit" && cur == nil {
-			return "", fmt.Errorf("there is no symbol %s", sym)
-		}
-		in := req.Symbol
-		tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		sp, err := c.o.Backend.LookupInstrument(tctx, in.InstID)
-		cancel()
-		if err != nil {
-			return "", err
-		}
-		if sp.Problem != "" {
-			return "", fmt.Errorf("%s cannot be traded through Nexus: %s", in.InstID, sp.Problem)
-		}
-		in.InstType = sp.InstType
-		if in.InstType == "SPOT" {
-			in.TdMode = "cash"
-		} else if in.TdMode != "isolated" {
-			in.TdMode = "cross"
-		}
-		if !in.LotMultiplier.IsPositive() {
-			in.LotMultiplier = decimal.NewFromInt(1)
-		}
-		if cur != nil {
-			// Edit changes the mapping only; limits and trading stay as
-			// they are (Risk & Limits).
-			x := *cur
-			x.InstID, x.InstType, x.TdMode, x.Account, x.LotMultiplier, x.MarketData =
-				in.InstID, in.InstType, in.TdMode, in.Account, in.LotMultiplier, in.MarketData
-			in = x
-		} else {
-			in.Trading = false // turned on in Risk & Limits after the restart
-			if !in.PriceCollarPct.IsPositive() {
-				in.PriceCollarPct = decimal.RequireFromString("0.5")
-			}
-		}
-		for _, other := range cfg.Instruments {
-			if other.HubSymbol != sym && other.InstID == in.InstID {
-				return "", fmt.Errorf("%s is already mapped to %s", in.InstID, other.HubSymbol)
-			}
-		}
-		ov.Symbols[sym] = &in
+	l := req.Limits
+	if !l.Trading && l.MaxOrderQty.IsZero() && l.MaxNetPosition.IsZero() {
+		ov.Markets[req.Symbol] = nil // back to prices only
+	} else {
+		ov.Markets[req.Symbol] = &l
 	}
-	// The whole config must stay valid, or the next start would fail.
-	check, err := config.Load(c.o.ConfigPath)
+	// The whole config must stay valid.
+	check, err := c.effectiveConfig(ctx)
 	if err != nil {
 		return "", err
 	}
-	acc, _ := LoadStartAccounts(ctx, c.o.Store)
-	ApplyAccounts(check, acc)
-	ApplySymbols(check, ov)
+	if !check.OKXMarkets.Enabled {
+		return "", errors.New("okx_markets is off in the config file")
+	}
+	ApplyMarkets(check, ov)
 	if err := check.Validate(); err != nil {
 		return "", err
 	}
 	doc, _ := json.Marshal(ov)
-	if _, err := c.o.Store.PutOverlay(ctx, OverlaySymbols, doc, o.Version, by, c.o.Now().UTC()); err != nil {
+	if _, err := c.o.Store.PutOverlay(ctx, OverlayMarkets, doc, old.Version, by, c.o.Now().UTC()); err != nil {
 		return "", err
 	}
-	msg := "saved; takes effect when Nexus restarts (Restart on Monitor)"
-	if req.Action == "add" {
-		msg += "; trading starts off: turn it on in Risk & Limits after the restart"
+	if err := c.o.Backend.ReloadRisk(fmt.Sprintf("console change #%d by %s", ch.ID, by)); err != nil {
+		if _, rerr := c.o.Store.PutOverlay(ctx, OverlayMarkets, old.Doc, old.Version+1, by+" (rollback)", c.o.Now().UTC()); rerr != nil {
+			c.o.Log.Error("rollback of market settings failed", "err", rerr)
+		}
+		return "", fmt.Errorf("the node refused the change: %w", err)
 	}
-	return msg, nil
-}
-
-// LookupWith looks an instrument up through an OKX instruments source.
-func LookupWith(ctx context.Context, src instruments.Source, instID string) (OKXInstrument, error) {
-	sp, err := instruments.Lookup(ctx, src, instID)
-	if err != nil {
-		return OKXInstrument{}, err
+	if l.Trading {
+		return fmt.Sprintf("%s: trading on now (max order %s, max net position %s, collar %s%%)", req.Symbol,
+			l.MaxOrderQty, l.MaxNetPosition, l.PriceCollarPct), nil
 	}
-	return OKXInstrumentOf(sp), nil
+	return req.Symbol + ": trading off now, prices only", nil
 }

@@ -142,9 +142,3 @@ func (s *SetupBackend) Symbols() []console.SymbolStatus {
 	}
 	return out
 }
-
-// LookupInstrument implements console.Backend (public OKX data: works
-// without a key).
-func (s *SetupBackend) LookupInstrument(ctx context.Context, instID string) (console.OKXInstrument, error) {
-	return console.LookupWith(ctx, s.rest, instID)
-}

@@ -33,6 +33,7 @@ type Config struct {
 	OKX         OKXConfig     `json:"okx"`
 	Accounts    []Account     `json:"accounts"`
 	Instruments []Instrument  `json:"instruments"`
+	OKXMarkets  OKXMarkets    `json:"okx_markets"`
 	MarketData  MarketData    `json:"market_data"`
 	Orders      OrderSettings `json:"orders"`
 	Secrets     SecretsConfig `json:"secrets"`
@@ -65,6 +66,31 @@ type Risk struct {
 	// Groups overrides the defaults per client group (the group part of 583
 	// on FXCubic sessions) for clients without their own entry.
 	Groups map[string]ClientLimits `json:"groups"`
+	// Markets are the limits of OKX markets offered under their OKX name
+	// (okx_markets), by instId. A market without an entry, or with
+	// trading false, gets prices only.
+	Markets map[string]MarketLimits `json:"markets"`
+}
+
+// OKXMarkets offers every OKX market of the listed types over FIX under
+// its OKX name (BTC-USDT, XAU-USDT-SWAP, BTC-USDT-250627): prices for all,
+// trading only for markets switched on in risk.markets. Instruments in the
+// instruments list keep their own settings.
+type OKXMarkets struct {
+	Enabled bool     `json:"enabled"`
+	Types   []string `json:"types"`   // SPOT, SWAP, FUTURES
+	Account string   `json:"account"` // OKX account the orders go to
+	TdMode  string   `json:"td_mode"` // derivatives: cross (default) or isolated; spot is cash
+}
+
+// MarketLimits are one OKX market's trading switch and limits (base units;
+// notional in the quote currency).
+type MarketLimits struct {
+	Trading          bool            `json:"trading"`
+	PriceCollarPct   decimal.Decimal `json:"price_collar_pct"`
+	MaxOrderQty      decimal.Decimal `json:"max_order_qty"`
+	MaxNetPosition   decimal.Decimal `json:"max_net_position"`
+	MaxOrderNotional decimal.Decimal `json:"max_order_notional"`
 }
 
 // ClientLimits are per-client pre-trade limits.
@@ -465,6 +491,9 @@ func (c *Config) applyDefaults() {
 			a.CancelAllAfterS = 15
 		}
 	}
+	if c.OKXMarkets.Enabled && c.OKXMarkets.TdMode == "" {
+		c.OKXMarkets.TdMode = "cross"
+	}
 	for i := range c.Instruments {
 		in := &c.Instruments[i]
 		if in.LotMultiplier.IsZero() {
@@ -586,7 +615,7 @@ func (c *Config) Validate() error {
 		if !c.LiveTest.MaxOrderNotional.IsPositive() {
 			add("live_test.max_order_notional must be > 0")
 		}
-		if len(c.LiveTest.Symbols) == 0 {
+		if len(c.LiveTest.Symbols) == 0 && !c.OKXMarkets.Enabled {
 			add("live_test.symbols must list the symbols allowed to trade")
 		}
 	}
@@ -751,8 +780,36 @@ func (c *Config) Validate() error {
 			add("instruments[%d].max_order_notional must not be negative", i)
 		}
 	}
+	if m := c.OKXMarkets; m.Enabled {
+		if !accounts[m.Account] {
+			add("okx_markets.account %q is not a configured account", m.Account)
+		}
+		if len(m.Types) == 0 {
+			add("okx_markets.types must list SPOT, SWAP and/or FUTURES")
+		}
+		for _, t := range m.Types {
+			if t != "SPOT" && t != "SWAP" && t != "FUTURES" {
+				add("okx_markets.types: %q must be SPOT, SWAP or FUTURES", t)
+			}
+		}
+		if m.TdMode != "" && m.TdMode != "cross" && m.TdMode != "isolated" {
+			add("okx_markets.td_mode must be cross or isolated")
+		}
+	}
+	for k, l := range c.Risk.Markets {
+		if !c.OKXMarkets.Enabled {
+			add("risk.markets needs okx_markets.enabled")
+			break
+		}
+		if l.PriceCollarPct.IsNegative() || l.MaxOrderQty.IsNegative() || l.MaxNetPosition.IsNegative() || l.MaxOrderNotional.IsNegative() {
+			add("risk.markets.%s: limits must not be negative", k)
+		}
+		if l.Trading && (!l.MaxOrderQty.IsPositive() || !l.MaxNetPosition.IsPositive() || !l.PriceCollarPct.IsPositive()) {
+			add("risk.markets.%s: trading needs max_order_qty, max_net_position and price_collar_pct > 0", k)
+		}
+	}
 	for _, sym := range c.LiveTest.Symbols {
-		if !symbols[sym] {
+		if !symbols[sym] && !c.OKXMarkets.Enabled {
 			add("live_test.symbols: %q is not a configured instrument", sym)
 		}
 	}

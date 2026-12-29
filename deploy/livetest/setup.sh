@@ -342,7 +342,7 @@ cat <<EOF
   the OKX key) and has a Retry button: no more commands needed.
 
   Next: the checks in Step 7 of the guide, then FXCubic in Step 8 (the
-  console's Counterparties page makes the FXCubic passwords).
+  console's FIX Connections page makes the FXCubic passwords).
 
   The AWS security group must allow port 8443 from your office for the
   console, and 10538-10539 from FXCubic's addresses only.

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 )
@@ -29,9 +31,10 @@ type Entry struct {
 
 // Service is a concurrency-safe instrument cache.
 type Service struct {
-	src Source
-	cfg []config.Instrument
-	log *slog.Logger
+	src     Source
+	cfg     []config.Instrument
+	markets config.OKXMarkets
+	log     *slog.Logger
 
 	mu       sync.RWMutex
 	byHub    map[string]Entry
@@ -47,6 +50,25 @@ func New(src Source, cfg []config.Instrument, log *slog.Logger) *Service {
 	return &Service{src: src, cfg: cfg, log: log}
 }
 
+// SetMarkets offers every OKX market of m.Types under its OKX name (call
+// before Load). Such markets get prices; trading is decided by the risk
+// limits (risk.markets).
+func (s *Service) SetMarkets(m config.OKXMarkets) { s.markets = m }
+
+// MarketConfig is the instrument config an OKX market gets under its OKX
+// name: its own instId as symbol, the markets account, trading off.
+func MarketConfig(sp okx.InstrumentSpec, m config.OKXMarkets) config.Instrument {
+	td := "cash"
+	if sp.InstType != "SPOT" {
+		td = m.TdMode
+		if td == "" {
+			td = "cross"
+		}
+	}
+	return config.Instrument{HubSymbol: sp.InstID, InstID: sp.InstID, InstType: sp.InstType, TdMode: td, Account: m.Account,
+		LotMultiplier: decimal.NewFromInt(1), MarketData: true}
+}
+
 // Load fetches every instType in use and rebuilds the cache. It fails if any
 // configured instrument is missing on OKX, so a typo never goes live. On a
 // failed refresh the previous cache stays in place.
@@ -54,6 +76,11 @@ func (s *Service) Load(ctx context.Context) error {
 	types := map[string]bool{}
 	for _, in := range s.cfg {
 		types[in.InstType] = true
+	}
+	if s.markets.Enabled {
+		for _, t := range s.markets.Types {
+			types[t] = true
+		}
 	}
 	specs := map[string]okx.InstrumentSpec{}
 	for t := range types {
@@ -83,6 +110,26 @@ func (s *Service) Load(ctx context.Context) error {
 		byInst[in.InstID] = e
 		if sp.State != "live" {
 			s.log.Warn("okx instrument not live", "inst", sp.InstID, "state", sp.State)
+		}
+	}
+	if s.markets.Enabled {
+		want := map[string]bool{}
+		for _, t := range s.markets.Types {
+			want[t] = true
+		}
+		for _, sp := range specs {
+			if !want[sp.InstType] || sp.Problem != "" {
+				continue
+			}
+			if _, ok := byInst[sp.InstID]; ok {
+				continue // configured under its own symbol
+			}
+			if _, ok := byHub[sp.InstID]; ok {
+				continue
+			}
+			e := Entry{Config: MarketConfig(sp, s.markets), Spec: sp}
+			byHub[sp.InstID] = e
+			byInst[sp.InstID] = e
 		}
 	}
 	s.mu.Lock()

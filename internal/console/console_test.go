@@ -45,6 +45,14 @@ type fakeBackend struct {
 	cpApplied []string
 	cpErr     error
 	open      int
+	cfgPath   string // "" = examplePath
+}
+
+func (b *fakeBackend) path() string {
+	if b.cfgPath != "" {
+		return b.cfgPath
+	}
+	return examplePath
 }
 
 func (b *fakeBackend) Monitor() any { return map[string]string{"status": "fine"} }
@@ -64,24 +72,24 @@ func (b *fakeBackend) SetKill(k orders.KillSwitch) (int, error) {
 }
 func (b *fakeBackend) CancelAll(string) int { return 3 }
 func (b *fakeBackend) Symbols() []SymbolStatus {
-	cfg, _ := config.Load(examplePath)
+	cfg, _ := config.Load(b.path())
 	out := []SymbolStatus{}
+	have := map[string]bool{}
 	for _, in := range cfg.Instruments {
 		o := OKXInstrumentOf(fakeSpec(in.InstID))
 		out = append(out, SymbolStatus{Config: in, OKX: &o})
+		have[in.InstID] = true
+	}
+	if cfg.OKXMarkets.Enabled {
+		for _, id := range []string{"SOL-USDT", "BTC-USDT-SWAP", "XAU-USDT-SWAP", "BTC-USDT-250627"} {
+			if !have[id] {
+				sp := fakeSpec(id)
+				o := OKXInstrumentOf(sp)
+				out = append(out, SymbolStatus{Config: instruments.MarketConfig(sp, cfg.OKXMarkets), OKX: &o})
+			}
+		}
 	}
 	return out
-}
-func (b *fakeBackend) LookupInstrument(_ context.Context, id string) (OKXInstrument, error) {
-	switch id {
-	case "NOPE-USDT":
-		return OKXInstrument{}, fmt.Errorf("OKX has no instrument %s", id)
-	case "BTC-USD-SWAP":
-		sp := fakeSpec(id)
-		sp.Problem = "inverse contract"
-		return OKXInstrumentOf(sp), nil
-	}
-	return OKXInstrumentOf(fakeSpec(id)), nil
 }
 
 func fakeSpec(id string) okx.InstrumentSpec {
@@ -93,7 +101,7 @@ func fakeSpec(id string) okx.InstrumentSpec {
 	return sp
 }
 func (b *fakeBackend) ReloadRisk(by string) error {
-	cfg, err := config.Load(examplePath)
+	cfg, err := config.Load(b.path())
 	if err != nil {
 		return err
 	}

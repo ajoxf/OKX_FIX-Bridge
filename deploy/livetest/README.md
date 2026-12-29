@@ -45,11 +45,11 @@ cd deploy/livetest
 cp live.env.example live.env && chmod 600 live.env   # fill in every CHANGE
 mkdir -p tls && cp /path/console.crt /path/console.key tls/
 # edit bridge.json if needed: CompIDs, caps (FXCubic's passwords can be
-# made later in the console: Counterparties)
+# made later in the console: FIX Connections)
 docker compose up --build -d
 docker compose exec bridge nexus-fix-bridge -config /etc/nexus/bridge.json -create-user <name> -role admin
-docker compose exec bridge live-check -symbol BTCUSD -qty 0.0001        # no-fill checks
-docker compose exec bridge live-check -symbol BTCUSD -qty 0.0001 -fill  # one tiny round trip
+docker compose exec bridge live-check -symbol BTC-USDT -qty 0.0001        # no-fill checks
+docker compose exec bridge live-check -symbol BTC-USDT -qty 0.0001 -fill  # one tiny round trip
 ```
 
 Safety caps in `bridge.json` (all enforced before an order reaches OKX):
@@ -57,13 +57,14 @@ Safety caps in `bridge.json` (all enforced before an order reaches OKX):
 | Guard | Value in the kit |
 | --- | --- |
 | Start needs `BRIDGE_CONFIRM_LIVE_FUNDS=yes` in `live.env` | off (`no`) |
-| Symbols allowed to trade (`live_test.symbols`) | BTCUSD |
+| Markets offered | every OKX spot, swap and futures market, by its OKX name (`okx_markets`) |
+| Markets allowed to trade | those switched on (Symbols tab, or `risk.markets`): BTC-USDT |
 | Value per order (`live_test.max_order_notional`) | 100 USDT |
 | Size per order (`max_order_qty`) | 0.001 BTC |
 | Net position per symbol (`max_net_position`) | 0.005 BTC, **including BTC already in the sub-account** |
 | Price collar vs OKX mid | 0.5% |
 | Client limits | 500 USDT per order, 2,000 USDT per minute, 20 orders per second |
-| XAUUSD | prices only (`trading: false`) |
+| Every other market | prices only, until trading is switched on |
 
 Keep only USDT in the test sub-account: BTC already held counts towards the
 net position limit and blocks buys.

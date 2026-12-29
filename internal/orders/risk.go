@@ -23,6 +23,10 @@ type RiskConfig struct {
 	Groups      map[string]config.ClientLimits
 	Floors      map[string]decimal.Decimal // account -> free margin floor (USD)
 	Instruments map[string]InstLimits      // Hub symbol -> limits
+	// Markets are OKX markets (okx_markets) switched on for trading by
+	// risk.markets; on a live-test node they may trade without being in
+	// live_test.symbols (the value cap still applies).
+	Markets map[string]bool
 }
 
 // InstLimits are the per-instrument limits that can change at run time.
@@ -44,6 +48,19 @@ func RiskFromConfig(c *config.Config) RiskConfig {
 	for _, in := range c.Instruments {
 		rc.Instruments[in.HubSymbol] = InstLimits{Trading: in.Trading, MaxOrderQty: in.MaxOrderQty, MaxNetPosition: in.MaxNetPosition,
 			MaxOrderNotional: in.MaxOrderNotional, PriceCollarPct: in.PriceCollarPct}
+	}
+	if c.OKXMarkets.Enabled {
+		rc.Markets = map[string]bool{}
+		for sym, l := range c.Risk.Markets {
+			if _, own := rc.Instruments[sym]; own {
+				continue // an instrument configured under this name keeps its limits
+			}
+			rc.Instruments[sym] = InstLimits{Trading: l.Trading, MaxOrderQty: l.MaxOrderQty, MaxNetPosition: l.MaxNetPosition,
+				MaxOrderNotional: l.MaxOrderNotional, PriceCollarPct: l.PriceCollarPct}
+			if l.Trading {
+				rc.Markets[sym] = true
+			}
+		}
 	}
 	return rc
 }
@@ -246,10 +263,17 @@ func (r *Router) Positions() []PositionView {
 		for _, e := range r.d.Instruments.All() {
 			acct := r.route("", e.Config.HubSymbol, e.Config.Account)
 			k := acct + "|" + e.Config.HubSymbol
-			if !seen[k] {
-				seen[k] = true
-				out = append(out, r.position(acct, e))
+			if seen[k] {
+				continue
 			}
+			seen[k] = true
+			pv := r.position(acct, e)
+			// Of the OKX markets offered under their own name (hundreds),
+			// list only those switched on or with a position.
+			if _, set := r.risk.cfg.Instruments[e.Config.HubSymbol]; !set && pv.Position.IsZero() && pv.WorkingBuy.IsZero() && pv.WorkingSell.IsZero() {
+				continue
+			}
+			out = append(out, pv)
 		}
 	})
 	sort.Slice(out, func(i, j int) bool {

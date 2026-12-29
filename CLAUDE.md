@@ -156,8 +156,10 @@ Done:
   with working orders; exit 0, Docker restarts). Live-test kit on AWS
   Secrets Manager with `secrets.env_fallback` (`secrets.Chain`), guided
   `deploy/livetest/setup.sh` (DEVIATIONS #45–47). No approval step
-  (admin changes apply when saved, audited); Symbols tab (symbol map in
-  Postgres, applied at restart, DEVIATIONS #48); Counterparties page
+  (admin changes apply when saved, audited); Symbols tab: every OKX market under
+  its OKX name (`okx_markets`; FXCubic maps 1:1), prices for all, trading
+  switched on per market with limits (`risk.markets` + `markets` overlay,
+  live; DEVIATIONS #48); Settings tab = Risk & Limits + Users; Counterparties page
   renamed FIX Connections; speed on Monitor (prices: OKX → Nexus and
   Nexus → FIX ms per symbol; orders: FIX → OKX, OKX answer, total ms for
   the latest 200). Next: an Update button
@@ -216,7 +218,7 @@ Decisions taken (change if you disagree):
   (applied at once without an approval step, shown once; AWS Secrets Manager, sealed in Postgres with
   the env provider); admin only.
   FXCubic connects with its ONEZERO provider (oneZero format, own
-  sessions); FXCubic maps instruments to Nexus symbols on its side.
+  sessions); FXCubic maps its instruments 1:1 to OKX market names (okx_markets).
 - Console choices (agreed with the business): built-in users + TOTP (no
   SSO yet), no approval step (an admin's change applies when saved,
   audited; agreed, one user while the system is brought up), console reachable from the internet over HTTPS; first
