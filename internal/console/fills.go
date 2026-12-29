@@ -74,7 +74,7 @@ func parseFillQuery(r *http.Request) (FillQuery, error) {
 		to = t.AddDate(0, 0, 1)
 	}
 	if to.Sub(from) > 93*24*time.Hour {
-		return FillQuery{}, fmt.Errorf("at most 93 days at a time")
+		return FillQuery{}, fmt.Errorf("The period cannot exceed 93 days")
 	}
 	q := FillQuery{From: from, To: to, Symbol: strings.TrimSpace(v.Get("symbol")), Liquidity: v.Get("liquidity")}
 	if q.Liquidity != "" && q.Liquidity != "maker" && q.Liquidity != "taker" {

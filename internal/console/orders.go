@@ -33,7 +33,7 @@ func parseOrderQuery(r *http.Request) (OrderQuery, error) {
 	}
 	st := r.URL.Query().Get("status")
 	if !orderStatuses[st] {
-		return OrderQuery{}, fmt.Errorf("status must be filled, part filled, cancelled, rejected, working or replaced")
+		return OrderQuery{}, fmt.Errorf("State must be filled, part filled, cancelled, rejected, working or replaced")
 	}
 	return OrderQuery{From: fq.From, To: fq.To, Symbol: fq.Symbol, Status: st}, nil
 }

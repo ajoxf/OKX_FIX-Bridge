@@ -422,7 +422,7 @@ func (c *Console) authed(perm string, setupOK bool, f authedFunc) http.HandlerFu
 	return func(w http.ResponseWriter, r *http.Request) {
 		ck, err := r.Cookie(c.cookieName())
 		if err != nil || ck.Value == "" {
-			fail(w, http.StatusUnauthorized, "not logged in")
+			fail(w, http.StatusUnauthorized, "Not signed in")
 			return
 		}
 		h := hashToken(ck.Value)
@@ -432,12 +432,12 @@ func (c *Console) authed(perm string, setupOK bool, f authedFunc) http.HandlerFu
 			if err == nil {
 				_ = c.o.Store.DeleteSession(r.Context(), h)
 			}
-			fail(w, http.StatusUnauthorized, "session expired; log in again")
+			fail(w, http.StatusUnauthorized, "Your session has expired. Please sign in again")
 			return
 		}
 		u, err := c.o.Store.UserByID(r.Context(), s.UserID)
 		if err != nil || u.Disabled {
-			fail(w, http.StatusUnauthorized, "session expired; log in again")
+			fail(w, http.StatusUnauthorized, "Your session has expired. Please sign in again")
 			return
 		}
 		who := &caller{user: u, sess: s, ip: clientIP(r)}
@@ -445,17 +445,17 @@ func (c *Console) authed(perm string, setupOK bool, f authedFunc) http.HandlerFu
 			if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.CSRF)) != 1 ||
 				!strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 				c.audit(r, who, "", "", "csrf.rejected", r.URL.Path, "denied", nil)
-				fail(w, http.StatusForbidden, "missing or wrong request token; reload the page")
+				fail(w, http.StatusForbidden, "Your session token is missing or invalid. Reload the page")
 				return
 			}
 		}
 		if s.SetupOnly && !setupOK {
-			fail(w, http.StatusForbidden, "finish setting your password and authenticator first")
+			fail(w, http.StatusForbidden, "Complete your password and authenticator setup first")
 			return
 		}
 		if perm != "" && !Can(u.Role, perm) {
 			c.audit(r, who, "", "", "denied", r.Method+" "+r.URL.Path, "denied", map[string]string{"needs": perm})
-			fail(w, http.StatusForbidden, "your role ("+u.Role+") cannot do this")
+			fail(w, http.StatusForbidden, "Your role ("+u.Role+") does not permit this action")
 			return
 		}
 		if now.Sub(s.LastSeen) > time.Minute {
@@ -499,7 +499,7 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if c.ipLimited(ip) {
 		c.audit(r, nil, "", "", "login", "", "denied", map[string]string{"why": "too many attempts from this address"})
-		fail(w, http.StatusTooManyRequests, "too many login attempts; wait a few minutes")
+		fail(w, http.StatusTooManyRequests, "Too many sign-in attempts. Please wait a few minutes")
 		return
 	}
 	var in struct {
@@ -554,7 +554,7 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 		secret, err := c.o.Sealer.Open(u.TOTPSecret)
 		if err != nil {
 			c.o.Log.Error("cannot open authenticator secret", "user", u.Username, "err", err)
-			fail(w, 500, "authenticator data cannot be read; ask an admin to reset your authenticator")
+			fail(w, 500, "Authenticator data cannot be read. Ask an administrator to reset your authenticator")
 			return
 		}
 		step, ok := VerifyTOTP(secret, in.Code, now, u.TOTPLastStep)
@@ -571,12 +571,12 @@ func (c *Console) login(w http.ResponseWriter, r *http.Request) {
 		u.LastLogin = &t
 	}
 	if err := c.o.Store.UpdateUser(ctx, u); err != nil {
-		fail(w, 500, "login failed: "+err.Error())
+		fail(w, 500, "Sign-in failed: "+err.Error())
 		return
 	}
 	csrf, err := c.startSession(w, r, u, setup)
 	if err != nil {
-		fail(w, 500, "login failed: "+err.Error())
+		fail(w, 500, "Sign-in failed: "+err.Error())
 		return
 	}
 	outcome := "ok"
@@ -639,11 +639,11 @@ func (c *Console) setPassword(w http.ResponseWriter, r *http.Request, who *calle
 	u := who.user
 	if !PasswordOK(u.PwHash, in.Current) {
 		c.audit(r, who, "", "", "password.change", u.Username, "failed", map[string]string{"why": "wrong current password"})
-		fail(w, 400, "current password is wrong")
+		fail(w, 400, "The current password is incorrect")
 		return
 	}
 	if in.New == in.Current {
-		fail(w, 400, "choose a new password")
+		fail(w, 400, "Choose a new password")
 		return
 	}
 	h, err := HashPassword(in.New)
@@ -681,7 +681,7 @@ func (c *Console) finishSetup(w http.ResponseWriter, r *http.Request, u User) {
 
 func (c *Console) totpBegin(w http.ResponseWriter, _ *http.Request, who *caller) {
 	if who.user.Enrolled() {
-		fail(w, 409, "an authenticator is already set; an admin can reset it")
+		fail(w, 409, "An authenticator is already set up. An administrator can reset it")
 		return
 	}
 	s := NewTOTPSecret()
@@ -696,16 +696,16 @@ func (c *Console) totpConfirm(w http.ResponseWriter, r *http.Request, who *calle
 	}
 	u := who.user
 	if u.Enrolled() {
-		fail(w, 409, "an authenticator is already set")
+		fail(w, 409, "An authenticator is already set up")
 		return
 	}
 	if _, err := decodeTOTPSecret(in.Secret); err != nil || len(in.Secret) < 16 {
-		fail(w, 400, "bad authenticator key")
+		fail(w, 400, "Invalid authenticator key")
 		return
 	}
 	step, ok := VerifyTOTP(in.Secret, in.Code, c.o.Now(), 0)
 	if !ok {
-		fail(w, 400, "the code does not match; check the phone's clock and try the next code")
+		fail(w, 400, "The code is incorrect. Check that your phone's clock is correct and try the next code")
 		return
 	}
 	u.TOTPSecret, u.TOTPLastStep = c.o.Sealer.Seal(strings.ToUpper(in.Secret)), step
@@ -826,17 +826,17 @@ func (c *Console) kill(w http.ResponseWriter, r *http.Request, who *caller) {
 	target := in.Scope + ":" + in.Value
 	if in.Scope == "global" && !Can(who.user.Role, PermKillGlobal) {
 		c.audit(r, who, "", "", "kill", "global", "denied", nil)
-		fail(w, 403, "your role ("+who.user.Role+") cannot use the global kill switch")
+		fail(w, 403, "Your role ("+who.user.Role+") does not permit the global kill switch")
 		return
 	}
 	// Turning an account back on is an Exchanges decision (admin).
 	if in.Scope == "account" && !in.On && !Can(who.user.Role, PermExchanges) {
 		c.audit(r, who, "", "", "kill.off", target, "denied", nil)
-		fail(w, 403, "only an admin can enable an OKX account again")
+		fail(w, 403, "Only an administrator can re-enable an OKX account")
 		return
 	}
 	if in.On && strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	k := orders.KillSwitch{Scope: in.Scope, Value: in.Value, On: in.On, Reason: in.Reason, By: who.user.Username + " (console)"}
@@ -869,7 +869,7 @@ func (c *Console) cancelAll(w http.ResponseWriter, r *http.Request, who *caller)
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	n := c.o.Backend.CancelAll("cancel all by " + who.user.Username + ": " + in.Reason)
@@ -888,7 +888,7 @@ func (c *Console) riskRequest(w http.ResponseWriter, r *http.Request, who *calle
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	if err := CheckRiskView(in.Limits); err != nil {
@@ -923,11 +923,11 @@ func (c *Console) changeOf(w http.ResponseWriter, r *http.Request) (Change, stri
 	}
 	ch, err := c.o.Store.Change(r.Context(), id)
 	if err != nil {
-		fail(w, 404, "no such change")
+		fail(w, 404, "Change not found")
 		return Change{}, "", false
 	}
 	if ch.Status != ChangePending {
-		fail(w, 409, "change #"+strconv.FormatInt(id, 10)+" is already "+ch.Status)
+		fail(w, 409, "Change #"+strconv.FormatInt(id, 10)+" is already "+ch.Status)
 		return Change{}, "", false
 	}
 	return ch, in.Note, true
@@ -1029,7 +1029,7 @@ func (c *Console) applyRisk(ctx context.Context, ch Change, by string) (string, 
 		return "", err
 	}
 	if old.Version != ch.BaseVersion {
-		return "", errors.New("limits were changed after this request was made; request again from the current limits")
+		return "", errors.New("The limits were changed by another user. Reload and try again")
 	}
 	doc, _ := json.Marshal(ov)
 	if _, err := c.o.Store.PutOverlay(ctx, OverlayRisk, doc, old.Version, by, c.o.Now().UTC()); err != nil {
@@ -1065,7 +1065,7 @@ func (c *Console) applyAccount(ctx context.Context, ch Change, by string) (strin
 		return "", err
 	}
 	if o.Version != ch.BaseVersion {
-		return "", errors.New("accounts were changed after this request was made; request again")
+		return "", errors.New("Exchange accounts were changed by another user. Reload and try again")
 	}
 	ov, err := decodeOverlay[AccountsOverlay](o)
 	if err != nil {
@@ -1157,7 +1157,7 @@ func (c *Console) exchangeTest(w http.ResponseWriter, r *http.Request, who *call
 		return
 	}
 	if strings.TrimSpace(in.VaultRef) == "" {
-		fail(w, 400, "vault entry name is required")
+		fail(w, 400, "AWS secret name is required")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -1185,11 +1185,11 @@ func (c *Console) exchangeRequest(w http.ResponseWriter, r *http.Request, who *c
 	a := &in.Account
 	a.Name, a.VaultRef = strings.TrimSpace(a.Name), strings.TrimSpace(a.VaultRef)
 	if a.Name == "" || a.VaultRef == "" {
-		fail(w, 400, "name and vault entry are required")
+		fail(w, 400, "Account name and AWS secret name are required")
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	known := false
@@ -1201,7 +1201,7 @@ func (c *Console) exchangeRequest(w http.ResponseWriter, r *http.Request, who *c
 	switch in.Action {
 	case "add":
 		if known {
-			fail(w, 409, "an account named "+a.Name+" exists; use edit")
+			fail(w, 409, "An account named "+a.Name+" already exists. Use Edit")
 			return
 		}
 		a.Enabled = false // a new account starts disabled; enabling is a second change
@@ -1210,7 +1210,7 @@ func (c *Console) exchangeRequest(w http.ResponseWriter, r *http.Request, who *c
 			o, _ := c.o.Store.Overlay(r.Context(), OverlayAccounts)
 			ov, _ := decodeOverlay[AccountsOverlay](o)
 			if _, ok := ov.Accounts[a.Name]; !ok {
-				fail(w, 404, "no account named "+a.Name)
+				fail(w, 404, "Account not found: "+a.Name)
 				return
 			}
 		}
@@ -1219,7 +1219,7 @@ func (c *Console) exchangeRequest(w http.ResponseWriter, r *http.Request, who *c
 		return
 	}
 	if a.OrderLinks < 1 || a.OrderLinks > 8 {
-		fail(w, 400, "order links must be 1 to 8")
+		fail(w, 400, "Order links must be between 1 and 8")
 		return
 	}
 	payload, _ := json.Marshal(AccountRequest{Action: in.Action, Account: *a})
@@ -1298,17 +1298,17 @@ func (c *Console) userCreate(w http.ResponseWriter, r *http.Request, who *caller
 	}
 	in.Username = strings.ToLower(strings.TrimSpace(in.Username))
 	if !validUsername(in.Username) {
-		fail(w, 400, "username: 2-64 characters, lower-case letters, digits and . _ - @")
+		fail(w, 400, "Username must be 2–64 characters: lower-case letters, digits and . _ - @")
 		return
 	}
 	if !ValidRole(in.Role) {
-		fail(w, 400, "role must be viewer, dealer, risk or admin")
+		fail(w, 400, "Role must be viewer, dealer, risk or admin")
 		return
 	}
 	u, temp, err := CreateUser(r.Context(), c.o.Store, in.Username, in.Role, who.user.Username, c.o.Now())
 	if err != nil {
 		if errors.Is(err, ErrExists) {
-			fail(w, 409, "that username exists")
+			fail(w, 409, "This username already exists")
 			return
 		}
 		fail(w, 500, err.Error())
@@ -1334,7 +1334,7 @@ func (c *Console) userOf(w http.ResponseWriter, r *http.Request) (User, bool) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	u, err := c.o.Store.UserByID(r.Context(), id)
 	if err != nil {
-		fail(w, 404, "no such user")
+		fail(w, 404, "User not found")
 		return User{}, false
 	}
 	return u, true
@@ -1365,22 +1365,22 @@ func (c *Console) userUpdate(w http.ResponseWriter, r *http.Request, who *caller
 	before := map[string]any{"role": u.Role, "disabled": u.Disabled}
 	if in.Role != nil && *in.Role != u.Role {
 		if !ValidRole(*in.Role) {
-			fail(w, 400, "role must be viewer, dealer, risk or admin")
+			fail(w, 400, "Role must be viewer, dealer, risk or admin")
 			return
 		}
 		if c.lastAdmin(r.Context(), u) {
-			fail(w, 409, "this is the last admin")
+			fail(w, 409, "This is the last administrator and cannot be removed")
 			return
 		}
 		u.Role = *in.Role
 	}
 	if in.Disabled != nil && *in.Disabled != u.Disabled {
 		if *in.Disabled && u.ID == who.user.ID {
-			fail(w, 409, "you cannot disable yourself")
+			fail(w, 409, "You cannot disable your own account")
 			return
 		}
 		if *in.Disabled && c.lastAdmin(r.Context(), u) {
-			fail(w, 409, "this is the last admin")
+			fail(w, 409, "This is the last administrator and cannot be removed")
 			return
 		}
 		u.Disabled = *in.Disabled
@@ -1453,16 +1453,16 @@ func (c *Console) restart(w http.ResponseWriter, r *http.Request, who *caller) {
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	if c.o.Restart == nil {
-		fail(w, 400, "this Nexus cannot restart itself from the console")
+		fail(w, 400, "Restart from the console is not available on this server")
 		return
 	}
 	if n := c.o.Backend.OpenOrders(); n > 0 {
 		c.audit(r, who, "", "", "node.restart", c.o.Node, "refused", map[string]any{"reason": in.Reason, "open_orders": n})
-		fail(w, 409, fmt.Sprintf("%d orders are working at OKX: cancel them first (Monitor > Cancel all orders), then restart", n))
+		fail(w, 409, fmt.Sprintf("%d orders are working at OKX. Cancel them first (Monitor > Cancel all orders), then restart", n))
 		return
 	}
 	c.audit(r, who, "", "", "node.restart", c.o.Node, "ok", map[string]any{"reason": in.Reason})

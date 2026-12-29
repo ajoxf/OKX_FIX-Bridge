@@ -468,7 +468,7 @@ func TestRiskChangeAppliedAtOnce(t *testing.T) {
 		t.Fatalf("approve applied change: %d", st)
 	}
 	if st, out := admin.do("POST", "/api/risk/changes", map[string]any{"limits": view, "reason": "stale", "base_version": 0}); st != 422 ||
-		!strings.Contains(out["error"].(string), "changed after this request") {
+		!strings.Contains(out["error"].(string), "changed by another user") {
 		t.Fatalf("stale change: %d %v", st, out)
 	}
 	if _, pend := admin.do("GET", "/api/changes?status=pending", nil); strings.TrimSpace(fmt.Sprint(pend["_raw"])) != "[]" {
