@@ -167,8 +167,8 @@ Done:
   migration 00004, CSV); Counterparties page
   renamed FIX Connections; speed on Monitor (prices: OKX → Nexus and
   Nexus → FIX ms per symbol; orders: FIX → OKX, OKX answer, total ms for
-  the latest 200). Next: an Update button
-  (host-side helper) and a `nexus` command.
+  the latest 200). Update button (host-side updater via systemd and a
+  shared folder, `install-updater.sh`, `nexus` command; DEVIATIONS #49).
 
 Still open: hot key rotation without a restart (today: update the
 secret, restart the standby, switch over); the 72 h soak on the business's server; run market data against the real

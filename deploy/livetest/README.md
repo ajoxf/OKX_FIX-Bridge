@@ -71,3 +71,27 @@ net position limit and blocks buys.
 
 Secrets sit in `live.env` on the server (env provider; allowed outside
 production). Production uses AWS Secrets Manager: docs/OPERATIONS.md.
+
+## Updates (Update button)
+
+Install the updater once, on the server:
+
+```
+cd ~/OKX_FIX-Bridge && git pull
+sudo bash deploy/livetest/install-updater.sh
+cd deploy/livetest && sudo docker compose up -d
+```
+
+From then on Monitor shows the running version and how many updates are
+waiting (checked every 10 minutes). An admin clicks **Update…**, reads the
+list of changes, gives a reason and confirms: the new version is built while
+Nexus keeps running, then Nexus restarts (about 30 seconds; FXCubic and the
+price feeds reconnect by themselves). Refused while orders are working.
+Recorded in the audit log.
+
+If `bridge.json` was edited on the server, the edited copy is kept in
+`control/bridge.json.before-<id>` and the repository's version is used. Any
+other file edited by hand stops the update (nothing changes).
+
+On the server the `nexus` command does the same: `nexus status`,
+`nexus logs [10m]`, `nexus check`, `nexus update`, `nexus restart`.

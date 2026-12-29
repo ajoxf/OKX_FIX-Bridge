@@ -13,3 +13,4 @@ deploy/livetest/live.env
 deploy/livetest/tls/
 deploy/livetest/.console-name
 deploy/livetest/*.tmp
+deploy/livetest/control/
