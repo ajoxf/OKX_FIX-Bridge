@@ -50,6 +50,10 @@ type Backend interface {
 	LogonStatus() map[string]LinkLive
 	// OpenOrders is the number of orders working at OKX.
 	OpenOrders() int
+	// Symbols is the symbol map this node runs, with OKX's rules.
+	Symbols() []SymbolStatus
+	// LookupInstrument asks OKX for one instrument's rules.
+	LookupInstrument(ctx context.Context, instID string) (OKXInstrument, error)
 }
 
 // Setup is set when Nexus could not start trading and runs only the
@@ -115,8 +119,9 @@ type Options struct {
 	Node    string
 	// ConfigPath is the config file the overlays apply to.
 	ConfigPath string
-	// StartAccounts is the accounts overlay this node started with.
-	StartAccounts AccountsOverlay
+	// Start is the console settings this node started with (accounts,
+	// symbols).
+	Start StartSettings
 	// SecureCookies: the console is served over HTTPS.
 	SecureCookies bool
 	IdleTimeout   time.Duration // default 30 min
@@ -188,13 +193,14 @@ func LoadStartAccounts(ctx context.Context, st Store) (AccountsOverlay, error) {
 // ConfigHook applies the console's settings to a config read from the file:
 // the accounts this node started with and the current risk limits.
 func (c *Console) ConfigHook(cfg *config.Config) error {
-	return ApplyConsoleSettings(c.o.Store, c.o.StartAccounts, cfg, c.o.Log)
+	return ApplyConsoleSettings(c.o.Store, c.o.Start, cfg, c.o.Log)
 }
 
-// ApplyConsoleSettings applies accounts (as of start) and the stored risk
-// overlay to cfg and validates the result.
-func ApplyConsoleSettings(st Store, start AccountsOverlay, cfg *config.Config, log *slog.Logger) error {
-	ApplyAccounts(cfg, start)
+// ApplyConsoleSettings applies accounts and symbols (as of start) and the
+// stored risk overlay to cfg and validates the result.
+func ApplyConsoleSettings(st Store, start StartSettings, cfg *config.Config, log *slog.Logger) error {
+	ApplyAccounts(cfg, start.Accounts)
+	ApplySymbols(cfg, start.Symbols)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	o, err := st.Overlay(ctx, OverlayRisk)
@@ -348,6 +354,9 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exchanges", c.authed(PermView, false, c.exchanges))
 	mux.HandleFunc("POST /api/exchanges/test", c.authed(PermExchanges, false, c.exchangeTest))
 	mux.HandleFunc("POST /api/exchanges/changes", c.authed(PermExchanges, false, c.exchangeRequest))
+	mux.HandleFunc("GET /api/symbols", c.authed(PermView, false, c.symbols))
+	mux.HandleFunc("POST /api/symbols/lookup", c.authed(PermView, false, c.symbolLookup))
+	mux.HandleFunc("POST /api/symbols/changes", c.authed(PermApprove, false, c.symbolRequest))
 
 	mux.HandleFunc("GET /api/counterparties", c.authed(PermView, false, c.counterparties))
 	mux.HandleFunc("POST /api/counterparties/passwords", c.authed(PermCounterparties, false, c.passwordRequest))
@@ -736,7 +745,8 @@ func (c *Console) baseConfig() (*config.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	ApplyAccounts(cfg, c.o.StartAccounts)
+	ApplyAccounts(cfg, c.o.Start.Accounts)
+	ApplySymbols(cfg, c.o.Start.Symbols)
 	return cfg, nil
 }
 
@@ -947,6 +957,8 @@ func (c *Console) decide(w http.ResponseWriter, r *http.Request, who *caller, ch
 		result, err = c.applyRisk(r.Context(), ch, who.user.Username)
 	case "account":
 		result, err = c.applyAccount(r.Context(), ch, who.user.Username)
+	case "symbol":
+		result, err = c.applySymbol(r.Context(), ch, who.user.Username)
 	case "password":
 		result, passwords, err = c.applyPasswords(r.Context(), ch, who.user.Username)
 	default:
@@ -1092,7 +1104,7 @@ func (c *Console) exchanges(w http.ResponseWriter, r *http.Request, _ *caller) {
 	// Accounts saved in the console that this node is not running yet.
 	var waiting []config.Account
 	for n, a := range ov.Accounts {
-		if s, ok := c.o.StartAccounts.Accounts[n]; !ok || !sameAccount(s, a) {
+		if s, ok := c.o.Start.Accounts.Accounts[n]; !ok || !sameAccount(s, a) {
 			a.Name = n
 			waiting = append(waiting, a)
 		}

@@ -72,7 +72,8 @@ type symState struct {
 	book     okx.Book
 	have     bool
 	dirty    bool
-	stalePub bool                    // last thing published was a stale (empty) book
+	stalePub bool // last thing published was a stale (empty) book
+	lat      latency
 	subs     map[string]Subscription // key: session|MDReqID
 }
 
@@ -88,6 +89,10 @@ type Engine struct {
 	// loses its last Hub subscriber (wired to the OKX feeds).
 	OnSubscribe   func(instIDs ...string)
 	OnUnsubscribe func(instIDs ...string)
+
+	// Offset, when set, is OKX server time minus local time (okx.Clock), so
+	// the OKX → Nexus delay is not distorted by the server's clock.
+	Offset func() time.Duration
 
 	mu    sync.Mutex
 	syms  map[string]*symState // by Hub symbol
@@ -227,6 +232,13 @@ func (e *Engine) OnBook(feed string, b okx.Book) {
 	}
 	st.lastSeq, st.lastTs = b.SeqID, b.Ts
 	st.book, st.have, st.dirty, st.lastRecv = b, true, true, now
+	if !b.Ts.IsZero() {
+		off := time.Duration(0)
+		if e.Offset != nil {
+			off = e.Offset()
+		}
+		st.lat.feed(now.Add(off).Sub(b.Ts))
+	}
 }
 
 // Run publishes snapshots on the throttle tick until ctx ends.
@@ -269,6 +281,9 @@ func (e *Engine) flush() {
 			e.log.Warn("price pulled: okx feed stale", "symbol", sym, "inst", st.inst, "silence", now.Sub(st.lastRecv).String())
 		case stale, !st.dirty:
 			continue
+		}
+		if !stale && len(st.subs) > 0 {
+			st.lat.sent(now, now.Sub(st.lastRecv))
 		}
 		snap := e.snapshotLocked(sym, st, ent, now)
 		for _, s := range st.subs {
@@ -363,6 +378,15 @@ type Quote struct {
 	State       string    `json:"state"` // live, stale, waiting (no book yet)
 	Subscribers int       `json:"subscribers"`
 	LastUpdate  time.Time `json:"last_update"`
+	LastSent    time.Time `json:"last_sent"`
+	// OKX → Nexus: OKX's book time to Nexus receiving it (network), last
+	// and average, in ms. Nexus → FIX: received to sent to the
+	// counterparty (includes the throttle wait).
+	OKXToNexusMs    float64 `json:"okx_to_nexus_ms"`
+	OKXToNexusAvgMs float64 `json:"okx_to_nexus_avg_ms"`
+	NexusToFIXMs    float64 `json:"nexus_to_fix_ms"`
+	NexusToFIXAvgMs float64 `json:"nexus_to_fix_avg_ms"`
+	UpdatesPerSec   float64 `json:"updates_per_sec"`
 }
 
 // Quotes returns the top of book of every symbol with a subscriber.
@@ -372,7 +396,9 @@ func (e *Engine) Quotes() []Quote {
 	defer e.mu.Unlock()
 	out := make([]Quote, 0, len(e.syms))
 	for sym, st := range e.syms {
-		q := Quote{Symbol: sym, InstID: st.inst, Subscribers: len(st.subs), LastUpdate: st.lastRecv.UTC()}
+		q := Quote{Symbol: sym, InstID: st.inst, Subscribers: len(st.subs), LastUpdate: st.lastRecv.UTC(), LastSent: st.lat.lastSent.UTC(),
+			OKXToNexusMs: msOf(st.lat.feedLast), OKXToNexusAvgMs: msOf(st.lat.feedAvg), NexusToFIXMs: msOf(st.lat.sendLast),
+			NexusToFIXAvgMs: msOf(st.lat.sendAvg), UpdatesPerSec: st.lat.rate(now)}
 		switch {
 		case !st.have:
 			q.State = "waiting"
@@ -392,3 +418,58 @@ func (e *Engine) Quotes() []Quote {
 	sort.Slice(out, func(i, j int) bool { return out[i].Symbol < out[j].Symbol })
 	return out
 }
+
+// latency keeps a symbol's last and average delays (exponential average
+// over about the last 20 updates) and its send rate.
+type latency struct {
+	feedLast, feedAvg time.Duration
+	sendLast, sendAvg time.Duration
+	lastSent          time.Time
+	winStart          time.Time
+	winCount          int
+	perSec            float64
+}
+
+const avgWeight = 0.1
+
+func ewma(avg, d time.Duration) time.Duration {
+	if avg == 0 {
+		return d
+	}
+	return avg + time.Duration(avgWeight*float64(d-avg))
+}
+
+func (l *latency) feed(d time.Duration) {
+	if d < 0 {
+		d = 0 // clocks a little apart: shown as 0, not negative
+	}
+	l.feedLast, l.feedAvg = d, ewma(l.feedAvg, d)
+}
+
+func (l *latency) sent(now time.Time, d time.Duration) {
+	l.sendLast, l.sendAvg, l.lastSent = d, ewma(l.sendAvg, d), now
+	if l.winStart.IsZero() {
+		l.winStart = now
+	}
+	l.winCount++
+	if el := now.Sub(l.winStart); el >= 10*time.Second {
+		l.perSec = float64(l.winCount) / el.Seconds()
+		l.winStart, l.winCount = now, 0
+	}
+}
+
+// rate is updates sent per second over the last full 10 s window; 0 once
+// nothing has been sent for 10 s.
+func (l *latency) rate(now time.Time) float64 {
+	if l.lastSent.IsZero() || now.Sub(l.lastSent) > 10*time.Second {
+		return 0
+	}
+	if l.perSec == 0 && l.winCount > 0 {
+		if el := now.Sub(l.winStart).Seconds(); el > 0 {
+			return float64(l.winCount) / el
+		}
+	}
+	return l.perSec
+}
+
+func msOf(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

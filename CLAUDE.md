@@ -155,7 +155,12 @@ Done:
   and offers Retry (also every 5 min); admin Restart on Monitor (refused
   with working orders; exit 0, Docker restarts). Live-test kit on AWS
   Secrets Manager with `secrets.env_fallback` (`secrets.Chain`), guided
-  `deploy/livetest/setup.sh` (DEVIATIONS #45–47). Next: an Update button
+  `deploy/livetest/setup.sh` (DEVIATIONS #45–47). No approval step
+  (admin changes apply when saved, audited); Symbols tab (symbol map in
+  Postgres, applied at restart, DEVIATIONS #48); Counterparties page
+  renamed FIX Connections; speed on Monitor (prices: OKX → Nexus and
+  Nexus → FIX ms per symbol; orders: FIX → OKX, OKX answer, total ms for
+  the latest 200). Next: an Update button
   (host-side helper) and a `nexus` command.
 
 Still open: hot key rotation without a restart (today: update the

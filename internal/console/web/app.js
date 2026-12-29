@@ -86,7 +86,7 @@ const pill = (cls, text) => el("span", { class: "pill " + cls, text });
 const n = (v) => (v === undefined || v === null || v === "" ? "—" : String(v));
 
 function table(cols, rows, opts = {}) {
-  const head = el("tr", null, cols.map((c) => el("th", { class: c.num ? "num" : "", text: c.label })));
+  const head = el("tr", null, cols.map((c) => el("th", { class: c.num ? "num" : "", text: c.label, title: c.title || null })));
   const cellClass = (c) => (c.num ? "num " : "") + (c.cls || "");
   const body = rows.length
     ? rows.map((r) => {
@@ -264,7 +264,8 @@ const TABS = [
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "risk", label: "Risk & Limits", perm: "view", view: riskView, desc: "Kill switches and pre-trade limits. An admin's limit changes apply at once." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
-  { id: "counterparties", label: "Counterparties", perm: "view", view: counterpartiesView, desc: "What each counterparty (FXCubic, oneZero) types in to connect to Nexus, and their passwords." },
+  { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Which OKX market each Nexus symbol uses. FXCubic maps its instruments to these Nexus symbols." },
+  { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "The FIX details FXCubic (or another platform) types in to connect to Nexus, and the session passwords." },
   // Approvals tab shown only while a change from before is still waiting.
   { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested before changes were applied at once.", hidden: () => !S.pending },
   { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
@@ -446,8 +447,12 @@ function monitorPanels(m, msgs) {
     { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
     { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
     { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale: pulled") : pill("dim", "waiting")) },
+    { label: "OKX → Nexus", num: true, title: "OKX's book time to Nexus receiving it (network). Last update, then the average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
+    { label: "Nexus → FIX", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
+    { label: "Updates / s", num: true, get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
+    { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
     { label: "Subs", num: true, get: (q) => q.subscribers },
-  ], m.quotes || [], { empty: "No symbol is subscribed by a counterparty." }), { w2: true }));
+  ], m.quotes || [], { empty: "No symbol is subscribed by a counterparty." }), { wide: true }));
 
   out.push(panel("Kill switches", killPanel(kills), { actions: killActions() }));
 
@@ -456,6 +461,21 @@ function monitorPanels(m, msgs) {
     ...[["Received", st.Received], ["Sent to OKX", st.Sent], ["Filled", st.Filled], ["Canceled", st.Canceled],
       ["Rejected", st.Rejected], ["Working now", st.Open], ["Rate-limited", st.RateLimited], ["Unexplained OKX fills", st.Unexplained],
       ["Journal errors", st.JournalErrors]].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: n(v) })]))));
+
+  const tm = m.order_timings || [];
+  out.push(panel("Order speed (latest " + tm.length + " orders, ms)", el("div", null,
+    tm.length ? el("dl", { class: "kv" }, ...[["FIX → OKX (inside Nexus)", "to_okx_ms"], ["OKX answer", "ack_ms"], ["Order to final report", "total_ms"]]
+      .flatMap(([k, f]) => { const v = tm.map((t) => t[f]).filter((x) => x > 0); return [el("dt", { text: k }), el("dd", { text: v.length ? "avg " + fmtMs(v.reduce((a, b) => a + b, 0) / v.length) + " · max " + fmtMs(Math.max(...v)) : "—" })]; })) : null,
+    table([
+      { label: "Time (UTC)", get: (t) => fmtClock(t.at) },
+      { label: "ClOrdID", get: (t) => el("span", { class: "mono", text: t.cl_ord_id }) },
+      { label: "Symbol", get: (t) => t.symbol },
+      { label: "Side", get: (t) => t.side },
+      { label: "Status", get: (t) => t.status },
+      { label: "FIX → OKX", num: true, title: "FIX order received to the order written to OKX: time inside Nexus.", get: (t) => fmtMs(t.to_okx_ms) },
+      { label: "OKX answer", num: true, title: "Order written to OKX to OKX's first answer: network and OKX.", get: (t) => fmtMs(t.ack_ms) },
+      { label: "Total", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
+    ], tm.slice(0, 20), { click: (t) => traceInLog([t.cl_ord_id]), empty: "No orders sent to OKX since this node started." })), { wide: true }));
 
   out.push(panel("Working orders", table([
     { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },
@@ -488,6 +508,9 @@ function monitorPanels(m, msgs) {
   ], execs, { click: (e) => traceInLog([fixTag(e.text, "11")]), rowClass: (e) => (summarize(e).bad ? "reject" : ""), empty: "No execution reports in the Message Log yet." }), { wide: true }));
   return out;
 }
+
+const fmtMs = (v) => (!v ? "—" : v < 1 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v).toLocaleString());
+const msPair = (last, avg) => (last || avg ? fmtMs(last) + " / " + fmtMs(avg) : "—");
 
 const killName = (k) => (k.Scope === "global" ? "GLOBAL" : k.Scope + " " + k.Value);
 
@@ -905,6 +928,106 @@ function accountSwitch(a, off) {
     } })]);
 }
 
+// ---------- symbols ----------
+
+async function symbolsView(main) {
+  let r;
+  try { r = await api("GET", "/api/symbols"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
+  const admin = can("approve");
+  const unit = (c, o) => {
+    const base = o && o.ct_val_ccy ? o.ct_val_ccy : (c.inst_id.split("-")[0] || "");
+    return "1 = " + c.lot_multiplier + " " + base;
+  };
+  const acts = (x) => admin ? el("span", { class: "row" },
+    el("button", { class: "small", text: "Edit", onclick: () => symbolModal("edit", x.config, r) }),
+    el("button", { class: "small", text: "Remove", onclick: () => removeSymbol(x.config.hub_symbol, r) })) : null;
+  main.append(el("div", { class: "grid" },
+    panel("Symbol map", el("div", null,
+      el("p", { class: "muted" }, "Give FXCubic the ", el("b", { text: "Nexus symbol" }), " for each instrument, exactly as written. In FXCubic's ONEZERO provider they map their instrument to it. Quantities are in the unit shown (coins or ounces), never OKX contracts."),
+      table([
+        { label: "Nexus symbol", get: (x) => el("b", { class: "mono", text: x.config.hub_symbol }) },
+        { label: "OKX market", get: (x) => el("span", { class: "mono", text: x.config.inst_id }) },
+        { label: "Type", get: (x) => x.config.inst_type + (x.config.inst_type === "SPOT" ? "" : " · " + x.config.td_mode) },
+        { label: "FIX quantity", get: (x) => unit(x.config, x.okx) },
+        { label: "Min order", num: true, get: (x) => (x.okx ? x.okx.min_base : "—") },
+        { label: "Step", num: true, get: (x) => (x.okx ? x.okx.step_base : "—") },
+        { label: "Price tick", num: true, get: (x) => (x.okx ? x.okx.tick_sz : "—") },
+        { label: "Prices", get: (x) => (x.config.market_data ? pill("ok", "on") : pill("dim", "off")) },
+        { label: "Trading", get: (x) => (x.config.trading ? pill("ok", "on") : pill("dim", "off")) },
+        { label: "Account", get: (x) => x.config.account },
+        { label: "OKX state", get: (x) => (!x.okx ? "—" : x.okx.state === "live" ? pill("ok", "live") : pill("bad", x.okx.state)) },
+        { label: "", get: acts },
+      ], r.symbols, { empty: "No symbols yet." })),
+      { wide: true, actions: admin ? el("button", { class: "small primary", text: "Add symbol", onclick: () => symbolModal("add", null, r) }) : null }),
+    panel("Saved, waiting for a restart", r.waiting_restart.length ? table([
+      { label: "Nexus symbol", get: (w) => el("span", { class: "mono", text: w.symbol }) },
+      { label: "Change", get: (w) => (w.removed ? "remove" : w.config.inst_id + " · " + unit(w.config) + (w.config.market_data ? " · prices on" : " · prices off")) },
+    ], r.waiting_restart) : el("p", { class: "muted", text: "Nothing waiting." }),
+      { actions: r.waiting_restart.length && can("ha") ? el("button", { class: "small", text: "Restart on Monitor", onclick: () => showTab("monitor") }) : null }),
+    panel("How it works", el("ul", { class: "steps" },
+      el("li", { text: "Trading on/off and limits (max order, max position, price collar) are set on Risk & Limits and apply at once." }),
+      el("li", { text: "Adding, changing or removing a symbol is saved here and takes effect when Nexus restarts. A new symbol starts with trading off." }),
+      r.live_test.enabled ? el("li", { text: "Live test: every order is capped at " + r.live_test.max_order_notional + " USD of value." }) : null))));
+}
+
+function symbolModal(action, c, r) {
+  c = c || { hub_symbol: "", inst_id: "", account: r.accounts[0] || "", lot_multiplier: "1", market_data: true, td_mode: "cross" };
+  const sym = el("input", { value: c.hub_symbol, placeholder: "e.g. ETHUSD", disabled: action === "edit" });
+  const inst = el("input", { value: c.inst_id, placeholder: "e.g. ETH-USDT or ETH-USDT-SWAP" });
+  const acct = el("select", null, r.accounts.map((a) => el("option", { value: a, text: a, selected: a === c.account })));
+  const mult = el("input", { value: String(c.lot_multiplier || "1") });
+  const prices = el("input", { type: "checkbox", checked: c.market_data });
+  const margin = el("select", null, ["cross", "isolated"].map((m) => el("option", { value: m, text: m, selected: m === c.td_mode })));
+  const maxQty = el("input", { placeholder: "in coins / ounces" });
+  const maxPos = el("input", { placeholder: "in coins / ounces" });
+  const reason = el("input", { placeholder: "why (required; recorded)" });
+  const info = el("div", { class: "muted" });
+  const check = async () => {
+    info.replaceChildren(el("span", { text: "Asking OKX…" }));
+    try {
+      const o = await api("POST", "/api/symbols/lookup", { inst_id: inst.value });
+      info.replaceChildren(o.problem ? el("p", { class: "banner bad", text: "Not usable: " + o.problem }) : el("ul", { class: "checks" },
+        el("li", { class: o.state === "live" ? "ok" : "bad" }, el("span", { text: o.inst_id + " (" + o.inst_type + ")" }), el("span", { class: "detail", text: o.state })),
+        el("li", { class: "ok" }, el("span", { text: "Smallest order" }), el("span", { class: "detail", text: o.min_base + (o.ct_val ? " (1 contract = " + o.ct_val + " " + o.ct_val_ccy + ")" : "") })),
+        el("li", { class: "ok" }, el("span", { text: "Order step / price tick" }), el("span", { class: "detail", text: o.step_base + " / " + o.tick_sz }))));
+    } catch (x) { info.replaceChildren(el("p", { class: "banner bad", text: x.message })); }
+  };
+  modal(action === "add" ? "Add symbol" : "Edit " + c.hub_symbol,
+    el("div", null,
+      field("Nexus symbol (what FXCubic maps to)", sym),
+      el("div", { class: "row" }, field("OKX market", inst), el("button", { class: "small", text: "Check at OKX", onclick: check })),
+      info,
+      el("div", { class: "row" }, field("Account", acct), field("Margin (SWAP only)", margin)),
+      field("1 FIX unit = how many coins / ounces (normally 1)", mult),
+      el("label", { class: "inline" }, prices, " Send prices to FXCubic"),
+      action === "add" ? el("div", { class: "row" }, field("Max order qty", maxQty), field("Max net position", maxPos)) : null,
+      action === "add" ? el("p", { class: "muted", text: "Trading starts off. After the restart, turn it on in Risk & Limits." })
+        : el("p", { class: "muted", text: "Changing the OKX market of a symbol with an open position leaves that position on the old market: close it first." }),
+      field("Reason", reason)),
+    (close) => [el("button", { class: "primary", text: "Save", onclick: async () => {
+      const symbol = { hub_symbol: sym.value.trim(), inst_id: inst.value.trim(), account: acct.value, lot_multiplier: mult.value.trim() || "1",
+        market_data: prices.checked, td_mode: margin.value };
+      if (action === "add") { symbol.max_order_qty = maxQty.value.trim() || "0"; symbol.max_net_position = maxPos.value.trim() || "0"; }
+      try {
+        await api("POST", "/api/symbols/changes", { action, symbol, reason: reason.value, base_version: r.version });
+        close(); toast("Saved. It takes effect when Nexus restarts (Restart on Monitor)."); showTab("symbols");
+      } catch (x) { toast(x.message, true); }
+    } })]);
+}
+
+function removeSymbol(name, r) {
+  const reason = el("input", { placeholder: "why (required; recorded)" });
+  modal("Remove " + name + "?", el("div", null,
+    el("p", { text: "FXCubic will no longer get prices for " + name + " or be able to trade it, from the next restart. Close any open position first." }),
+    field("Reason", reason)),
+    (close) => [el("button", { class: "primary", text: "Remove", onclick: async () => {
+      try {
+        await api("POST", "/api/symbols/changes", { action: "remove", symbol: { hub_symbol: name }, reason: reason.value, base_version: r.version });
+        close(); toast("Saved. " + name + " goes when Nexus restarts."); showTab("symbols");
+      } catch (x) { toast(x.message, true); }
+    } })]);
+}
+
 // ---------- counterparties ----------
 
 const ROLE_NAME = { quote: "Price", trade: "Trade", dropcopy: "Drop copy" };
@@ -954,7 +1077,7 @@ async function counterpartiesView(main) {
       ].filter(Boolean), rows),
       el("p", { class: "muted" }, "Enable SSL: ", el("b", { text: r.ssl ? "Yes" : "No" }),
         r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". Nexus does not encrypt FIX yet, so FXCubic must set Enable SSL to No; the server firewall allows only FXCubic's addresses."),
-      el("p", { class: "muted", text: "Logon timeout 10 s. Map FXCubic's instruments to these Nexus symbols on the FXCubic side." })),
+      el("p", { class: "muted" }, "Logon timeout 10 s. FXCubic maps its instruments to the Nexus symbols listed on ", el("a", { href: "#", text: "Symbols", onclick: (e) => { e.preventDefault(); showTab("symbols"); } }), ".")),
       { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Make new passwords", onclick: request })) : null }),
     panel("Passwords", el("div", null,
       el("p", { class: "muted", text: r.can_set_passwords
@@ -1094,7 +1217,7 @@ async function usersView(main) {
         el("button", { class: "primary", text: "Add", onclick: async () => {
           try { const r = await api("POST", "/api/users", { username: name.value, role: role.value }); showTemp(r.user.username, r.temporary_password); name.value = ""; }
           catch (x) { toast(x.message, true); } } })),
-      el("p", { class: "muted", text: "viewer: sees everything · dealer: + kill switches for a symbol, client or account, cancel all · risk: + global kill switch, audit log · admin: + changes limits, exchange accounts, counterparty passwords, users, switch-over." })))));
+      el("p", { class: "muted", text: "viewer: sees everything · dealer: + kill switches for a symbol, client or account, cancel all · risk: + global kill switch, audit log · admin: + changes limits, symbols, exchange accounts, FIX passwords, users, switch-over." })))));
 }
 
 // ---------- start ----------

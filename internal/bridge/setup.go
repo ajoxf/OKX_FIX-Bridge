@@ -132,3 +132,19 @@ func (s *SetupBackend) Exchanges() []console.ExchangeStatus {
 func (s *SetupBackend) TestAccount(ctx context.Context, vaultRef string) console.TestReport {
 	return testAccount(ctx, s.sec, s.ep.WSPrivate, s.rest, s.clock, vaultRef)
 }
+
+// Symbols implements console.Backend: the configured map, without OKX's
+// rules (not loaded in setup mode).
+func (s *SetupBackend) Symbols() []console.SymbolStatus {
+	out := []console.SymbolStatus{}
+	for _, in := range s.cfg.Instruments {
+		out = append(out, console.SymbolStatus{Config: in})
+	}
+	return out
+}
+
+// LookupInstrument implements console.Backend (public OKX data: works
+// without a key).
+func (s *SetupBackend) LookupInstrument(ctx context.Context, instID string) (console.OKXInstrument, error) {
+	return console.LookupWith(ctx, s.rest, instID)
+}

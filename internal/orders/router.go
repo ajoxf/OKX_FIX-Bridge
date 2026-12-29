@@ -205,7 +205,8 @@ type Router struct {
 	pending  []JournalItem
 	effects  []effect
 
-	replaying bool      // rebuilding from the journal: nothing is sent
+	replaying bool // rebuilding from the journal: nothing is sent
+	timings   timingRing
 	replayOut []Outbox  // reports regenerated during a replay
 	replayAt  time.Time // journal time of the record being replayed
 }
@@ -888,8 +889,12 @@ func (r *Router) onNew(n NewOrder) {
 		switch {
 		case err == nil:
 			r.stats.Sent++
-			if r.d.Observe != nil && !n.Received.IsZero() {
-				r.d.Observe("fix_to_okx", r.d.Now().Sub(n.Received))
+			if !n.Received.IsZero() {
+				d := r.d.Now().Sub(n.Received)
+				if r.d.Observe != nil {
+					r.d.Observe("fix_to_okx", d)
+				}
+				r.timings.start(okxID, n, d)
 			}
 		case errors.Is(err, okx.ErrSendUncertain):
 			// May have reached OKX: resolve by lookup, never resend.
@@ -1373,8 +1378,17 @@ func (r *Router) markAcked(o *order) {
 		return
 	}
 	o.acked = true
-	if r.d.Observe != nil && !r.replaying {
-		r.d.Observe("okx_ack", r.d.Now().Sub(o.sentAt))
+	if !r.replaying {
+		d := r.d.Now().Sub(o.sentAt)
+		if r.d.Observe != nil {
+			r.d.Observe("okx_ack", d)
+		}
+		r.timings.update(o.okxID, func(t *OrderTiming) {
+			t.AckMs = ms(d)
+			if t.Status == "sent" {
+				t.Status = "working"
+			}
+		})
 	}
 }
 
@@ -1521,6 +1535,10 @@ func (r *Router) finish(o *order) {
 	o.final = true
 	r.syncWorking(o)
 	o.finished = r.d.Now()
+	if !r.replaying && !o.in.Received.IsZero() {
+		total, st := ms(o.finished.Sub(o.in.Received)), statusWord(o.status)
+		r.timings.update(o.okxID, func(t *OrderTiming) { t.TotalMs, t.Status = total, st })
+	}
 	if p := o.pend; p != nil {
 		delete(r.reqs, p.id)
 		o.pend = nil

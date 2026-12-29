@@ -103,7 +103,9 @@ Notes:
   are kept in Postgres (`console_overlays`, name `fix_passwords`), sealed
   with the console key, and take precedence over the environment.
 
-### Counterparties page (FIX session details and passwords)
+### FIX Connections page (FIX session details and passwords)
+
+(Called Counterparties before; the API path is still `/api/counterparties`.)
 
 The page lists every FIX session with what the counterparty types into its
 LP settings (FXCubic: the ONEZERO provider): port, their Sender and Target
@@ -185,6 +187,27 @@ load no outside code (strict Content-Security-Policy).
 Audit: every login (also failed), action, refusal and approval is written
 to `console_audit` (time, user, role, action, target, outcome, details,
 address, node) and as an `AUDIT console` JSON log line.
+
+Symbols: the symbol map, Nexus symbol (what FXCubic maps its instruments
+to) → OKX instrument, with OKX's rules in FIX units (smallest order, step,
+price tick), prices and trading on/off, account and OKX state. An admin
+adds, edits (mapping only) or removes a symbol; **Check at OKX** looks the
+instrument up (public data, also in setup mode); inverse contracts and an
+OKX instrument already mapped are refused, and the whole config must stay
+valid. Saved in Postgres (`symbols` overlay) and applied when Nexus
+restarts, like accounts; a new symbol starts with trading off and its
+limits are then set on Risk & Limits. On a live-test node, symbols saved
+here join `live_test.symbols` (the per-order value cap still applies).
+
+Speed: Monitor > Prices from OKX shows per symbol **OKX → Nexus** (OKX's
+book time to receipt, corrected by the OKX clock offset) and **Nexus →
+FIX** (receipt to sending, including the up-to-`throttle` wait that groups
+updates), last / average over about 20 updates, plus updates per second
+and the last send. Monitor > Order speed shows the latest 200 orders sent
+to OKX: **FIX → OKX** (inside Nexus, includes the journal write), **OKX
+answer** (written to first answer: network + OKX) and **Total** (FIX order
+to final state); averages and maximums on top. The same stages are the
+`okxbridge_order_stage_seconds` histograms in Prometheus.
 
 Message Log: the last `message_log_size` order messages of the node: FIX
 in and out (no market data or heartbeats) and OKX order ops, pushes and

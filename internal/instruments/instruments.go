@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -133,4 +134,38 @@ func (s *Service) All() []Entry {
 		out = append(out, e)
 	}
 	return out
+}
+
+// TypeOf guesses an instrument's type from its OKX instId: BTC-USDT is
+// SPOT, BTC-USDT-SWAP is SWAP, BTC-USDT-250627 is FUTURES.
+func TypeOf(instID string) string {
+	parts := strings.Split(instID, "-")
+	switch {
+	case len(parts) == 3 && parts[2] == "SWAP":
+		return "SWAP"
+	case len(parts) == 3:
+		return "FUTURES"
+	default:
+		return "SPOT"
+	}
+}
+
+// Lookup fetches one instrument's rules from OKX (not from the cache), to
+// check an instId before it is configured.
+func (s *Service) Lookup(ctx context.Context, instID string) (okx.InstrumentSpec, error) {
+	return Lookup(ctx, s.src, instID)
+}
+
+// Lookup fetches one instrument's rules from src.
+func Lookup(ctx context.Context, src Source, instID string) (okx.InstrumentSpec, error) {
+	list, err := src.Instruments(ctx, TypeOf(instID))
+	if err != nil {
+		return okx.InstrumentSpec{}, fmt.Errorf("asking OKX: %w", err)
+	}
+	for _, sp := range list {
+		if sp.InstID == instID {
+			return sp, nil
+		}
+	}
+	return okx.InstrumentSpec{}, fmt.Errorf("OKX has no instrument %s (check spelling: e.g. BTC-USDT for spot, BTC-USDT-SWAP for the perpetual)", instID)
 }
