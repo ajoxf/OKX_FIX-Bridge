@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
@@ -42,7 +43,7 @@ func cpEnv(t *testing.T, w secrets.Writer) *env {
 	})
 }
 
-func TestNewPasswordApproval(t *testing.T) {
+func TestNewPasswordsAtOnce(t *testing.T) {
 	w := &memWriter{}
 	e := cpEnv(t, w)
 	_, as := e.onboard("ann", RoleAdmin)
@@ -66,24 +67,21 @@ func TestNewPasswordApproval(t *testing.T) {
 
 	req := map[string]any{"sessions": []string{"FXCUBIC_T", "FXCUBIC_Q"}, "reason": "connect FXCubic"}
 	if st, _ := dealer.do("POST", "/api/counterparties/passwords", req); st != 403 {
-		t.Fatalf("dealer request: %d", st)
+		t.Fatalf("dealer: %d", st)
 	}
 	for i, b := range []map[string]any{{"sessions": []string{"FXCUBIC_Q"}}, {"sessions": []string{}, "reason": "x"}, {"sessions": []string{"NOPE"}, "reason": "x"}} {
 		if st, out := admin.do("POST", "/api/counterparties/passwords", b); st != 400 {
 			t.Errorf("bad request %d accepted: %d %v", i, st, out)
 		}
 	}
-	st, ch := admin.do("POST", "/api/counterparties/passwords", req)
-	if st != 200 || ch["status"] != "pending" || ch["target"] != "new password: FXCUBIC_Q, FXCUBIC_T" {
-		t.Fatalf("request: %d %v", st, ch)
-	}
 	if w.vals != nil {
-		t.Fatal("password made before approval")
+		t.Fatal("a refused request saved a password")
 	}
 
-	st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch["id"].(float64))), map[string]string{})
+	// No approval step: made, saved, loaded and shown at once.
+	st, out := admin.do("POST", "/api/counterparties/passwords", req)
 	if st != 200 {
-		t.Fatalf("approve: %d %v", st, out)
+		t.Fatalf("make: %d %v", st, out)
 	}
 	pws := out["passwords"].(map[string]any)
 	q, tr := pws["FXCUBIC_Q"].(string), pws["FXCUBIC_T"].(string)
@@ -93,18 +91,39 @@ func TestNewPasswordApproval(t *testing.T) {
 	if w.vals["fix/fxcubic_q"] != q || w.vals["fix/fxcubic_t"] != tr || len(w.vals) != 2 {
 		t.Fatalf("vault: %v", w.vals)
 	}
-	if len(e.be.cpApplied) != 1 || !strings.Contains(e.be.cpApplied[0], "approved by ann") {
+	if len(e.be.cpApplied) != 1 || !strings.Contains(e.be.cpApplied[0], "ann") {
 		t.Fatalf("node not told: %v", e.be.cpApplied)
 	}
-	// Shown once: not in the change list, its note, or the audit log.
-	_, list := admin.do("GET", "/api/changes", nil)
-	all, _ := e.st.Audit(context.Background(), 0, 1000)
-	var audit strings.Builder
-	for _, a := range all {
-		audit.Write(a.Details)
+	if _, pend := admin.do("GET", "/api/changes?status=pending", nil); strings.TrimSpace(fmt.Sprint(pend["_raw"])) != "[]" {
+		t.Fatalf("an approval was created: %v", pend["_raw"])
 	}
-	if s := list["_raw"].(string) + audit.String(); strings.Contains(s, q) || strings.Contains(s, tr) {
-		t.Fatal("password kept after it was shown")
+	// Recorded, but never with the passwords.
+	if a := e.audits("fix.password.new"); len(a) != 1 || a[0].Outcome != "ok" {
+		t.Fatalf("audit: %+v", a)
+	}
+	all, _ := e.st.Audit(context.Background(), 0, 1000)
+	for _, a := range all {
+		if strings.Contains(string(a.Details), q) || strings.Contains(string(a.Details), tr) {
+			t.Fatal("password in the audit log")
+		}
+	}
+}
+
+// A request made before passwords were made at once can still be approved.
+func TestOldPasswordRequestApproval(t *testing.T) {
+	w := &memWriter{}
+	e := cpEnv(t, w)
+	_, as := e.onboard("ann", RoleAdmin)
+	admin := e.login("ann", as)
+	payload, _ := json.Marshal(PasswordRequest{Sessions: []string{"FXCUBIC_Q"}})
+	ch, err := e.st.CreateChange(context.Background(), Change{Kind: "password", Target: "new password: FXCUBIC_Q", Payload: payload,
+		Status: ChangePending, RequestedBy: "ann", RequestedAt: time.Now().UTC(), Reason: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", ch.ID), map[string]string{})
+	if st != 200 || out["passwords"].(map[string]any)["FXCUBIC_Q"] != w.vals["fix/fxcubic_q"] {
+		t.Fatalf("approve: %d %v", st, out)
 	}
 }
 
@@ -113,10 +132,12 @@ func TestNewPasswordVaultFailure(t *testing.T) {
 	e := cpEnv(t, w)
 	_, as := e.onboard("ann", RoleAdmin)
 	admin := e.login("ann", as)
-	_, ch := admin.do("POST", "/api/counterparties/passwords", map[string]any{"sessions": []string{"FXCUBIC_T"}, "reason": "x"})
-	st, out := admin.do("POST", fmt.Sprintf("/api/changes/%d/approve", int64(ch["id"].(float64))), map[string]string{})
+	st, out := admin.do("POST", "/api/counterparties/passwords", map[string]any{"sessions": []string{"FXCUBIC_T"}, "reason": "x"})
 	if st != 422 || !strings.Contains(fmt.Sprint(out), "access denied") || out["passwords"] != nil {
-		t.Fatalf("approve: %d %v", st, out)
+		t.Fatalf("make: %d %v", st, out)
+	}
+	if a := e.audits("fix.password.new"); len(a) != 1 || a[0].Outcome != "failed" {
+		t.Fatalf("audit: %+v", a)
 	}
 	if len(w.vals) != 0 || len(e.be.cpApplied) != 0 {
 		t.Fatalf("changed after a vault failure: %v %v", w.vals, e.be.cpApplied)

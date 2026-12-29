@@ -141,8 +141,8 @@ Done:
   Users; `-create-user` CLI; production admin port serves only health,
   metrics, pprof (DEVIATIONS #35–42).
 - Console Counterparties page: every FIX session with the details to give
-  the counterparty; admin requests new passwords, Nexus makes them on
-  approval and shows them once; saved to AWS Secrets Manager
+  the counterparty; an admin makes new passwords (at once, no approval
+  step; audited), Nexus shows them once; saved to AWS Secrets Manager
   (`PutSecretValue`/`CreateSecret` on `fix/*`) or, with the env provider,
   sealed in Postgres (`console.SecretOverlay`); loaded live
   (`Bridge.ReloadPasswords`, next Logon) and at takeover. Several
@@ -208,8 +208,8 @@ Decisions taken (change if you disagree):
   library (SigV4 + IMDSv2) because the AWS SDK was not reachable from the
   build environment; HashiCorp Vault / Google are not implemented.
 - Counterparties (agreed): Nexus, as the LP, makes the session passwords
-  (shown once on approval; AWS Secrets Manager, sealed in Postgres with
-  the env provider); admin only; approval with self-approval allowed.
+  (applied at once without an approval step, shown once; AWS Secrets Manager, sealed in Postgres with
+  the env provider); admin only.
   FXCubic connects with its ONEZERO provider (oneZero format, own
   sessions); FXCubic maps instruments to Nexus symbols on its side.
 - Console choices (agreed with the business): built-in users + TOTP (no
