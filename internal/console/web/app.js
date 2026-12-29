@@ -373,8 +373,13 @@ function versionRows() {
   const cur = u.current || {};
   return [
     el("dt", { text: "Version" }), el("dd", { text: (cur.commit || "?").slice(0, 7) + (cur.date ? " (" + cur.date.slice(0, 10) + ")" : "") }),
-    el("dt", { text: "Updates" }), el("dd", null, n ? pill("warn", n + (n === 1 ? " waiting" : " waiting")) : pill("ok", "up to date"),
-      u.check_error ? el("span", { class: "muted", text: " (last check failed)" }) : null),
+    el("dt", { text: "Updates" }), el("dd", null, n ? pill("warn", n + " waiting") : pill("ok", "up to date"),
+      u.check_error ? el("span", { class: "muted", text: " (last check failed)" }) : null,
+      u.checked_at ? el("span", { class: "muted", text: " checked " + ago(u.checked_at) + " " }) : null,
+      can("ha") ? el("button", { class: "small", text: "Check now", onclick: async (e) => {
+        e.target.disabled = true; e.target.textContent = "Checking…";
+        try { await api("POST", "/api/update/check", {}); setTimeout(() => showTab("monitor"), 6000); } catch (x) { toast(x.message, true); }
+      } }) : null),
   ];
 }
 

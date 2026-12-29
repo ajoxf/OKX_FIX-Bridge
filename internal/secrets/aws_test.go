@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,9 +73,15 @@ func (f *fakeAWS) secretsHandler(t *testing.T) http.HandlerFunc {
 			t.Errorf("bad auth %s", f.lastAuth)
 		}
 		b, _ := io.ReadAll(r.Body)
-		var in struct{ SecretId, Name, SecretString string }
+		var in struct{ SecretId, Name, SecretString, ClientRequestToken string }
 		_ = json.Unmarshal(b, &in)
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		if writeTargets[target] && !uuidRe.MatchString(in.ClientRequestToken) {
+			// As AWS: writes without the SDK must carry a token.
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"__type":"InvalidRequestException","Message":"You must provide a ClientRequestToken value."}`)
+			return
+		}
 		if writeTargets[target] {
 			f.write(w, target, in.SecretId, in.Name, in.SecretString)
 			return
@@ -303,6 +310,8 @@ func TestAWSStoreConfig(t *testing.T) {
 		t.Fatalf("creds printed: %s", s)
 	}
 }
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 var writeTargets = map[string]bool{"secretsmanager.PutSecretValue": true, "secretsmanager.CreateSecret": true}
 
