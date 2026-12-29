@@ -35,6 +35,8 @@ func (c ConsoleBackend) Monitor() any {
 		"orders":        b.Orders.Stats(),
 		"order_links":   b.OrderLinksReady(),
 		"open_orders":   nonNilOpen(b.Orders.OpenOrders()),
+		"order_timings": b.Orders.Timings(),
+		"throttle_ms":   b.cfg.MarketData.Throttle.Duration.Milliseconds(),
 		"positions":     b.Positions(),
 		"accounts":      b.AccountSnapshots(),
 		"kill_switches": nonNilKills(b.Orders.KillSwitches()),
@@ -248,4 +250,26 @@ func freeMargin(bal okx.Balance) decimal.Decimal {
 	}
 	v, _ := decimal.NewFromString(orZero(bal.TotalEq))
 	return v
+}
+
+// Symbols implements console.Backend.
+func (c ConsoleBackend) Symbols() []console.SymbolStatus {
+	var out []console.SymbolStatus
+	for _, e := range c.B.Instruments.All() {
+		o := console.OKXInstrumentOf(e.Spec)
+		out = append(out, console.SymbolStatus{Config: e.Config, OKX: &o})
+	}
+	if out == nil {
+		out = []console.SymbolStatus{}
+	}
+	return out
+}
+
+// LookupInstrument implements console.Backend.
+func (c ConsoleBackend) LookupInstrument(ctx context.Context, instID string) (console.OKXInstrument, error) {
+	sp, err := c.B.Instruments.Lookup(ctx, instID)
+	if err != nil {
+		return console.OKXInstrument{}, err
+	}
+	return console.OKXInstrumentOf(sp), nil
 }

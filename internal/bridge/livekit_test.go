@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/marketdata"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okxfake"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
@@ -181,6 +183,36 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitExec(t, f, "rest3", "4")
+
+	// 5b. The console shows how fast prices and orders went.
+	mon := (ConsoleBackend{B: br}).Monitor().(map[string]any)
+	tm := mon["order_timings"].([]orders.OrderTiming)
+	byID := map[string]orders.OrderTiming{}
+	for _, x := range tm {
+		byID[x.ClOrdID] = x
+	}
+	if x := byID["m-buy"]; x.Status != "filled" || x.ToOKXMs <= 0 || x.AckMs <= 0 || x.TotalMs < x.AckMs {
+		t.Fatalf("order timing: %+v (all: %+v)", x, tm)
+	}
+	if x := byID["rest"]; x.Status != "cancelled" {
+		t.Fatalf("resting order timing: %+v", x)
+	}
+	var mdq *marketdata.Quote
+	for _, q := range mon["quotes"].([]marketdata.Quote) {
+		if q.Symbol == "BTCUSD" {
+			mdq = &q
+		}
+	}
+	if mdq == nil || mdq.NexusToFIXMs <= 0 || mdq.LastSent.IsZero() {
+		t.Fatalf("price timing: %+v", mdq)
+	}
+	syms := (ConsoleBackend{B: br}).Symbols()
+	if len(syms) != 2 || syms[0].OKX == nil {
+		t.Fatalf("symbols: %+v", syms)
+	}
+	if sp, err := (ConsoleBackend{B: br}).LookupInstrument(context.Background(), "BTC-USDT"); err != nil || sp.MinBase == "" {
+		t.Fatalf("lookup: %+v %v", sp, err)
+	}
 
 	// 6. The live-test caps and kit settings reject, with the reason.
 	rejected(order(hubsim.Order{ClOrdID: "big", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.002", Price: "50001.1"}), "exceeds")

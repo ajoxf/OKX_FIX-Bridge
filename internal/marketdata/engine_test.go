@@ -230,3 +230,34 @@ func TestDepthTrim(t *testing.T) {
 		t.Fatalf("depth not trimmed: %+v", s)
 	}
 }
+
+func TestQuoteLatency(t *testing.T) {
+	e, _, now := newTestEngine(t)
+	e.Offset = func() time.Duration { return 5 * time.Millisecond } // OKX clock 5 ms ahead
+	if err := e.Subscribe(Subscription{Session: "s", MDReqID: "1", HubSymbol: "BTCUSD"}); err != nil {
+		t.Fatal(err)
+	}
+	// OKX stamped the book 20 ms before it arrived (local now + 5 ms offset).
+	e.OnBook("A", book("BTC-USDT", now.Add(5*time.Millisecond-20*time.Millisecond).UnixMilli(), 1, "100", "1", "101", "1"))
+	*now = now.Add(40 * time.Millisecond)
+	e.flush()
+	q := e.Quotes()[0]
+	if q.OKXToNexusMs != 20 || q.NexusToFIXMs != 40 || q.LastSent.IsZero() {
+		t.Fatalf("latency: %+v", q)
+	}
+	e.OnBook("A", book("BTC-USDT", now.Add(5*time.Millisecond).UnixMilli(), 2, "100", "1", "101.5", "1"))
+	*now = now.Add(time.Second)
+	e.flush()
+	if q := e.Quotes()[0]; q.UpdatesPerSec < 1.9 || q.UpdatesPerSec > 2.1 || q.NexusToFIXAvgMs <= 40 {
+		t.Fatalf("rate / average: %+v", q)
+	}
+	// A clock behind OKX's book time shows 0, never negative.
+	e.OnBook("A", book("BTC-USDT", now.Add(time.Second).UnixMilli(), 3, "100", "1", "101", "1"))
+	if q := e.Quotes()[0]; q.OKXToNexusMs != 0 {
+		t.Fatalf("negative delay shown: %v", q.OKXToNexusMs)
+	}
+	*now = now.Add(11 * time.Second)
+	if q := e.Quotes()[0]; q.UpdatesPerSec != 0 {
+		t.Fatalf("rate after 11 s silence: %v", q.UpdatesPerSec)
+	}
+}

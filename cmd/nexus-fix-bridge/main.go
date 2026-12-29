@@ -133,8 +133,8 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	}
 	opts := bridge.Options{Config: cfg, Secrets: store, Logger: log, Endpoints: &ep, ConfigPath: cfgPath}
 	if cs != nil && cs.store != nil {
-		if cs.start, err = console.LoadStartAccounts(ctx, cs.store); err != nil {
-			return fmt.Errorf("console accounts: %w", err)
+		if cs.start, err = console.LoadStart(ctx, cs.store); err != nil {
+			return fmt.Errorf("console start settings: %w", err)
 		}
 		if err := console.ApplyConsoleSettings(cs.store, cs.start, cfg, log); err != nil {
 			return fmt.Errorf("console settings: %w", err)
@@ -414,7 +414,7 @@ func adminMux(br *bridge.Bridge, legacyAPI bool) *http.ServeMux {
 type consoleStore struct {
 	store console.Store
 	pool  *pgxpool.Pool
-	start console.AccountsOverlay
+	start console.StartSettings
 	seal  *console.Sealer
 	// writer saves FIX passwords set in the console; vault names it.
 	writer secrets.Writer
@@ -494,7 +494,7 @@ func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *c
 	}
 	tls := cfg.Console.TLSCertFile != ""
 	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: be, MsgLog: ml, Setup: setup, Restart: restart,
-		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, StartAccounts: cs.start, SecureCookies: tls,
+		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, Start: cs.start, SecureCookies: tls,
 		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets,
 		Env: consoleEnv(cfg), SecretWriter: cs.writer, VaultName: cs.vault})
 	if err != nil {

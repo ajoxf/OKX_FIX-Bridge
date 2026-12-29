@@ -194,6 +194,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	eng := marketdata.New(marketdata.Config{
 		Depth: c.MarketData.Depth, Throttle: c.MarketData.Throttle.Duration, StaleAfter: c.MarketData.StaleAfter.Duration,
 	}, inst, quotes, o.Logger)
+	eng.Offset = clock.Offset
 	quotes.Engine = eng
 	b.MarketData = eng
 

@@ -24,7 +24,7 @@ func TestConsoleBackend(t *testing.T) {
 	br, err := Start(context.Background(), Options{Config: cfg, Secrets: testSecrets, Logger: quiet(), Endpoints: ep, MemoryStore: true,
 		NullLog: true, CAAEvery: 100 * time.Millisecond, MsgLog: ml, ConfigPath: "../../configs/bridge.example.json",
 		ConfigHook: func(c *config.Config) error {
-			return console.ApplyConsoleSettings(store, console.AccountsOverlay{}, c, nil)
+			return console.ApplyConsoleSettings(store, console.StartSettings{}, c, nil)
 		}})
 	if err != nil {
 		t.Fatal(err)

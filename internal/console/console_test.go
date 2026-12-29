@@ -20,7 +20,9 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/instruments"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
 )
 
@@ -36,7 +38,7 @@ type fakeBackend struct {
 	kills   []orders.KillSwitch
 	reloads []string
 	st      Store
-	start   AccountsOverlay
+	start   StartSettings
 	applied *config.Config
 	demoted bool
 	// counterparties
@@ -61,6 +63,35 @@ func (b *fakeBackend) SetKill(k orders.KillSwitch) (int, error) {
 	return 2, nil
 }
 func (b *fakeBackend) CancelAll(string) int { return 3 }
+func (b *fakeBackend) Symbols() []SymbolStatus {
+	cfg, _ := config.Load(examplePath)
+	out := []SymbolStatus{}
+	for _, in := range cfg.Instruments {
+		o := OKXInstrumentOf(fakeSpec(in.InstID))
+		out = append(out, SymbolStatus{Config: in, OKX: &o})
+	}
+	return out
+}
+func (b *fakeBackend) LookupInstrument(_ context.Context, id string) (OKXInstrument, error) {
+	switch id {
+	case "NOPE-USDT":
+		return OKXInstrument{}, fmt.Errorf("OKX has no instrument %s", id)
+	case "BTC-USD-SWAP":
+		sp := fakeSpec(id)
+		sp.Problem = "inverse contract"
+		return OKXInstrumentOf(sp), nil
+	}
+	return OKXInstrumentOf(fakeSpec(id)), nil
+}
+
+func fakeSpec(id string) okx.InstrumentSpec {
+	sp := okx.InstrumentSpec{InstID: id, InstType: instruments.TypeOf(id), State: "live", TickSz: decimal.RequireFromString("0.1"),
+		LotSz: decimal.RequireFromString("0.0001"), MinSz: decimal.RequireFromString("0.0001")}
+	if sp.InstType != "SPOT" {
+		sp.LotSz, sp.MinSz, sp.CtVal, sp.CtValCcy = decimal.RequireFromString("1"), decimal.RequireFromString("1"), decimal.RequireFromString("0.01"), "BTC"
+	}
+	return sp
+}
 func (b *fakeBackend) ReloadRisk(by string) error {
 	cfg, err := config.Load(examplePath)
 	if err != nil {
@@ -462,7 +493,7 @@ func TestAccountChangeAndTest(t *testing.T) {
 		t.Fatalf("waiting: %v", ex)
 	}
 	// A node starting with the overlay runs the account (disabled).
-	start, _ := LoadStartAccounts(context.Background(), e.st)
+	start, _ := LoadStart(context.Background(), e.st)
 	cfg, _ := config.Load(examplePath)
 	if err := ApplyConsoleSettings(e.st, start, cfg, nil); err != nil {
 		t.Fatal(err)

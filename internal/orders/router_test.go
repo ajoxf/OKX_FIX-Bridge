@@ -762,3 +762,33 @@ func TestInstrumentNotLive(t *testing.T) {
 		t.Fatalf("got %+v", l)
 	}
 }
+
+func TestOrderTimings(t *testing.T) {
+	f := newFixture(t)
+	n := ioc("c1", "BTCUSD", "buy", "1", "50000")
+	n.Received = f.now.Add(-2 * time.Millisecond) // waited 2 ms before reaching the router
+	f.submit(n)
+	*f.now = f.now.Add(3 * time.Millisecond)
+	f.ack("111")
+	*f.now = f.now.Add(5 * time.Millisecond)
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: f.okxID(), OrdID: "111", State: "filled", AccFillSz: "1", FillSz: "1", FillPx: "50000", AvgPx: "50000", TradeID: "t1"})
+	tm := f.r.Timings()
+	if len(tm) != 1 {
+		t.Fatalf("timings: %+v", tm)
+	}
+	x := tm[0]
+	if x.ClOrdID != "c1" || x.Side != "buy" || x.Status != "filled" || x.ToOKXMs != 2 || x.AckMs != 3 || x.TotalMs != 10 {
+		t.Fatalf("timing: %+v", x)
+	}
+	// The ring keeps the newest orders only, newest first.
+	var ring timingRing
+	for i := 0; i < timingKeep+5; i++ {
+		ring.start(fmt.Sprintf("o%d", i), NewOrder{ClOrdID: fmt.Sprintf("k%d", i)}, time.Millisecond)
+	}
+	ring.update("o0", func(t *OrderTiming) { t.Status = "gone" }) // dropped: no effect
+	ring.update(fmt.Sprintf("o%d", timingKeep+4), func(t *OrderTiming) { t.Status = "filled" })
+	tm = ring.list()
+	if len(tm) != timingKeep || tm[0].ClOrdID != fmt.Sprintf("k%d", timingKeep+4) || tm[0].Status != "filled" || tm[len(tm)-1].ClOrdID != "k5" {
+		t.Fatalf("ring: %d %+v %+v", len(tm), tm[0], tm[len(tm)-1])
+	}
+}
