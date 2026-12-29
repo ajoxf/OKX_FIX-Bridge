@@ -33,6 +33,7 @@ services:
       - ./bridge.json:/etc/nexus/bridge.json:ro
       - ./tls:/etc/nexus/tls:ro
       - data:/var/lib/nexus
+      - ./control:/var/lib/nexus-control   # Update button <-> host updater (install-updater.sh)
     ports:
       - "8443:8443"
       - "10528:10528"

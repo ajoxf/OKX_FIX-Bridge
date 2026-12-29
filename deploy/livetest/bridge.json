@@ -43,7 +43,8 @@
     "encryption_key_ref": "console/key",
     "allowed_networks": [],
     "idle_timeout": "30m",
-    "max_session": "12h"
+    "max_session": "12h",
+    "update_dir": "/var/lib/nexus-control"
   },
   "storage": { "postgres_dsn_ref": "db/bridge", "jetstream_urls": [] },
   "live_test": { "enabled": true, "max_order_notional": "100", "symbols": [] }

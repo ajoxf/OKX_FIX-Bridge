@@ -210,6 +210,14 @@ answer** (written to first answer: network + OKX) and **Total** (FIX order
 to final state); averages and maximums on top. The same stages are the
 `okxbridge_order_stage_seconds` histograms in Prometheus.
 
+Update (single-server kit): Monitor shows the version and waiting updates
+from the host-side updater (`deploy/livetest/install-updater.sh`, systemd
+path + 10-minute timer). **Update…** (admin, refused with working orders,
+audited `node.update`) writes `update-request` in the shared folder
+(`console.update_dir`); the updater fetches, `git pull --ff-only origin
+main`, builds while Nexus runs, then `docker compose up -d`, and reports
+progress in `status.json`. A failed build leaves the old version running.
+
 Fills and fees: every OKX fill of a Nexus order is recorded with maker or
 taker (OKX `execType` M / T) and OKX's fee for that fill (`fillFee`,
 `fillFeeCcy`; negative = charged, positive = rebate): spot buys pay in the

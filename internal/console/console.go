@@ -144,6 +144,9 @@ type Options struct {
 	// Restart stops Nexus cleanly so the container restarts it (nil: the
 	// console offers no restart).
 	Restart func(by string)
+	// UpdateDir is the folder shared with the host-side updater (Update
+	// button); "" = no Update button.
+	UpdateDir string
 }
 
 // EnvInfo names the environment for the page band.
@@ -375,6 +378,9 @@ func (c *Console) Handler() http.Handler {
 	}))
 	mux.HandleFunc("GET /api/node", c.authed(PermView, false, c.node))
 	mux.HandleFunc("POST /api/node/restart", c.authed(PermHA, false, c.restart))
+	mux.HandleFunc("GET /api/update", c.authed(PermView, false, c.updateGet))
+	mux.HandleFunc("POST /api/update", c.authed(PermHA, false, c.updateStart))
+	mux.HandleFunc("POST /api/update/check", c.authed(PermHA, false, c.updateCheck))
 	mux.HandleFunc("POST /api/ha/demote", c.authed(PermHA, false, c.demote))
 	mux.HandleFunc("POST /api/ha/promote", c.authed(PermHA, false, c.promote))
 

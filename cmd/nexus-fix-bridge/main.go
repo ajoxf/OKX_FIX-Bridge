@@ -493,7 +493,7 @@ func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *c
 		nets = append(nets, ipn)
 	}
 	tls := cfg.Console.TLSCertFile != ""
-	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: be, MsgLog: ml, Setup: setup, Restart: restart,
+	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: be, MsgLog: ml, Setup: setup, Restart: restart, UpdateDir: cfg.Console.UpdateDir,
 		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, Start: cs.start, SecureCookies: tls,
 		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets,
 		Env: consoleEnv(cfg), SecretWriter: cs.writer, VaultName: cs.vault})

@@ -335,6 +335,9 @@ type ConsoleConfig struct {
 	// MessageLogSize: FIX/OKX order messages kept in memory for the Message
 	// Log (default 20000; 0 = default, negative = off).
 	MessageLogSize int `json:"message_log_size"`
+	// UpdateDir: folder shared with the host-side updater (Update button);
+	// "" = no Update button.
+	UpdateDir string `json:"update_dir"`
 }
 
 // AdminConfig for the internal admin listener: health, readiness, metrics,

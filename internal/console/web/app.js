@@ -331,7 +331,9 @@ async function loadNode() {
 
 async function pollShell() {
   try {
-    const [ha, pend, nd] = await Promise.all([api("GET", "/api/ha"), api("GET", "/api/changes?status=pending"), api("GET", "/api/node")]);
+    const [ha, pend, nd, up] = await Promise.all([api("GET", "/api/ha"), api("GET", "/api/changes?status=pending"), api("GET", "/api/node"),
+      api("GET", "/api/update").catch(() => null)]);
+    S.update = up;
     S.ha = ha;
     const was = S.node && S.node.setup;
     S.node = nd;
@@ -359,6 +361,76 @@ function setupPanels(nd) {
       el("p", { class: "muted", text: "Nothing trades and no FIX port is open until Nexus starts properly. Your sign-in and settings are kept." })),
       { wide: true, actions: el("span", { class: "row" }, el("button", { class: "small", text: "Exchanges", onclick: () => showTab("exchanges") }), retry) }),
   ];
+}
+
+// ---------- update (host-side updater) ----------
+
+function versionRows() {
+  const u = S.update;
+  if (!u || !u.enabled) return [];
+  if (!u.installed) return [el("dt", { text: "Version" }), el("dd", { class: "muted", text: "updater not installed on the server" })];
+  const n = (u.available || []).length;
+  const cur = u.current || {};
+  return [
+    el("dt", { text: "Version" }), el("dd", { text: (cur.commit || "?").slice(0, 7) + (cur.date ? " (" + cur.date.slice(0, 10) + ")" : "") }),
+    el("dt", { text: "Updates" }), el("dd", null, n ? pill("warn", n + (n === 1 ? " waiting" : " waiting")) : pill("ok", "up to date"),
+      u.check_error ? el("span", { class: "muted", text: " (last check failed)" }) : null),
+  ];
+}
+
+function updateModal() {
+  const u = S.update;
+  const reason = el("input", { placeholder: "why (recorded in the audit log)" });
+  modal("Update Nexus?",
+    el("div", null,
+      el("p", { text: "These changes will be installed:" }),
+      el("ul", { class: "steps" }, (u.available || []).slice(0, 30).map((c) => el("li", null, el("span", { class: "mono muted", text: c.commit.slice(0, 7) + " " }), c.subject))),
+      el("p", { class: "muted", text: "Nexus keeps running while the new version is built (a few minutes), then restarts (about 30 seconds). FXCubic and the price feeds reconnect by themselves. Not possible while orders are working." }),
+      field("Reason", reason)),
+    (close) => [el("button", { class: "primary", text: "Update now", onclick: async () => {
+      try {
+        const r = await api("POST", "/api/update", { reason: reason.value });
+        close();
+        waitForUpdate(r.id);
+      } catch (x) { toast(x.message, true); }
+    } })]);
+}
+
+function waitForUpdate(id) {
+  const title = el("h3", { text: "Updating Nexus…" });
+  const msg = el("p", { class: "muted", text: "Asking the server to start the update." });
+  const log = el("pre", { class: "errtext", text: "" });
+  const done = el("div", { class: "actions" });
+  const back = el("div", { class: "modal-back" }, el("div", { class: "modal" }, title, el("div", { class: "mbody" }, msg, log), done));
+  document.body.append(back);
+  let down = false, started = Date.now();
+  const t = setInterval(async () => {
+    let r;
+    try {
+      const resp = await fetch("/api/update", { credentials: "same-origin", cache: "no-store" });
+      if (!resp.ok) throw new Error("down");
+      r = await resp.json();
+    } catch (_) { down = true; msg.textContent = "Nexus is restarting with the new version…"; return; }
+    if (down) { clearInterval(t); location.reload(); return; }
+    const st = r.status;
+    if (st && st.id === id) {
+      msg.textContent = st.message;
+      log.textContent = (st.log || []).slice(-12).join("\n");
+      if (st.state === "failed") {
+        clearInterval(t);
+        title.textContent = "Update failed";
+        done.append(el("button", { text: "Close", onclick: () => back.remove() }));
+      } else if (st.state === "done") {
+        clearInterval(t); location.reload();
+      }
+    } else if (!r.pending && Date.now() - started > 60000) {
+      clearInterval(t);
+      title.textContent = "The server did not start the update";
+      msg.textContent = "The updater on the server did not answer. Ask the technical team to check it (sudo systemctl status nexus-updater.path).";
+      done.append(el("button", { text: "Close", onclick: () => back.remove() }));
+    }
+  }, 2000);
+  setTimeout(() => clearInterval(t), 30 * 60000);
 }
 
 function restartModal(retry) {
@@ -423,8 +495,10 @@ function monitorPanels(m, msgs) {
     el("dt", { text: "Since" }), el("dd", { text: fmtTime(ha.since) }),
     el("dt", { text: "Failover mode" }), el("dd", { text: ha.mode }),
     el("dt", { text: "FIX logons" }), el("dd", null, ha.accepting_logons ? pill("ok", "accepted") : pill("warn", "refused")),
-    el("dt", { text: "OKX clock offset" }), el("dd", { text: m.clock.offset_ms + " ms (synced " + ago(m.clock.last_sync) + ")" })),
+    el("dt", { text: "OKX clock offset" }), el("dd", { text: m.clock.offset_ms + " ms (synced " + ago(m.clock.last_sync) + ")" }),
+    ...versionRows()),
     { actions: el("span", { class: "row" },
+      can("ha") && S.update && S.update.installed && (S.update.available || []).length ? el("button", { class: "small primary", text: "Update…", onclick: updateModal }) : null,
       can("ha") && S.node && S.node.can_restart ? el("button", { class: "small", text: "Restart…", onclick: () => restartModal(false) }) : null,
       can("ha") && ha.role === "active" ? el("button", { class: "small", text: "Switch over…", onclick: demoteModal }) : null) }));
 
