@@ -82,3 +82,18 @@ func TestFailedRefreshKeepsCache(t *testing.T) {
 		t.Fatal("cache lost after failed refresh")
 	}
 }
+
+// An unusable instrument elsewhere in OKX's list does not matter; a
+// configured one that is unusable stops the load with the reason.
+func TestUnusableInstruments(t *testing.T) {
+	inverse := okx.InstrumentSpec{InstID: "BTC-USD-SWAP", InstType: "SPOT", Problem: "BTC-USD-SWAP: inverse contracts are not supported"}
+	s := New(&src{specs: []okx.InstrumentSpec{inverse, spot}}, cfg, q)
+	if err := s.Load(context.Background()); err != nil {
+		t.Fatalf("an unconfigured unusable instrument stopped the load: %v", err)
+	}
+	c := []config.Instrument{{HubSymbol: "BTCUSD", InstID: "BTC-USD-SWAP", InstType: "SPOT"}}
+	s = New(&src{specs: []okx.InstrumentSpec{inverse}}, c, q)
+	if err := s.Load(context.Background()); err == nil || !strings.Contains(err.Error(), "inverse") {
+		t.Fatalf("configured inverse contract: %v", err)
+	}
+}
