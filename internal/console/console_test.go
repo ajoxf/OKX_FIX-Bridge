@@ -42,10 +42,14 @@ type fakeBackend struct {
 	applied *config.Config
 	demoted bool
 	// counterparties
-	cpApplied []string
-	cpErr     error
-	open      int
-	cfgPath   string // "" = examplePath
+	cpApplied      []string
+	cpErr          error
+	open           int
+	cfgPath        string // "" = examplePath
+	fillRows       []FillRow
+	lastFillQuery  FillQuery
+	orderRows      []orders.OrderRow
+	lastOrderQuery OrderQuery
 }
 
 func (b *fakeBackend) path() string {
@@ -71,6 +75,18 @@ func (b *fakeBackend) SetKill(k orders.KillSwitch) (int, error) {
 	return 2, nil
 }
 func (b *fakeBackend) CancelAll(string) int { return 3 }
+func (b *fakeBackend) OrderHistory(_ context.Context, q OrderQuery) (OrderHistory, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastOrderQuery = q
+	return OrderHistory{Rows: b.orderRows, Source: "database"}, nil
+}
+func (b *fakeBackend) FillHistory(_ context.Context, q FillQuery) (FillHistory, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastFillQuery = q
+	return FillHistory{Rows: b.fillRows, Source: "database"}, nil
+}
 func (b *fakeBackend) Symbols() []SymbolStatus {
 	cfg, _ := config.Load(b.path())
 	out := []SymbolStatus{}

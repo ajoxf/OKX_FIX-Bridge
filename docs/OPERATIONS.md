@@ -210,6 +210,36 @@ answer** (written to first answer: network + OKX) and **Total** (FIX order
 to final state); averages and maximums on top. The same stages are the
 `okxbridge_order_stage_seconds` histograms in Prometheus.
 
+Fills and fees: every OKX fill of a Nexus order is recorded with maker or
+taker (OKX `execType` M / T) and OKX's fee for that fill (`fillFee`,
+`fillFeeCcy`; negative = charged, positive = rebate): spot buys pay in the
+base coin, spot sells in the quote coin, swaps and futures in the settle
+coin. Source: the private orders channel; a fill whose push was missed is
+taken from `/api/v5/trade/fills` at reconciliation, with its fee. Stored per
+OKX trade in Postgres (`fills.liquidity`, `fee`, `fee_ccy`, unique per
+tradeId) and shown on Monitor > Fills today (maker/taker count, fees by
+coin, latest fills). Not sent to the counterparties over FIX (agreed). Without a journal (the
+live-test kit) Nexus writes each fill to Postgres itself, with the
+counterparty's symbol, ClOrdID, client and FIX quantity (queued, never
+blocking the order path; retried until stored).
+
+Orders tab: every counterparty order for a date range (UTC), with its
+latest state (working, part filled, filled, cancelled, part filled and rest
+cancelled, rejected, replaced), filled quantity, average price and the
+reason Nexus or OKX gave; a summary of why orders did not fill (reasons
+grouped, numbers left out); **Download CSV** (audited as `orders.export`).
+Written by the active node after every report it sends (Postgres
+`order_log`, migration 00004; one row per session, ClOrdID and day; off the
+order path, retried); without a database, this node's last 2,000 orders.
+
+Fills tab: every fill for a date range (UTC), filtered by symbol and maker
+/ taker; totals (fills, maker / taker, fees by coin) and per symbol
+(bought, sold, average prices); **Download CSV** (all rows, oldest first,
+audited as `fills.export`). Without a database it shows what this node saw
+since it started.
+Check: the day's fees in Monitor match OKX's Trade history for the
+sub-account (Orders > Order history > Trade history, fee column).
+
 Message Log: the last `message_log_size` order messages of the node: FIX
 in and out (no market data or heartbeats) and OKX order ops, pushes and
 trade REST calls; passwords and OKX keys are masked. **Trace order**

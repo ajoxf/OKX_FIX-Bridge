@@ -14,6 +14,7 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/pgstore"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
@@ -25,7 +26,13 @@ var _ console.Backend = ConsoleBackend{}
 // Monitor returns everything the Monitor tab shows.
 func (c ConsoleBackend) Monitor() any {
 	b := c.B
+	fills, totals := b.Orders.Fills()
+	if len(fills) > 50 {
+		fills = fills[:50]
+	}
 	return map[string]any{
+		"fills":         fills,
+		"fill_totals":   totals,
 		"time":          time.Now().UTC(),
 		"ha":            c.HA(),
 		"sessions":      b.Sessions(),
@@ -263,4 +270,72 @@ func (c ConsoleBackend) Symbols() []console.SymbolStatus {
 		out = []console.SymbolStatus{}
 	}
 	return out
+}
+
+// FillHistory implements console.Backend: from the database when there is
+// one, else what this node saw since it started.
+func (c ConsoleBackend) FillHistory(ctx context.Context, q console.FillQuery) (console.FillHistory, error) {
+	b := c.B
+	if pool := b.fillDB(); pool != nil {
+		const max = 10000
+		rows, err := pgstore.QueryFills(ctx, pool, pgstore.FillFilter{From: q.From, To: q.To, Symbol: q.Symbol, Liquidity: q.Liquidity, Limit: max})
+		if err != nil {
+			return console.FillHistory{}, err
+		}
+		out := make([]console.FillRow, 0, len(rows))
+		for _, r := range rows {
+			if r.Qty == "" && r.OKXSz != "" {
+				// Written from the journal: OKX units; convert for FIX.
+				if e, ok := b.Instruments.ByInst(r.InstID); ok {
+					if sz, err := decimal.NewFromString(r.OKXSz); err == nil {
+						r.Qty = e.Spec.SzToBase(sz).Div(e.Config.LotMultiplier).String()
+					}
+				}
+			}
+			if r.Symbol == "" {
+				r.Symbol = r.InstID
+			}
+			out = append(out, console.FillRow{FillView: r.FillView, InstID: r.InstID, Unexplained: r.Unexplained})
+		}
+		return console.FillHistory{Rows: out, Source: "database", Truncated: len(rows) == max}, nil
+	}
+	all, _ := b.Orders.Fills()
+	var out []console.FillRow
+	sym := strings.ToUpper(q.Symbol)
+	for _, f := range all {
+		if f.Time.Before(q.From) || !f.Time.Before(q.To) || (sym != "" && !strings.Contains(strings.ToUpper(f.Symbol), sym)) ||
+			(q.Liquidity != "" && f.Liquidity != q.Liquidity) {
+			continue
+		}
+		inst := f.Symbol
+		if e, ok := b.Instruments.ByHub(f.Symbol); ok {
+			inst = e.Config.InstID
+		}
+		out = append(out, console.FillRow{FillView: f, InstID: inst})
+	}
+	return console.FillHistory{Rows: out, Source: "memory"}, nil
+}
+
+// OrderHistory implements console.Backend: from the database when there is
+// one, else what this node saw since it started.
+func (c ConsoleBackend) OrderHistory(ctx context.Context, q console.OrderQuery) (console.OrderHistory, error) {
+	b := c.B
+	if pool := b.fillDB(); pool != nil {
+		const max = 10000
+		rows, err := pgstore.QueryOrders(ctx, pool, pgstore.OrderFilter{From: q.From, To: q.To, Symbol: q.Symbol, Status: q.Status, Limit: max})
+		if err != nil {
+			return console.OrderHistory{}, err
+		}
+		return console.OrderHistory{Rows: rows, Source: "database", Truncated: len(rows) == max}, nil
+	}
+	sym := strings.ToUpper(q.Symbol)
+	var out []orders.OrderRow
+	for _, o := range b.Orders.Orders() {
+		if o.First.Before(q.From) || !o.First.Before(q.To) || (sym != "" && !strings.Contains(strings.ToUpper(o.Symbol), sym)) ||
+			(q.Status != "" && !strings.HasPrefix(o.Status, q.Status)) {
+			continue
+		}
+		out = append(out, o)
+	}
+	return console.OrderHistory{Rows: out, Source: "memory"}, nil
 }

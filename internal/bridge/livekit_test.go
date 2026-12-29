@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/console"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/marketdata"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okxfake"
@@ -48,7 +49,12 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	dsn := os.Getenv("OKXBRIDGE_TEST_PG_DSN") // fills stored without a journal, when set
+	started := time.Now().Add(-time.Second)
 	sec := secrets.EnvStore{Lookup: func(k string) (string, bool) {
+		if k == secrets.EnvName("db/bridge") && dsn != "" {
+			return dsn, true
+		}
 		v, ok := map[string]string{
 			secrets.EnvName("fix/okx_live_q"):                "q",
 			secrets.EnvName("fix/okx_live_t"):                "t",
@@ -196,6 +202,41 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	if x := byID["rest"]; x.Status != "cancelled" {
 		t.Fatalf("resting order timing: %+v", x)
 	}
+	// Every fill: maker or taker and OKX's fee, from the orders channel.
+	fv := mon["fills"].([]orders.FillView)
+	fb := map[string]orders.FillView{}
+	for _, x := range fv {
+		fb[x.ClOrdID] = x
+	}
+	if x := fb["m-buy"]; x.Liquidity != "taker" || x.FeeCcy != "BTC" || !strings.HasPrefix(x.Fee, "-") || x.TradeID == "" {
+		t.Fatalf("market buy fill: %+v", x)
+	}
+	if x := fb["m-sell"]; x.Liquidity != "taker" || x.FeeCcy != "USDT" || !strings.HasPrefix(x.Fee, "-") {
+		t.Fatalf("market sell fill: %+v", x)
+	}
+	if tot := mon["fill_totals"].(orders.FillTotals); tot.Taker < 4 || tot.Fees["BTC"] == "" || tot.Fees["USDT"] == "" {
+		t.Fatalf("fill totals: %+v", tot)
+	}
+	if dsn != "" {
+		var h console.FillHistory
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			h, err = (ConsoleBackend{B: br}).FillHistory(t.Context(), console.FillQuery{From: started.Add(-24 * time.Hour), To: time.Now().Add(time.Hour), Symbol: "BTC-USDT"})
+			n := 0
+			for _, r := range h.Rows {
+				if r.ClOrdID == "m-buy" && !r.Time.Before(started) && r.Liquidity == "taker" && r.FeeCcy == "BTC" && r.Qty == "0.0001" && r.Client == client {
+					n++
+				}
+			}
+			if err == nil && h.Source == "database" && n == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("fills in the database: %v %+v", err, h)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 	var mdq *marketdata.Quote
 	for _, q := range mon["quotes"].([]marketdata.Quote) {
 		if q.Symbol == "BTC-USDT" {
@@ -219,6 +260,39 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	rejected(order(hubsim.Order{ClOrdID: "far", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "45000"}), "collar")
 	rejected(order(hubsim.Order{ClOrdID: "gold", Symbol: "XAU-USDT-SWAP", Side: "1", OrdType: "2", TIF: "3", Qty: "0.01", Price: "2600.10"}), "trading disabled for XAU-USDT-SWAP")
 	rejected(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "duplicate ClOrdID")
+
+	// 6b. The Orders tab: every order with its final state and reason
+	// (database when there is one, else this node's memory).
+	want := map[string]string{"m-buy": "filled", "ioc-miss": "cancelled", "big": "rejected", "gold": "rejected", "rest3": "", "rest2": "cancelled", "rest": "replaced"}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h, err := (ConsoleBackend{B: br}).OrderHistory(t.Context(), console.OrderQuery{From: started.Add(-time.Hour), To: time.Now().Add(time.Hour)})
+		got := map[string]orders.OrderRow{}
+		dups := 0
+		for _, o := range h.Rows {
+			if o.Last.Before(started) {
+				continue
+			}
+			if strings.Contains(o.Key, "|dup") {
+				dups++
+				continue
+			}
+			got[o.ClOrdID] = o
+		}
+		ok := err == nil && dups >= 1 && (dsn == "" || h.Source == "database")
+		for id, st := range want {
+			if st != "" && got[id].Status != st {
+				ok = false
+			}
+		}
+		if ok && strings.Contains(got["gold"].Text, "trading disabled") && got["m-buy"].Filled == "0.0001" && got["m-buy"].Client == client {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("orders: %v %+v", err, got)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	// 7. A kill switch stops FXCubic's orders at once; prices keep flowing.
 	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTC-USDT", On: true, Reason: "test", By: "test"}); err != nil {

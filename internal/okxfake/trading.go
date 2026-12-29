@@ -178,7 +178,7 @@ func (s *Server) FillResting(clOrdID string) bool {
 		return false
 	}
 	px, _ := decimal.NewFromString(o.Px)
-	u := s.fillLocked(o, px, o.remaining)
+	u := s.fillLocked(o, px, o.remaining, true) // resting: maker
 	t.mu.Unlock()
 	s.push(o.acct, u)
 	return true
@@ -477,7 +477,7 @@ func (s *Server) match(o *fakeOrder) {
 
 	for _, f := range fills {
 		t.mu.Lock()
-		u := s.fillLocked(o, f.px, f.sz)
+		u := s.fillLocked(o, f.px, f.sz, false) // crosses the book: taker
 		t.mu.Unlock()
 		s.push(o.acct, u)
 	}
@@ -486,8 +486,37 @@ func (s *Server) match(o *fakeOrder) {
 	}
 }
 
+// Fee rates the fake charges (OKX's regular tier): taker 0.10%, maker 0.08%.
+var (
+	TakerRate = decimal.RequireFromString("0.001")
+	MakerRate = decimal.RequireFromString("0.0008")
+)
+
+// feeLocked is OKX's fee for a fill: negative = charged. Spot buys pay in
+// the base coin, spot sells in the quote coin, derivatives in the settle coin.
+func (s *Server) feeLocked(o *fakeOrder, px, sz decimal.Decimal, maker bool) (string, string) {
+	rate := TakerRate
+	if maker {
+		rate = MakerRate
+	}
+	parts := strings.Split(o.InstID, "-")
+	if len(parts) == 2 {
+		if o.Side == "buy" {
+			return sz.Mul(rate).Neg().String(), parts[0]
+		}
+		return px.Mul(sz).Mul(rate).Neg().String(), parts[1]
+	}
+	ct := decimal.NewFromInt(1)
+	for _, in := range s.instruments {
+		if in.InstID == o.InstID && in.CtVal != "" {
+			ct, _ = decimal.NewFromString(in.CtVal)
+		}
+	}
+	return px.Mul(sz).Mul(ct).Mul(rate).Neg().String(), parts[1]
+}
+
 // fillLocked applies one fill to o (trading lock held) and records it.
-func (s *Server) fillLocked(o *fakeOrder, px, sz decimal.Decimal) okx.OrderUpdate {
+func (s *Server) fillLocked(o *fakeOrder, px, sz decimal.Decimal, maker bool) okx.OrderUpdate {
 	t := s.tr
 	t.nextTrade++
 	tid := strconv.FormatInt(t.nextTrade, 10)
@@ -499,6 +528,14 @@ func (s *Server) fillLocked(o *fakeOrder, px, sz decimal.Decimal) okx.OrderUpdat
 	o.AccFillSz = acc.String()
 	o.AvgPx = notional.Div(acc).Round(8).String()
 	o.FillPx, o.FillSz, o.TradeID = px.String(), sz.String(), tid
+	o.FillFee, o.FillFeeCcy = s.feeLocked(o, px, sz, maker)
+	o.ExecType = "T"
+	if maker {
+		o.ExecType = "M"
+	}
+	cum, _ := decimal.NewFromString(orZero(o.Fee))
+	ff, _ := decimal.NewFromString(o.FillFee)
+	o.Fee, o.FeeCcy = cum.Add(ff).String(), o.FillFeeCcy
 	o.ReqID, o.AmendResult = "", ""
 	o.State = "partially_filled"
 	if !o.remaining.IsPositive() {
@@ -506,8 +543,9 @@ func (s *Server) fillLocked(o *fakeOrder, px, sz decimal.Decimal) okx.OrderUpdat
 	}
 	now := time.Now().UnixMilli()
 	o.UTime = strconv.FormatInt(now, 10)
+	o.FillTime = o.UTime
 	t.fills = append(t.fills, fakeFill{okx.Fill{InstID: o.InstID, TradeID: tid, OrdID: o.OrdID, ClOrdID: o.ClOrdID, Side: o.Side,
-		FillPx: o.FillPx, FillSz: o.FillSz, BillID: tid, Ts: o.UTime}, o.acct})
+		FillPx: o.FillPx, FillSz: o.FillSz, BillID: tid, Ts: o.UTime, ExecType: o.ExecType, Fee: o.FillFee, FeeCcy: o.FillFeeCcy}, o.acct})
 	a := t.acct(o.acct)
 	sign := decimal.NewFromInt(1)
 	if o.Side == "sell" {
@@ -534,6 +572,7 @@ func (s *Server) finish(o *fakeOrder, state, src, reason string) {
 	t.mu.Lock()
 	o.State, o.CancelSource, o.CancelSourceReason = state, src, reason
 	o.FillPx, o.FillSz, o.TradeID = "", "", ""
+	o.FillFee, o.FillFeeCcy, o.ExecType, o.FillTime = "", "", "", ""
 	o.ReqID, o.AmendResult = "", ""
 	u := o.OrderUpdate
 	t.mu.Unlock()
@@ -733,7 +772,7 @@ func (s *Server) rematch(o *fakeOrder) {
 			t.mu.Unlock()
 			return
 		}
-		u := s.fillLocked(o, px, decimal.Min(sz, o.remaining))
+		u := s.fillLocked(o, px, decimal.Min(sz, o.remaining), false)
 		t.mu.Unlock()
 		s.push(o.acct, u)
 	}

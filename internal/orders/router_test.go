@@ -792,3 +792,52 @@ func TestOrderTimings(t *testing.T) {
 		t.Fatalf("ring: %d %+v %+v", len(tm), tm[0], tm[len(tm)-1])
 	}
 }
+
+func TestFillsMakerTakerAndFees(t *testing.T) {
+	f := newFixture(t)
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	id := f.okxID()
+	f.ack("111")
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.4", FillSz: "0.4", FillPx: "49999.9",
+		AvgPx: "49999.9", TradeID: "t1", ExecType: "T", FillFee: "-0.0004", FillFeeCcy: "BTC", FillTime: "1700000000123"})
+	// The same trade from a second link: counted once.
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.4", FillSz: "0.4", FillPx: "49999.9",
+		AvgPx: "49999.9", TradeID: "t1", ExecType: "T", FillFee: "-0.0004", FillFeeCcy: "BTC", FillTime: "1700000000123"})
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "filled", AccFillSz: "1", FillSz: "0.6", FillPx: "50000",
+		AvgPx: "49999.96", TradeID: "t2", ExecType: "M", FillFee: "0.00012", FillFeeCcy: "BTC"})
+	fills, tot := f.r.Fills()
+	if len(fills) != 2 || fills[0].TradeID != "t2" || fills[0].Liquidity != "maker" || fills[1].Liquidity != "taker" ||
+		fills[1].Fee != "-0.0004" || fills[1].Qty != "0.4" || fills[1].Time.UnixMilli() != 1700000000123 || fills[1].Side != "buy" {
+		t.Fatalf("fills: %+v", fills)
+	}
+	if tot.Fills != 2 || tot.Maker != 1 || tot.Taker != 1 || tot.Fees["BTC"] != "-0.00028" {
+		t.Fatalf("totals: %+v", tot)
+	}
+}
+
+func TestOrderLog(t *testing.T) {
+	f := newFixture(t)
+	// Filled IOC, then a reject before sending, then a duplicate ClOrdID.
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	id := f.okxID()
+	f.ack("111")
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "partially_filled", AccFillSz: "0.4", FillSz: "0.4", FillPx: "50000", AvgPx: "50000", TradeID: "t1"})
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "111", State: "canceled", AccFillSz: "0.4", AvgPx: "50000", CancelSource: "14"})
+	f.submit(ioc("c2", "NOPE", "sell", "1", "1"))
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	rows := f.r.Orders()
+	if len(rows) != 3 {
+		t.Fatalf("rows: %+v", rows)
+	}
+	dup, rej, c1 := rows[0], rows[1], rows[2]
+	if c1.ClOrdID != "c1" || c1.Status != "part filled, rest cancelled" || c1.Filled != "0.4" || c1.AvgPx != "50000" ||
+		c1.OrderID != "111" || c1.Type != "limit IOC" || c1.Side != "buy" || c1.Text == "" {
+		t.Fatalf("c1: %+v", c1)
+	}
+	if rej.ClOrdID != "c2" || rej.Status != "rejected" || !strings.Contains(rej.Text, "unknown symbol") || rej.OrderID != "NONE" {
+		t.Fatalf("c2: %+v", rej)
+	}
+	if dup.ClOrdID != "c1" || dup.Status != "rejected" || !strings.Contains(dup.Text, "duplicate") || dup.Key == c1.Key {
+		t.Fatalf("dup: %+v", dup)
+	}
+}

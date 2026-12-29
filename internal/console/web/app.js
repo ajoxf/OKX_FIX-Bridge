@@ -264,6 +264,8 @@ const TABS = [
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
   { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, by the name FXCubic maps to. Prices for all; trading where switched on." },
+  { id: "orders", label: "Orders", perm: "view", view: ordersView, desc: "Every order FXCubic sent, with its final state and the reason when it did not fill." },
+  { id: "fills", label: "Fills", perm: "view", view: fillsView, desc: "Every fill Nexus got on OKX: maker or taker, and what OKX charged." },
   { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "The FIX details FXCubic (or another platform) types in to connect to Nexus, and the session passwords." },
   // Approvals tab shown only while a change from before is still waiting.
   { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested before changes were applied at once.", hidden: () => !S.pending },
@@ -477,6 +479,25 @@ function monitorPanels(m, msgs) {
       { label: "Total", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
     ], tm.slice(0, 20), { click: (t) => traceInLog([t.cl_ord_id]), empty: "No orders sent to OKX since this node started." })), { wide: true }));
 
+  const ft = m.fill_totals || { fills: 0, maker: 0, taker: 0, unknown: 0, fees: {} };
+  const fees = Object.entries(ft.fees || {});
+  out.push(panel("Fills today (UTC, this node)", el("div", null,
+    el("dl", { class: "kv" },
+      el("dt", { text: "Fills" }), el("dd", { text: String(ft.fills) }),
+      el("dt", { text: "Maker / taker" }), el("dd", { text: ft.maker + " / " + ft.taker + (ft.unknown ? " (" + ft.unknown + " not stated by OKX)" : "") }),
+      el("dt", { text: "Fees paid to OKX" }), el("dd", { text: fees.length ? fees.map(([c, v]) => feeText(v) + " " + c).join(", ") : "none" })),
+    table([
+      { label: "Time (UTC)", get: (f) => fmtClock(f.time) },
+      { label: "ClOrdID", get: (f) => el("span", { class: "mono", text: f.cl_ord_id }) },
+      { label: "Symbol", get: (f) => f.symbol },
+      { label: "Side", get: (f) => f.side },
+      { label: "Qty", num: true, get: (f) => f.qty },
+      { label: "Price", num: true, get: (f) => f.px },
+      { label: "Maker / taker", get: (f) => (f.liquidity === "maker" ? pill("ok", "maker") : f.liquidity === "taker" ? pill("dim", "taker") : "—") },
+      { label: "Fee", num: true, title: "What OKX charged for this fill (a rebate shows with +).", get: (f) => (f.fee_ccy ? feeText(f.fee) + " " + f.fee_ccy : "—") },
+      { label: "OKX trade", get: (f) => el("span", { class: "mono muted", text: f.trade_id }) },
+    ], (m.fills || []).slice(0, 20), { click: (f) => traceInLog([f.cl_ord_id]), empty: "No fills since this node started." })), { wide: true }));
+
   out.push(panel("Working orders", table([
     { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },
     { label: "Symbol", get: (o) => o.Symbol },
@@ -509,6 +530,9 @@ function monitorPanels(m, msgs) {
   return out;
 }
 
+// OKX reports fees negative when charged: show the charge as a plain
+// amount and a rebate with "+".
+const feeText = (v) => { const n = Number(v); if (!isFinite(n)) return v; return n <= 0 ? String(v).replace(/^-/, "") : "+" + v; };
 const fmtMs = (v) => (!v ? "—" : v < 1 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v).toLocaleString());
 const msPair = (last, avg) => (last || avg ? fmtMs(last) + " / " + fmtMs(avg) : "—");
 
@@ -1019,6 +1043,112 @@ function tradingModal(x, r) {
         close(); toast(out.result || "Saved."); showTab("symbols");
       } catch (e) { toast(e.message, true); }
     } })]);
+}
+
+// ---------- orders ----------
+
+const ORDERS = { day: "", to: "", symbol: "", status: "" };
+const STATUS_PILL = { filled: "ok", rejected: "bad", working: "warn", "part filled": "warn" };
+
+async function ordersView(main) {
+  const from = el("input", { type: "date", value: ORDERS.day || today() });
+  const to = el("input", { type: "date", value: ORDERS.to || ORDERS.day || today() });
+  const sym = el("input", { type: "search", placeholder: "Symbol, e.g. BTC", value: ORDERS.symbol });
+  const st = el("select", null, [["", "All states"], ["filled", "Filled"], ["part filled", "Part filled"], ["cancelled", "Cancelled"], ["rejected", "Rejected"], ["working", "Working"], ["replaced", "Replaced"]]
+    .map(([v, t]) => el("option", { value: v, text: t, selected: v === ORDERS.status })));
+  const qs = () => "day=" + from.value + "&to=" + to.value + (sym.value.trim() ? "&symbol=" + encodeURIComponent(sym.value.trim()) : "") + (st.value ? "&status=" + encodeURIComponent(st.value) : "");
+  const box = el("div", { class: "grid" });
+  const load = async () => {
+    ORDERS.day = from.value; ORDERS.to = to.value; ORDERS.symbol = sym.value.trim(); ORDERS.status = st.value;
+    let r;
+    try { r = await api("GET", "/api/orders?" + qs()); } catch (x) { box.replaceChildren(el("p", { class: "banner bad", text: x.message })); return; }
+    const s = r.summary;
+    const by = Object.entries(s.by_status || {}).sort((a, b) => b[1] - a[1]);
+    box.replaceChildren(
+      panel("Summary", el("div", null,
+        el("dl", { class: "kv" }, el("dt", { text: "Orders" }), el("dd", { text: s.orders.toLocaleString() }),
+          ...by.flatMap(([k, n]) => [el("dt", { text: k[0].toUpperCase() + k.slice(1) }), el("dd", { text: n.toLocaleString() })])),
+        el("p", { class: "muted", text: r.source === "database" ? "Every order, from the Nexus database." : "Orders this node saw since it started (no database is connected)." }))),
+      panel("Why orders did not fill", (s.reasons || []).length ? table([
+        { label: "Reason", get: (x) => x.text.replace(/#(\.#)?/g, "…") },
+        { label: "Orders", num: true, get: (x) => x.count },
+      ], s.reasons) : el("p", { class: "muted", text: "Every order in this period filled." }), { w2: true }),
+      panel("Orders" + (r.total_rows > r.rows.length ? " (newest " + r.rows.length.toLocaleString() + " of " + r.total_rows.toLocaleString() + "; the CSV has all)" : ""), table([
+        { label: "Received (UTC)", get: (o) => el("span", { class: "nowrap", text: shortTime(o.first) }) },
+        { label: "ClOrdID", get: (o) => el("span", { class: "mono nowrap", text: o.cl_ord_id }) },
+        { label: "Client", get: (o) => el("span", { class: "nowrap", text: o.client || "—" }) },
+        { label: "Symbol", get: (o) => el("span", { class: "mono nowrap", text: o.symbol }) },
+        { label: "Side", get: (o) => o.side },
+        { label: "Type", get: (o) => el("span", { class: "nowrap", text: o.type }) },
+        { label: "Qty", num: true, get: (o) => o.qty },
+        { label: "Price", num: true, get: (o) => o.price || "—" },
+        { label: "State", get: (o) => pill(STATUS_PILL[o.status] || "dim", o.status) },
+        { label: "Filled", num: true, get: (o) => o.filled },
+        { label: "Avg price", num: true, get: (o) => (o.avg_px && o.avg_px !== "0" ? o.avg_px : "—") },
+        { label: "Reason", get: (o) => (o.status === "filled" ? "" : el("span", { class: "muted", text: o.text })) },
+      ], r.rows, { click: (o) => traceInLog([o.cl_ord_id]), empty: "No orders in this period." }), { wide: true }));
+  };
+  main.append(el("div", { class: "row filters" },
+    field("From", from), field("To", to), field("Symbol", sym), field("State", st),
+    el("button", { class: "primary", text: "Show", onclick: load }),
+    el("button", { text: "Download CSV", onclick: () => { window.location.href = "/api/orders.csv?" + qs(); } })), box);
+  load();
+}
+
+// ---------- fills ----------
+
+// "12-29 16:42:38.123" (UTC): the date picker shows the year.
+const shortTime = (t) => (t ? t.slice(5, 10) + " " + t.slice(11, 23) : "—");
+const today = () => new Date().toISOString().slice(0, 10);
+const FILLS = { day: "", to: "", symbol: "", liquidity: "" };
+
+async function fillsView(main) {
+  const from = el("input", { type: "date", value: FILLS.day || today() });
+  const to = el("input", { type: "date", value: FILLS.to || FILLS.day || today() });
+  const sym = el("input", { type: "search", placeholder: "Symbol, e.g. BTC", value: FILLS.symbol });
+  const liq = el("select", null, [["", "Maker and taker"], ["maker", "Maker only"], ["taker", "Taker only"]]
+    .map(([v, t]) => el("option", { value: v, text: t, selected: v === FILLS.liquidity })));
+  const qs = () => "day=" + from.value + "&to=" + to.value + (sym.value.trim() ? "&symbol=" + encodeURIComponent(sym.value.trim()) : "") + (liq.value ? "&liquidity=" + liq.value : "");
+  const box = el("div", { class: "grid" });
+  const load = async () => {
+    FILLS.day = from.value; FILLS.to = to.value; FILLS.symbol = sym.value.trim(); FILLS.liquidity = liq.value;
+    let r;
+    try { r = await api("GET", "/api/fills?" + qs()); } catch (x) { box.replaceChildren(el("p", { class: "banner bad", text: x.message })); return; }
+    const s = r.summary;
+    const fees = Object.entries(s.fees || {});
+    box.replaceChildren(
+      panel("Summary", el("div", null,
+        el("dl", { class: "kv" },
+          el("dt", { text: "Fills" }), el("dd", { text: s.fills.toLocaleString() }),
+          el("dt", { text: "Maker / taker" }), el("dd", { text: s.maker + " / " + s.taker + (s.unknown ? " (" + s.unknown + " not stated by OKX)" : "") }),
+          el("dt", { text: "Fees paid to OKX" }), el("dd", { text: fees.length ? fees.map(([c, v]) => feeText(v) + " " + c).join(", ") : "none" })),
+        el("p", { class: "muted", text: r.source === "database" ? "Every fill, from the Nexus database." : "Fills this node saw since it started (no database is connected)." }))),
+      panel("By symbol", table([
+        { label: "Symbol", get: (x) => el("b", { class: "mono", text: x.symbol }) },
+        { label: "Fills", num: true, get: (x) => x.fills },
+        { label: "Bought", num: true, get: (x) => x.bought },
+        { label: "Avg buy", num: true, get: (x) => x.buy_avg || "—" },
+        { label: "Sold", num: true, get: (x) => x.sold },
+        { label: "Avg sell", num: true, get: (x) => x.sell_avg || "—" },
+      ], s.symbols || [], { empty: "No fills." }), { w2: true }),
+      panel("Fills" + (r.total_rows > r.rows.length ? " (newest " + r.rows.length.toLocaleString() + " of " + r.total_rows.toLocaleString() + "; the CSV has all)" : ""), table([
+        { label: "Time (UTC)", get: (f) => el("span", { class: "nowrap", text: shortTime(f.time) }) },
+        { label: "Symbol", get: (f) => el("span", { class: "mono nowrap", text: f.symbol }) },
+        { label: "Side", get: (f) => f.side },
+        { label: "Qty", num: true, get: (f) => f.qty },
+        { label: "Price", num: true, get: (f) => f.px },
+        { label: "Maker / taker", get: (f) => (f.liquidity === "maker" ? pill("ok", "maker") : f.liquidity === "taker" ? pill("dim", "taker") : "—") },
+        { label: "Fee", num: true, title: "What OKX charged for this fill (a rebate shows with +).", get: (f) => (f.fee_ccy ? feeText(f.fee) + " " + f.fee_ccy : "—") },
+        { label: "ClOrdID", get: (f) => el("span", { class: "mono", text: f.cl_ord_id || "—" }) },
+        { label: "Client", get: (f) => f.client || "—" },
+        { label: "OKX trade", get: (f) => el("span", { class: "mono muted", text: f.trade_id }) },
+      ], r.rows, { click: (f) => f.cl_ord_id && traceInLog([f.cl_ord_id]), rowClass: (f) => (f.unexplained ? "reject" : ""), empty: "No fills in this period." }), { wide: true }));
+  };
+  const csv = el("button", { text: "Download CSV", onclick: () => { window.location.href = "/api/fills.csv?" + qs(); } });
+  main.append(el("div", { class: "row filters" },
+    field("From", from), field("To", to), field("Symbol", sym), field("Maker / taker", liq),
+    el("button", { class: "primary", text: "Show", onclick: load }), csv), box);
+  load();
 }
 
 // ---------- counterparties ----------

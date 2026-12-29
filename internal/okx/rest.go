@@ -294,6 +294,8 @@ type Fill struct {
 	FillPx   string `json:"fillPx"`
 	FillSz   string `json:"fillSz"`
 	ExecType string `json:"execType"` // T taker, M maker
+	Fee      string `json:"fee"`      // negative = charged, positive = rebate
+	FeeCcy   string `json:"feeCcy"`
 	Ts       string `json:"ts"`
 }
 

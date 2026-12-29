@@ -132,6 +132,9 @@ type Bridge struct {
 	journal  *journal.Journal
 	fixStore *fixstore.Factory
 	pg       *pgstore.Projector
+	fillPool *pgxpool.Pool // fills written directly (no journal)
+	fillCh   chan orders.FillRecord
+	orderCh  chan orders.OrderRow
 	ready    atomic.Bool // FIX Logons accepted (active and fully taken over)
 	fixMu    sync.Mutex
 	// passwords are FIX session passwords re-read after a change in the
@@ -368,6 +371,17 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			return nil, err
 		}
 		elector = st
+		// Without a journal Nexus writes each fill to Postgres itself.
+		if err := b.connectFillStore(ctx, c, o.Secrets, o.Logger); err != nil {
+			cancel()
+			return nil, err
+		}
+	}
+	if b.fillDB() != nil {
+		// Fills and order states for the console's Fills and Orders tabs.
+		b.fillCh, b.orderCh = make(chan orders.FillRecord, 10000), make(chan orders.OrderRow, 10000)
+		router.SetOnFill(b.queueFill)
+		router.SetOnOrder(b.queueOrder)
 	}
 	b.HA = elector
 	router.SetFenced(true) // until this node has taken over (promote)
@@ -432,7 +446,122 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		b.goRun(func() { b.projectorLoop(runCtx) })
 	}
 	b.goRun(func() { b.haLoop(runCtx) })
+	if b.fillCh != nil {
+		b.goRun(func() { b.fillLoop(runCtx) })
+	}
 	return b, nil
+}
+
+// connectFillStore opens Postgres for fills when there is no journal.
+func (b *Bridge) connectFillStore(ctx context.Context, c *config.Config, sec secrets.Store, log *slog.Logger) error {
+	if c.Storage.PostgresDSNRef == "" {
+		return nil
+	}
+	dsn, err := sec.Secret(c.Storage.PostgresDSNRef)
+	if err != nil {
+		log.Warn("fills are not stored: no database DSN", "ref", c.Storage.PostgresDSNRef, "err", err)
+		return nil
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("postgres: %w", err)
+	}
+	mctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := pgstore.Migrate(mctx, pool); err != nil {
+		pool.Close()
+		return fmt.Errorf("postgres migrations: %w", err)
+	}
+	b.fillPool = pool
+	return nil
+}
+
+// queueFill hands a fill to the writer without blocking the router.
+func (b *Bridge) queueFill(f orders.FillRecord) {
+	select {
+	case b.fillCh <- f:
+	default:
+		b.log.Error("FILL NOT STORED: writer queue full (the fill is reported and stays at OKX; reconciliation keeps it)",
+			"trade", f.TradeID, "inst", f.InstID)
+	}
+}
+
+// queueOrder hands an order's state to the writer without blocking.
+func (b *Bridge) queueOrder(o orders.OrderRow) {
+	select {
+	case b.orderCh <- o:
+	default:
+		b.log.Warn("order state not stored: writer queue full (Orders tab may lag)", "clordid", o.ClOrdID)
+	}
+}
+
+// fillLoop writes queued fills and order states, retrying each until it
+// is stored.
+func (b *Bridge) fillLoop(ctx context.Context) {
+	pool := b.fillDB()
+	if b.fillPool != nil {
+		defer b.fillPool.Close()
+	}
+	write := func(ctx context.Context, what string, f func(context.Context) error) error {
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return f(wctx)
+	}
+	store := func(what, id string, f func(context.Context) error) {
+		for attempt := 0; ; attempt++ {
+			err := write(ctx, what, f)
+			if err == nil {
+				return
+			}
+			if ctx.Err() != nil {
+				if err := write(context.Background(), what, f); err != nil {
+					b.log.Error(what+" not stored at shutdown", "id", id, "err", err)
+				}
+				return
+			}
+			if attempt%10 == 0 {
+				b.log.Error("storing "+what+" failed; retrying", "id", id, "err", err)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	fill := func(f orders.FillRecord) {
+		store("fill", f.TradeID, func(c context.Context) error { return pgstore.RecordFill(c, pool, f.Account, f) })
+	}
+	order := func(o orders.OrderRow) {
+		store("order", o.Key, func(c context.Context) error { return pgstore.RecordOrder(c, pool, o) })
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			// Write what is queued before closing.
+			for {
+				select {
+				case f := <-b.fillCh:
+					fill(f)
+				case o := <-b.orderCh:
+					order(o)
+				default:
+					return
+				}
+			}
+		case f := <-b.fillCh:
+			fill(f)
+		case o := <-b.orderCh:
+			order(o)
+		}
+	}
+}
+
+// fillDB is the database holding fills, if any.
+func (b *Bridge) fillDB() *pgxpool.Pool {
+	if b.pg != nil {
+		return b.pg.Pool
+	}
+	return b.fillPool
 }
 
 func (b *Bridge) startFIX() error {

@@ -57,6 +57,11 @@ type Deps struct {
 	// Observe, when set, records stage latencies: "fix_to_okx" (FIX order
 	// received to OKX request written) and "okx_ack" (written to OKX ack).
 	Observe func(stage string, d time.Duration)
+	// OnFill, when set, gets every new OKX trade of a Nexus order (from the
+	// router's goroutine: it must not block).
+	OnFill func(FillRecord)
+	// OnOrder, when set, gets an order's latest state after each report.
+	OnOrder func(OrderRow)
 	// Journal, when set, is written before every action (write-ahead).
 	Journal Journal
 	// RequireAccountState: reject orders while the OKX account snapshot
@@ -207,6 +212,8 @@ type Router struct {
 
 	replaying bool // rebuilding from the journal: nothing is sent
 	timings   timingRing
+	fills     fillLog
+	orderLog  orderLog
 	replayOut []Outbox  // reports regenerated during a replay
 	replayAt  time.Time // journal time of the record being replayed
 }
@@ -1416,6 +1423,7 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 	execID := ""
 	if u.TradeID != "" && !o.trades[u.TradeID] {
 		o.trades[u.TradeID] = true
+		r.noteFill(o, u)
 		fill, _ := decimal.NewFromString(orZero(u.FillSz))
 		o.fillSum = o.fillSum.Add(o.ent.Spec.SzToBase(fill))
 		newCum = decimal.Max(newCum, o.fillSum)
@@ -1617,7 +1625,8 @@ func (r *Router) onFills(fe fillsEvent) {
 	for _, f := range fe.fills {
 		if o, ok := r.byOKX[f.ClOrdID]; ok && f.ClOrdID != "" {
 			r.possResend = true
-			r.apply(o, okx.OrderUpdate{InstID: f.InstID, OrdID: f.OrdID, ClOrdID: f.ClOrdID, TradeID: f.TradeID, FillPx: f.FillPx, FillSz: f.FillSz})
+			r.apply(o, okx.OrderUpdate{InstID: f.InstID, OrdID: f.OrdID, ClOrdID: f.ClOrdID, TradeID: f.TradeID, FillPx: f.FillPx, FillSz: f.FillSz,
+				FillTime: f.Ts, ExecType: f.ExecType, FillFee: f.Fee, FillFeeCcy: f.FeeCcy})
 			r.possResend = false
 			continue
 		}

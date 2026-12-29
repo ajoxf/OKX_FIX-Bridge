@@ -223,6 +223,17 @@ func (p *Projector) Step(ctx context.Context, max int, wait time.Duration) (int,
 	return n, nil
 }
 
+// liq turns OKX's execType into maker / taker.
+func liq(execType string) string {
+	switch execType {
+	case "M":
+		return "maker"
+	case "T":
+		return "taker"
+	}
+	return ""
+}
+
 func num(s string) any {
 	if s == "" {
 		return nil
@@ -272,9 +283,13 @@ func apply(ctx context.Context, tx pgx.Tx, seq uint64, r journal.Record) error {
 		if u.TradeID == "" || u.FillSz == "" || u.FillSz == "0" {
 			return nil
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO fills (inst_id, trade_id, okx_clordid, okx_ord_id, side, fill_px, fill_sz, fill_time, journal_seq)
-			VALUES ($1,$2,$3,$4,$5,$6::numeric,$7::numeric,$8,$9) ON CONFLICT (inst_id, trade_id) DO NOTHING`,
-			u.InstID, u.TradeID, u.ClOrdID, u.OrdID, u.Side, u.FillPx, u.FillSz, msTime(u.FillTime), int64(seq))
+		_, err := tx.Exec(ctx, `INSERT INTO fills (inst_id, trade_id, okx_clordid, okx_ord_id, side, fill_px, fill_sz, fill_time, journal_seq,
+			liquidity, fee, fee_ccy)
+			VALUES ($1,$2,$3,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$11::numeric,$12)
+			ON CONFLICT (inst_id, trade_id) DO UPDATE SET liquidity = EXCLUDED.liquidity, fee = EXCLUDED.fee, fee_ccy = EXCLUDED.fee_ccy
+			WHERE fills.fee IS NULL AND EXCLUDED.fee IS NOT NULL`,
+			u.InstID, u.TradeID, u.ClOrdID, u.OrdID, u.Side, u.FillPx, u.FillSz, msTime(u.FillTime), int64(seq),
+			liq(u.ExecType), num(u.FillFee), u.FillFeeCcy)
 		return err
 	case orders.KindOKXFills:
 		var v orders.FillsRecord
@@ -282,10 +297,16 @@ func apply(ctx context.Context, tx pgx.Tx, seq uint64, r journal.Record) error {
 			return err
 		}
 		for _, f := range v.Fills {
-			if _, err := tx.Exec(ctx, `INSERT INTO fills (inst_id, trade_id, okx_clordid, okx_ord_id, account, side, fill_px, fill_sz, fill_time, journal_seq)
-				VALUES ($1,$2,$3,$4,$5,$6,$7::numeric,$8::numeric,$9,$10)
-				ON CONFLICT (inst_id, trade_id) DO UPDATE SET account = EXCLUDED.account WHERE fills.account = ''`,
-				f.InstID, f.TradeID, f.ClOrdID, f.OrdID, v.Account, f.Side, f.FillPx, f.FillSz, msTime(f.Ts), int64(seq)); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO fills (inst_id, trade_id, okx_clordid, okx_ord_id, account, side, fill_px, fill_sz, fill_time, journal_seq,
+				liquidity, fee, fee_ccy)
+				VALUES ($1,$2,$3,$4,$5,$6,$7::numeric,$8::numeric,$9,$10,$11,$12::numeric,$13)
+				ON CONFLICT (inst_id, trade_id) DO UPDATE SET
+					account = CASE WHEN fills.account = '' THEN EXCLUDED.account ELSE fills.account END,
+					liquidity = CASE WHEN fills.liquidity = '' THEN EXCLUDED.liquidity ELSE fills.liquidity END,
+					fee = COALESCE(fills.fee, EXCLUDED.fee),
+					fee_ccy = CASE WHEN fills.fee_ccy = '' THEN EXCLUDED.fee_ccy ELSE fills.fee_ccy END`,
+				f.InstID, f.TradeID, f.ClOrdID, f.OrdID, v.Account, f.Side, f.FillPx, f.FillSz, msTime(f.Ts), int64(seq),
+				liq(f.ExecType), num(f.Fee), f.FeeCcy); err != nil {
 				return err
 			}
 		}

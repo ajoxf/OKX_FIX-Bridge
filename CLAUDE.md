@@ -159,7 +159,12 @@ Done:
   (admin changes apply when saved, audited); Symbols tab: every OKX market under
   its OKX name (`okx_markets`; FXCubic maps 1:1), prices for all, trading
   switched on per market with limits (`risk.markets` + `markets` overlay,
-  live; DEVIATIONS #48); Settings tab = Risk & Limits + Users; Counterparties page
+  live; DEVIATIONS #48); Settings tab = Risk & Limits + Users; every
+  fill recorded with maker/taker and OKX's fee (Postgres `fills`,
+  migration 00003; written directly when there is no journal; Monitor >
+  Fills today and a Fills tab with totals and CSV; not sent over FIX,
+  agreed); Orders tab (every order's final state and reason, `order_log`
+  migration 00004, CSV); Counterparties page
   renamed FIX Connections; speed on Monitor (prices: OKX → Nexus and
   Nexus → FIX ms per symbol; orders: FIX → OKX, OKX answer, total ms for
   the latest 200). Next: an Update button
