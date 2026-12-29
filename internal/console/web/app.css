@@ -264,3 +264,4 @@ tr.click:hover td { background: var(--hover); }
 .chip:hover { border-color: var(--accent); }
 .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .chip.on .muted { color: rgba(255,255,255,.8); }
+.offscreen { position: fixed; left: -9999px; top: 0; }

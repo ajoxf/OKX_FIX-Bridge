@@ -1330,13 +1330,32 @@ async function counterpartiesView(main) {
       r.pending, { click: () => showTab("changes") })) : null));
 }
 
+// copyText puts text on the clipboard (Clipboard API, else the older
+// select-and-copy way) and says whether it worked.
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall back */ }
+  const t = el("textarea", { readonly: true, class: "offscreen" });
+  t.value = text;
+  document.body.append(t);
+  t.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+  t.remove();
+  return ok;
+}
+
 function showPasswords(pws) {
+  const copyBtn = (p) => el("button", { class: "small", text: "Copy", onclick: async (e) => {
+    const b = e.target;
+    b.textContent = (await copyText(p)) ? "Copied" : "Copy failed. Select and copy manually";
+    setTimeout(() => { b.textContent = "Copy"; }, 3000);
+  } });
   const list = el("table", { class: "pwlist" }, el("tbody", null, Object.entries(pws).sort().map(([t, p]) =>
-    el("tr", null, el("td", { class: "mono", text: t }), el("td", null, el("span", { class: "key", text: p.match(/.{1,4}/g).join(" ") }))))));
+    el("tr", null, el("td", { class: "mono", text: t }), el("td", null, el("span", { class: "key", text: p.match(/.{1,4}/g).join(" ") })), el("td", null, copyBtn(p))))));
   modal("New passwords (shown once)", el("div", null,
-    el("p", { class: "banner warn", text: "Give these to the counterparty by phone now. They will not be shown again. Do not send them by email or chat, and do not take screenshots." }),
+    el("p", { class: "banner warn", text: "Give these to the counterparty by phone now, or copy each one into your password manager. They will not be shown again. Do not send them by email or chat, and do not take screenshots." }),
     list,
-    el("p", { class: "muted", text: "Spaces are added for readability only and are not part of the password." })), () => []);
+    el("p", { class: "muted", text: "Spaces are added for readability only. Copy copies the password without spaces. Clear your clipboard after pasting." })), () => []);
 }
 
 // ---------- approvals ----------
