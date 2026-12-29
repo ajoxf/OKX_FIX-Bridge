@@ -582,8 +582,12 @@ func (s *Server) signedAcct(r *http.Request) ([]byte, string, bool) {
 		r.Header.Get("OK-ACCESS-SIGN") == okx.Sign(cr[0], ts+r.Method+r.URL.RequestURI()+string(body))
 }
 
-func unauthorized(w http.ResponseWriter) {
+func unauthorized(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusUnauthorized)
+	if _, known := fakeAccounts[r.Header.Get("OK-ACCESS-KEY")]; !known {
+		writeEnvelope(w, "50111", "Invalid OK-ACCESS-KEY", []any{}) // as OKX for an unknown key
+		return
+	}
 	writeEnvelope(w, "50113", "Invalid Sign", []any{})
 }
 
@@ -594,7 +598,7 @@ func writeEnvelope(w http.ResponseWriter, code, msg string, data any) {
 
 func (s *Server) serveGetOrder(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.signedOK(r); !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	u, ok := s.Order(r.URL.Query().Get("clOrdId"))
@@ -607,7 +611,7 @@ func (s *Server) serveGetOrder(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveAccountConfig(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.signedOK(r); !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	writeEnvelope(w, "0", "", []map[string]string{{"posMode": okx.PosModeNet, "uid": "100000001",
@@ -729,7 +733,7 @@ func (s *Server) rematch(o *fakeOrder) {
 func (s *Server) serveCancelOrder(w http.ResponseWriter, r *http.Request) {
 	body, key, ok := s.signedAcct(r)
 	if !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	var a okx.CancelArgs
@@ -748,7 +752,7 @@ func (s *Server) serveCancelOrder(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveCancelAllAfter(w http.ResponseWriter, r *http.Request) {
 	body, key, ok := s.signedAcct(r)
 	if !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	var a struct {
@@ -801,7 +805,7 @@ func (s *Server) serveCancelAllAfter(w http.ResponseWriter, r *http.Request) {
 func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
 	_, key, ok := s.signedAcct(r)
 	if !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	t := s.trading()
@@ -819,7 +823,7 @@ func (s *Server) servePending(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveFills(w http.ResponseWriter, r *http.Request) {
 	_, key, ok := s.signedAcct(r)
 	if !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	t := s.trading()
@@ -838,7 +842,7 @@ func (s *Server) serveFills(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveBalance(w http.ResponseWriter, r *http.Request) {
 	_, key, ok := s.signedAcct(r)
 	if !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	t := s.trading()
@@ -855,7 +859,7 @@ func (s *Server) serveBalance(w http.ResponseWriter, r *http.Request) {
 func (s *Server) servePositions(w http.ResponseWriter, r *http.Request) {
 	_, key, ok := s.signedAcct(r)
 	if !ok {
-		unauthorized(w)
+		unauthorized(w, r)
 		return
 	}
 	t := s.trading()

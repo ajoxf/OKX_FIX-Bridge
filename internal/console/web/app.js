@@ -287,7 +287,7 @@ function appView() {
   const main = el("main", { id: "main" });
   $("#app").replaceChildren(band(), el("div", { class: "shell" }, top, nav, main));
   renderNav();
-  showTab(S.tab);
+  loadNode().then(() => { pollShell(); showTab(S.tab); });
 }
 
 function renderNav() {
@@ -305,18 +305,88 @@ function showTab(id) {
   every(5000, pollShell);
   renderNav();
   const main = $("#main");
-  main.replaceChildren(el("div", { class: "pagehead" }, el("h1", { text: t.label }), el("p", { text: t.desc })));
+  main.replaceChildren(el("div", { id: "notrading" }), el("div", { class: "pagehead" }, el("h1", { text: t.label }), el("p", { text: t.desc })));
+  renderNoTrading();
   t.view(main);
+}
+
+// In setup mode every page says that Nexus is not trading, and why.
+function renderNoTrading() {
+  const box = $("#notrading");
+  if (!box) return;
+  const nd = S.node;
+  if (!nd || !nd.setup) { box.replaceChildren(); return; }
+  box.replaceChildren(el("div", { class: "banner bad setupbar" },
+    el("b", { text: "Nexus is not trading. " }), nd.hint || nd.problem,
+    S.tab !== "monitor" ? el("button", { class: "small", text: "Details", onclick: () => showTab("monitor") }) : null));
+}
+
+async function loadNode() {
+  try { S.node = await api("GET", "/api/node"); } catch (_) { /* next poll */ }
 }
 
 async function pollShell() {
   try {
-    const [ha, pend] = await Promise.all([api("GET", "/api/ha"), api("GET", "/api/changes?status=pending")]);
+    const [ha, pend, nd] = await Promise.all([api("GET", "/api/ha"), api("GET", "/api/changes?status=pending"), api("GET", "/api/node")]);
     S.ha = ha;
+    const was = S.node && S.node.setup;
+    S.node = nd;
+    if (was !== nd.setup) renderNoTrading();
     const b = $("#ha-badge");
-    if (b) b.replaceChildren(ha.role === "active" ? pill("ok", "Active node") : pill("warn", "Standby node"));
+    if (b) b.replaceChildren(nd.setup ? pill("bad", "Not trading") : ha.role === "active" ? pill("ok", "Active node") : pill("warn", "Standby node"));
     if (pend.length !== S.pending) { S.pending = pend.length; renderNav(); }
   } catch (_) { /* shown by the next call */ }
+}
+
+// ---------- setup mode ----------
+
+function setupPanels(nd) {
+  const retry = can("ha") && nd.can_restart ? el("button", { class: "primary", text: "Retry now", onclick: () => restartModal(true) }) : null;
+  return [
+    panel("Why Nexus is not trading", el("div", null,
+      nd.hint ? el("p", { class: "lead", text: nd.hint }) : null,
+      el("p", { class: "muted", text: "The error, word for word (for the developers):" }),
+      el("pre", { class: "errtext", text: nd.problem })), { wide: true }),
+    panel("What to do", el("div", null,
+      el("ol", { class: "steps" },
+        el("li", { text: "Fix what is described above. For an OKX key: change it in AWS Secrets Manager (the Exchanges page shows the secret's exact name)." }),
+        el("li", null, "On ", el("b", { text: "Exchanges" }), ", press ", el("b", { text: "Test" }), " until every line is ticked."),
+        el("li", null, "Press ", el("b", { text: "Retry now" }), ". Nexus also retries by itself every 5 minutes.")),
+      el("p", { class: "muted", text: "Nothing trades and no FIX port is open until Nexus starts properly. Your sign-in and settings are kept." })),
+      { wide: true, actions: el("span", { class: "row" }, el("button", { class: "small", text: "Exchanges", onclick: () => showTab("exchanges") }), retry) }),
+  ];
+}
+
+function restartModal(retry) {
+  const reason = el("input", { placeholder: "why (recorded in the audit log)", value: retry ? "retry after fixing the start-up problem" : "" });
+  modal(retry ? "Retry starting Nexus?" : "Restart Nexus?",
+    el("div", null,
+      el("p", { text: retry ? "Nexus starts again with the current settings and keys. This page reconnects by itself in about a minute."
+        : "Nexus stops cleanly and starts again; FXCubic and the price feeds reconnect by themselves. Not possible while orders are working." }),
+      field("Reason", reason)),
+    (close) => [el("button", { class: "primary", text: retry ? "Retry now" : "Restart", onclick: async () => {
+      try {
+        await api("POST", "/api/node/restart", { reason: reason.value });
+        close();
+        waitForRestart();
+      } catch (x) { toast(x.message, true); }
+    } })]);
+}
+
+// After a restart the console is down for a moment: wait, then reload.
+function waitForRestart() {
+  const back = el("div", { class: "modal-back" }, el("div", { class: "modal" }, el("h3", { text: "Restarting…" }),
+    el("div", { class: "mbody" }, el("p", { class: "muted", text: "Waiting for Nexus to come back. This page reloads by itself." }))));
+  document.body.append(back);
+  let down = false;
+  const t = setInterval(async () => {
+    try {
+      const r = await fetch("/api/info", { credentials: "same-origin", cache: "no-store" });
+      if (r.ok && down) { clearInterval(t); location.reload(); }
+      if (!r.ok) down = true;
+    } catch (_) { down = true; }
+  }, 2000);
+  setTimeout(() => { clearInterval(t); location.reload(); }, 180000);
 }
 
 // ---------- monitor ----------
@@ -327,6 +397,7 @@ const ORDSTATUS = { "0": "New", "1": "Partially filled", "2": "Filled", "4": "Ca
 function monitorView(main) {
   const box = el("div", { class: "grid" });
   main.append(box);
+  if (S.node && S.node.setup) { box.append(...setupPanels(S.node)); return; }
   every(2000, async () => {
     let m, msgs;
     try {
@@ -349,7 +420,9 @@ function monitorPanels(m, msgs) {
     el("dt", { text: "Failover mode" }), el("dd", { text: ha.mode }),
     el("dt", { text: "FIX logons" }), el("dd", null, ha.accepting_logons ? pill("ok", "accepted") : pill("warn", "refused")),
     el("dt", { text: "OKX clock offset" }), el("dd", { text: m.clock.offset_ms + " ms (synced " + ago(m.clock.last_sync) + ")" })),
-    { actions: can("ha") && ha.role === "active" ? el("button", { class: "small", text: "Switch over…", onclick: demoteModal }) : null }));
+    { actions: el("span", { class: "row" },
+      can("ha") && S.node && S.node.can_restart ? el("button", { class: "small", text: "Restart…", onclick: () => restartModal(false) }) : null,
+      can("ha") && ha.role === "active" ? el("button", { class: "small", text: "Switch over…", onclick: demoteModal }) : null) }));
 
   out.push(panel("FIX sessions", table([
     { label: "Role", get: (s) => s.role },
@@ -736,7 +809,7 @@ function diffRisk(a, b) {
 async function exchangesView(main) {
   let r;
   try { r = await api("GET", "/api/exchanges"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
-  const status = (a) => a.disabled_by_switch ? pill("bad", "disabled") : !a.enabled ? pill("dim", "not enabled") : a.links_up > 0 ? pill("ok", "trading") : pill("warn", "no order link");
+  const status = (a) => a.problem ? pill("bad", "not connected") : a.disabled_by_switch ? pill("bad", "disabled") : !a.enabled ? pill("dim", "not enabled") : a.links_up > 0 ? pill("ok", "trading") : pill("warn", "no order link");
   const acts = (a) => el("span", { class: "row" },
     can("exchanges") ? el("button", { class: "small", text: "Test", onclick: () => testAccount(a.vault_ref) }) : null,
     can("exchanges") ? el("button", { class: "small", text: "Edit", onclick: () => accountModal("edit", a, r.version) }) : null,
@@ -749,7 +822,7 @@ async function exchangesView(main) {
       { label: "Exchange", get: (a) => a.exchange },
       { label: "Environment", get: (a) => (a.environment === "live" ? pill("warn", "Live") : pill("info", "Demo")) },
       { label: "API domain", get: (a) => a.domain },
-      { label: "Vault entry", get: (a) => el("span", { class: "mono", text: a.vault_ref }) },
+      { label: "Secret in the vault", get: (a) => el("span", { class: "mono", text: a.vault_name || a.vault_ref }) },
       { label: "Order links", num: true, get: (a) => a.links_up + " / " + a.order_links },
       { label: "Max orders / 2 s", num: true, get: (a) => a.max_orders_per_2s },
       { label: "Cancel All After", num: true, get: (a) => a.cancel_all_after_s + " s" },
@@ -764,7 +837,22 @@ async function exchangesView(main) {
       : el("p", { class: "muted", text: "Nothing waiting. Approved account changes take effect when each node restarts (standby first, then switch over)." })),
     panel("Pending account changes", r.pending.length ? table([{ label: "#", get: (c) => c.id }, { label: "Change", get: (c) => c.target }, { label: "By", get: (c) => c.requested_by }, { label: "Reason", get: (c) => c.reason }],
       r.pending, { click: () => showTab("changes") }) : el("p", { class: "muted", text: "None." })),
-    panel("Keys", el("p", { class: "muted", text: "OKX keys are kept only in AWS Secrets Manager, one entry per account. This console never asks for, stores or shows a key, secret or passphrase: you pick the vault entry by name." }))));
+    ...r.accounts.filter((a) => a.problem).map((a) => panel(a.name + " is not connected", el("div", null,
+      a.hint ? el("p", { class: "lead", text: a.hint }) : null,
+      el("pre", { class: "errtext", text: a.problem })), { wide: true, actions: can("exchanges") ? el("button", { class: "small primary", text: "Test", onclick: () => testAccount(a.vault_ref) }) : null })),
+    panel("Keys", keysHelp(r.accounts))));
+}
+
+// How to put an OKX key in AWS Secrets Manager, with this account's names.
+function keysHelp(accounts) {
+  const names = accounts.map((a) => a.vault_name || a.vault_ref);
+  return el("div", null,
+    el("p", { class: "muted", text: "OKX keys are kept only in AWS Secrets Manager. This console never asks for, stores or shows a key, secret or passphrase. To add or change one:" }),
+    el("ol", { class: "steps" },
+      el("li", null, "Open the AWS console, search ", el("b", { text: "Secrets Manager" }), " and check the region at the top right is the server's (Singapore: ap-southeast-1)."),
+      el("li", null, "Changing a key: open the secret ", names.length ? el("span", { class: "mono", text: names.join(", ") }) : "", ", choose ", el("b", { text: "Retrieve secret value → Edit" }), ". Adding one: ", el("b", { text: "Store a new secret → Other type of secret" }), ", name it exactly as shown."),
+      el("li", null, "Three key/value rows: ", el("span", { class: "mono", text: "api_key" }), ", ", el("span", { class: "mono", text: "secret_key" }), ", ", el("span", { class: "mono", text: "passphrase" }), ", each with its value from OKX. Save."),
+      el("li", null, "Back here, press ", el("b", { text: "Test" }), ". Nexus reads the new key at once.")));
 }
 
 async function testAccount(ref) {

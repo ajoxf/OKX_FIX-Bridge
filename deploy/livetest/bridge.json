@@ -33,7 +33,7 @@
     "groups": {}
   },
   "ha": { "mode": "static", "role": "active" },
-  "secrets": { "provider": "env" },
+  "secrets": { "provider": "aws", "region": "ap-southeast-1", "prefix": "nexus/livetest/", "env_fallback": true },
   "admin": { "listen": "127.0.0.1:8080" },
   "console": {
     "listen": "0.0.0.0:8443",

@@ -284,6 +284,10 @@ type SecretsConfig struct {
 	// Endpoint overrides the regional Secrets Manager URL, e.g. a VPC
 	// endpoint (aws only; https).
 	Endpoint string `json:"endpoint"`
+	// EnvFallback (aws only, not in production; the live-test kit): the
+	// database address and the console key come from the environment, FIX
+	// passwords from AWS or else the environment, OKX keys only from AWS.
+	EnvFallback bool `json:"env_fallback"`
 }
 
 // ConsoleConfig is the operations console (web pages + API behind login).
@@ -544,12 +548,18 @@ func (c *Config) Validate() error {
 	default:
 		add("secrets.provider must be \"aws\" or \"env\"")
 	}
+	if c.Secrets.EnvFallback && c.Secrets.Provider != "aws" {
+		add("secrets.env_fallback is for provider aws")
+	}
 	if c.Environment == EnvProduction {
 		if !c.FIX.TLS.Enabled {
 			add("fix.tls.enabled must be true in production")
 		}
 		if c.Secrets.Provider != "aws" {
 			add("secrets.provider must be \"aws\" in production (env secrets are for dev/uat only)")
+		}
+		if c.Secrets.EnvFallback {
+			add("secrets.env_fallback is not allowed in production")
 		}
 		if c.OKX.Demo {
 			add("okx.demo must be false in production")

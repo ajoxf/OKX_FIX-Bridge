@@ -42,6 +42,7 @@ type fakeBackend struct {
 	// counterparties
 	cpApplied []string
 	cpErr     error
+	open      int
 }
 
 func (b *fakeBackend) Monitor() any { return map[string]string{"status": "fine"} }
@@ -95,6 +96,7 @@ func (b *fakeBackend) ReloadPasswords(by string) error {
 	b.cpApplied = append(b.cpApplied, by)
 	return b.cpErr
 }
+func (b *fakeBackend) OpenOrders() int { b.mu.Lock(); defer b.mu.Unlock(); return b.open }
 func (b *fakeBackend) LogonStatus() map[string]LinkLive {
 	return map[string]LinkLive{"FXCUBIC_Q": {LoggedOn: true}}
 }

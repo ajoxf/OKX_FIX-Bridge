@@ -56,10 +56,22 @@ func main() {
 		return
 	}
 	if err := run(*cfgPath, *okxBase, log); err != nil {
+		if errors.Is(err, errRestart) {
+			// Docker's restart policy starts Nexus again.
+			log.Warn("restarting")
+			os.Exit(0)
+		}
 		log.Error("bridge stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
+
+// errRestart: Nexus stopped cleanly to be started again (console Restart or
+// Retry, or the periodic retry in setup mode).
+var errRestart = errors.New("restart requested")
+
+// setupRetry: in setup mode Nexus tries to start again this often by itself.
+const setupRetry = 5 * time.Minute
 
 func run(cfgPath, okxBase string, log *slog.Logger) error {
 	cfg, err := config.Load(cfgPath)
@@ -136,16 +148,28 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 		opts.MsgLog = msglog.New(size)
 	}
 
+	// Restart from the console: stop cleanly; Docker starts Nexus again.
+	restartReq := make(chan string, 1)
+	restart := func(by string) {
+		select {
+		case restartReq <- by:
+		default:
+		}
+	}
+
 	br, err := bridge.Start(ctx, opts)
 	if err != nil {
-		return err
+		if cs == nil || cs.store == nil {
+			return err
+		}
+		return setupMode(ctx, cfg, cfgPath, cs, store, ep, err, restart, restartReq, log)
 	}
 	log.Info("bridge started", "fix_sessions", len(cfg.FIX.Sessions), "instruments", len(cfg.Instruments))
 
 	consoleErr := make(chan error, 1)
 	var consoleSrv *http.Server
 	if cfg.Console.Listen != "" {
-		if consoleSrv, err = startConsole(ctx, cfg, cfgPath, cs, br, opts.MsgLog, log, consoleErr); err != nil {
+		if consoleSrv, err = startConsole(ctx, cfg, cfgPath, cs, bridge.ConsoleBackend{B: br}, nil, restart, opts.MsgLog, log, consoleErr); err != nil {
 			br.Stop()
 			return err
 		}
@@ -172,9 +196,13 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 		}
 	}()
 
+	var result error
 	select {
 	case <-ctx.Done():
 		log.Info("shutdown requested")
+	case by := <-restartReq:
+		log.Warn("AUDIT restart requested from the console", "by", by)
+		result = errRestart
 	case err := <-adminErr:
 		log.Error("admin api failed", "err", err)
 	case err := <-consoleErr:
@@ -191,7 +219,38 @@ func run(cfgPath, okxBase string, log *slog.Logger) error {
 	}
 	br.Stop()
 	log.Info("bridge stopped")
-	return nil
+	return result
+}
+
+// setupMode runs only the console when Nexus cannot start trading (an OKX
+// key refused, a secret missing, ...): the console says why and what to do,
+// the Exchanges test checks the key in the vault, and Retry (or every
+// setupRetry) starts Nexus again. Nothing trades; no FIX port is open.
+func setupMode(ctx context.Context, cfg *config.Config, cfgPath string, cs *consoleStore, store secrets.Store, ep okx.Endpoints,
+	startErr error, restart func(string), restartReq <-chan string, log *slog.Logger) error {
+	log.Error("Nexus cannot start trading; the console runs in setup mode and shows why", "err", startErr, "hint", bridge.Hint(startErr))
+	sb := bridge.NewSetupBackend(cfg, store, ep, startErr)
+	consoleErr := make(chan error, 1)
+	srv, err := startConsole(ctx, cfg, cfgPath, cs, sb, sb, restart, nil, log, consoleErr)
+	if err != nil {
+		return fmt.Errorf("%w (and the console could not start: %v)", startErr, err)
+	}
+	defer func() {
+		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case by := <-restartReq:
+		log.Warn("AUDIT retry requested from the console", "by", by)
+		return errRestart
+	case <-time.After(setupRetry):
+		return errRestart
+	case err := <-consoleErr:
+		return fmt.Errorf("console failed: %w (start-up problem: %v)", err, startErr)
+	}
 }
 
 // healthCheck is for images without a shell or curl (distroless).
@@ -218,11 +277,19 @@ func secretStore(cfg *config.Config) (secrets.Store, error) {
 		}
 		return secrets.EnvStore{}, nil
 	case "aws":
-		return secrets.NewAWSStore(secrets.AWSConfig{
+		aws, err := secrets.NewAWSStore(secrets.AWSConfig{
 			Region:   cfg.Secrets.Region,
 			Prefix:   cfg.Secrets.Prefix,
 			Endpoint: cfg.Secrets.Endpoint,
 		})
+		if err != nil || !cfg.Secrets.EnvFallback {
+			return aws, err
+		}
+		local := map[string]bool{cfg.Console.EncryptionKeyRef: true}
+		if cfg.Storage.PostgresDSNRef != "" {
+			local[cfg.Storage.PostgresDSNRef] = true
+		}
+		return secrets.Chain{Primary: aws, Fallback: secrets.EnvStore{}, Local: local}, nil
 	default:
 		return nil, fmt.Errorf("unknown secrets provider %q", cfg.Secrets.Provider)
 	}
@@ -418,15 +485,15 @@ func openConsoleStore(ctx context.Context, cfg *config.Config, sec secrets.Store
 }
 
 // startConsole serves the console (HTTPS when a certificate is configured).
-func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *consoleStore, br *bridge.Bridge,
-	ml *msglog.Log, log *slog.Logger, errc chan<- error) (*http.Server, error) {
+func startConsole(ctx context.Context, cfg *config.Config, cfgPath string, cs *consoleStore, be console.Backend,
+	setup console.Setup, restart func(string), ml *msglog.Log, log *slog.Logger, errc chan<- error) (*http.Server, error) {
 	var nets []*net.IPNet
 	for _, n := range cfg.Console.AllowedNetworks {
 		_, ipn, _ := net.ParseCIDR(n)
 		nets = append(nets, ipn)
 	}
 	tls := cfg.Console.TLSCertFile != ""
-	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: bridge.ConsoleBackend{B: br}, MsgLog: ml,
+	con, err := console.New(console.Options{Store: cs.store, Sealer: cs.seal, Backend: be, MsgLog: ml, Setup: setup, Restart: restart,
 		Log: log, Node: cfg.NodeID, ConfigPath: cfgPath, StartAccounts: cs.start, SecureCookies: tls,
 		IdleTimeout: cfg.Console.IdleTimeout.Duration, MaxAge: cfg.Console.MaxSession.Duration, AllowedNets: nets,
 		Env: consoleEnv(cfg), SecretWriter: cs.writer, VaultName: cs.vault})
