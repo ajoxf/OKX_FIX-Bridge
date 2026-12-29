@@ -1,0 +1,236 @@
+package bridge
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/okxfake"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
+)
+
+// The live-test kit as shipped (deploy/livetest/bridge.json: caps, symbols,
+// sessions), with FXCubic connected the way it will be: its ONEZERO
+// provider on the FXCUBIC_Q / FXCUBIC_T sessions, FIX 4.4, password only,
+// 115 override on. Only the secret store, ports and directories differ.
+// Data must flow OKX -> Nexus -> FXCubic and back for every order type.
+func TestLiveKitFXCubicEndToEnd(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/livetest/bridge.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Secrets = config.SecretsConfig{Provider: "env"}
+	cfg.FIX.DataDictionary = "../../spec/ONEZERO44.xml"
+	cfg.FIX.StoreDir, cfg.FIX.LogDir = t.TempDir(), t.TempDir()
+	cfg.Admin.Listen = "127.0.0.1:0"
+	var fq, ft config.FIXSession
+	for i := range cfg.FIX.Sessions {
+		cfg.FIX.Sessions[i].Port = freePort(t)
+		switch cfg.FIX.Sessions[i].TargetCompID {
+		case "FXCUBIC_Q":
+			fq = cfg.FIX.Sessions[i]
+		case "FXCUBIC_T":
+			ft = cfg.FIX.Sessions[i]
+		}
+	}
+	if fq.Dialect != config.DialectOneZero || ft.Dialect != config.DialectOneZero {
+		t.Fatalf("the kit's FXCubic sessions must be in the oneZero format: %q %q", fq.Dialect, ft.Dialect)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	sec := secrets.EnvStore{Lookup: func(k string) (string, bool) {
+		v, ok := map[string]string{
+			secrets.EnvName("fix/okx_live_q"):                "q",
+			secrets.EnvName("fix/okx_live_t"):                "t",
+			secrets.EnvName("fix/fxcubic_q"):                 "fq-pw",
+			secrets.EnvName("fix/fxcubic_t"):                 "ft-pw",
+			secrets.EnvName("okx/live-test") + "_API_KEY":    okxfake.FakeAPIKey,
+			secrets.EnvName("okx/live-test") + "_SECRET_KEY": okxfake.FakeSecret,
+			secrets.EnvName("okx/live-test") + "_PASSPHRASE": okxfake.FakePassphrase,
+		}[k]
+		return v, ok
+	}}
+
+	fake, ep := newFake(t)
+	// A USDT-only sub-account, as the guide asks.
+	fake.SetCash(okxfake.FakeAPIKey, "BTC", "0")
+	fake.SetCash(okxfake.FakeAPIKey, "USDT", "300")
+	fake.SetMargin(okxfake.FakeAPIKey, "300", "", "0")
+	fake.SetBook("XAU-USDT-SWAP", []okxfake.Level{{"2600.00", "50"}}, []okxfake.Level{{"2600.10", "40"}})
+
+	br, err := Start(t.Context(), Options{Config: cfg, Secrets: sec, Logger: quiet(), Endpoints: ep, MemoryStore: true, NullLog: true,
+		CAAEvery: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(br.Stop)
+	waitLinks(t, br)
+
+	fxc := func(pw string) *hubsim.Client {
+		c, err := hubsim.Start(quiet(), 30, "../../spec/ONEZERO44.xml", []hubsim.Session{
+			{Name: "quote", SenderCompID: fq.TargetCompID, TargetCompID: fq.SenderCompID, Host: "127.0.0.1", Port: fq.Port, Password: pw},
+			{Name: "trade", SenderCompID: ft.TargetCompID, TargetCompID: ft.SenderCompID, Host: "127.0.0.1", Port: ft.Port, Password: strings.Replace(pw, "fq", "ft", 1)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// 1. Logon: a wrong password is refused, the right one accepted.
+	bad := fxc("wrong")
+	if bad.WaitLogon(2*time.Second, "quote") == nil {
+		t.Fatal("wrong password accepted")
+	}
+	bad.Stop()
+	f := fxc("fq-pw")
+	t.Cleanup(f.Stop)
+	if err := f.WaitLogon(10*time.Second, "quote", "trade"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Prices: BTCUSD and XAUUSD stream from OKX's books, sizes in base
+	// units (XAU contracts of 0.01 oz -> oz); an unknown symbol is refused.
+	if err := f.SubscribeMD("quote", "md1", "1", 5, "BTCUSD", "XAUUSD"); err != nil {
+		t.Fatal(err)
+	}
+	btc := waitQuote(t, f, 5*time.Second, "BTCUSD price", func(q hubsim.Quote) bool { return q.Symbol == "BTCUSD" && len(q.Bids) > 0 })
+	if btc.Bids[0] != (hubsim.Level{Px: "50000.0", Qty: "1.5"}) || btc.Asks[0] != (hubsim.Level{Px: "50000.1", Qty: "0.75"}) {
+		t.Fatalf("BTCUSD: %+v", btc)
+	}
+	xau := waitQuote(t, f, 5*time.Second, "XAUUSD price", func(q hubsim.Quote) bool { return q.Symbol == "XAUUSD" && len(q.Bids) > 0 })
+	if xau.Bids[0] != (hubsim.Level{Px: "2600.00", Qty: "0.5"}) || xau.Asks[0] != (hubsim.Level{Px: "2600.10", Qty: "0.4"}) {
+		t.Fatalf("XAUUSD: %+v", xau)
+	}
+	fake.SetBook("BTC-USDT", []okxfake.Level{{"50001", "1"}}, []okxfake.Level{{"50001.1", "0.5"}})
+	waitQuote(t, f, 3*time.Second, "updated BTCUSD price", func(q hubsim.Quote) bool {
+		return q.Symbol == "BTCUSD" && len(q.Bids) > 0 && q.Bids[0].Px == "50001.0"
+	})
+	if err := f.SubscribeMD("quote", "md2", "1", 1, "EURUSD"); err != nil {
+		t.Fatal(err)
+	}
+	waitQuote(t, f, 3*time.Second, "reject for an unknown symbol", func(q hubsim.Quote) bool { return q.MDReqID == "md2" && q.Rejected })
+
+	const client = "B:12345678" // FXCubic's OnBehalfOfCompID override
+	order := func(o hubsim.Order) []hubsim.Exec {
+		t.Helper()
+		o.OnBehalfOf = client
+		if err := f.SendOrder("trade", o); err != nil {
+			t.Fatal(err)
+		}
+		xs := execsUntilFinal(t, f, o.ClOrdID)
+		x := xs[len(xs)-1]
+		t.Logf("%-10s %s %s %s @%s -> 150=%s 39=%s cum=%s avg=%s 128=%s 58=%q", o.ClOrdID, o.Side, o.Symbol, o.Qty, o.Price,
+			x.ExecType, x.OrdStatus, x.CumQty, x.AvgPx, x.DeliverTo, x.Text)
+		return xs
+	}
+	last := func(xs []hubsim.Exec) hubsim.Exec { return xs[len(xs)-1] }
+	filled := func(xs []hubsim.Exec, qty string) {
+		t.Helper()
+		x := last(xs)
+		if x.OrdStatus != "2" || x.CumQty != qty || x.LeavesQty != "0" || x.AvgPx == "" || x.ExecID == "" || x.DeliverTo != client {
+			t.Fatalf("%s: want a fill of %s for %s, got %+v", x.ClOrdID, qty, client, xs)
+		}
+	}
+	rejected := func(xs []hubsim.Exec, text string) {
+		t.Helper()
+		x := last(xs)
+		if x.OrdStatus != "8" || !strings.Contains(x.Text, text) || x.DeliverTo != client {
+			t.Fatalf("%s: want a reject containing %q, got %+v", x.ClOrdID, text, xs)
+		}
+	}
+
+	// 3. Orders that fill: market buy and sell, IOC and FOK limits.
+	filled(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTCUSD", Side: "1", OrdType: "1", TIF: "3", Qty: "0.0001"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "m-sell", Symbol: "BTCUSD", Side: "2", OrdType: "1", TIF: "3", Qty: "0.0001"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "ioc", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "fok", Symbol: "BTCUSD", Side: "2", OrdType: "2", TIF: "4", Qty: "0.0001", Price: "50001"}), "0.0001")
+
+	// 4. An IOC that cannot fill is canceled with OKX's reason.
+	xs := order(hubsim.Order{ClOrdID: "ioc-miss", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "49900"})
+	if x := last(xs); x.OrdStatus != "4" || x.CumQty != "0" || x.Text == "" {
+		t.Fatalf("unfilled IOC: %+v", xs)
+	}
+
+	// 5. A resting limit: new, status, amend, cancel.
+	if err := f.SendOrder("trade", hubsim.Order{ClOrdID: "rest", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", Qty: "0.0001", Price: "49900", OnBehalfOf: client}); err != nil {
+		t.Fatal(err)
+	}
+	waitExec(t, f, "rest", "0")
+	if err := f.SendStatus("trade", "rest", "BTCUSD", "1"); err != nil {
+		t.Fatal(err)
+	}
+	waitExec(t, f, "rest", "I")
+	if err := f.SendReplace("trade", hubsim.Replace{ClOrdID: "rest2", OrigClOrdID: "rest", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1",
+		Qty: "0.0002", Price: "49910", OnBehalfOf: client}); err != nil {
+		t.Fatal(err)
+	}
+	if x := waitExec(t, f, "rest2", "5"); x.OrderQty != "0.0002" || x.Price != "49910" {
+		t.Fatalf("amend: %+v", x)
+	}
+	if err := f.SendCancel("trade", hubsim.Cancel{ClOrdID: "rest3", OrigClOrdID: "rest2", Symbol: "BTCUSD", Side: "1", Qty: "0.0002", OnBehalfOf: client}); err != nil {
+		t.Fatal(err)
+	}
+	waitExec(t, f, "rest3", "4")
+
+	// 6. The live-test caps and kit settings reject, with the reason.
+	rejected(order(hubsim.Order{ClOrdID: "big", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.002", Price: "50001.1"}), "exceeds")
+	rejected(order(hubsim.Order{ClOrdID: "far", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "45000"}), "collar")
+	rejected(order(hubsim.Order{ClOrdID: "gold", Symbol: "XAUUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.01", Price: "2600.10"}), "trading disabled for XAUUSD")
+	rejected(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "duplicate ClOrdID")
+
+	// 7. A kill switch stops FXCubic's orders at once; prices keep flowing.
+	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTCUSD", On: true, Reason: "test", By: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	rejected(order(hubsim.Order{ClOrdID: "killed", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "kill switch")
+	fake.SetBook("BTC-USDT", []okxfake.Level{{"50002", "1"}}, []okxfake.Level{{"50002.1", "0.5"}})
+	waitQuote(t, f, 3*time.Second, "prices during a kill switch", func(q hubsim.Quote) bool {
+		return q.Symbol == "BTCUSD" && len(q.Bids) > 0 && q.Bids[0].Px == "50002.0"
+	})
+	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTCUSD", On: false, By: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	filled(order(hubsim.Order{ClOrdID: "after-kill", Symbol: "BTCUSD", Side: "2", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50002"}), "0.0001")
+
+	// 8. FXCubic disconnects and reconnects: logon works again and prices
+	// resume after it subscribes again.
+	f.Stop()
+	f2 := fxc("fq-pw")
+	t.Cleanup(f2.Stop)
+	if err := f2.WaitLogon(10*time.Second, "quote", "trade"); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if err := f2.SubscribeMD("quote", "md3", "1", 5, "BTCUSD"); err != nil {
+		t.Fatal(err)
+	}
+	waitQuote(t, f2, 5*time.Second, "prices after reconnect", func(q hubsim.Quote) bool { return q.Symbol == "BTCUSD" && len(q.Bids) > 0 })
+}
+
+// waitExec waits for a report with ExecType et for clOrdID.
+func waitExec(t *testing.T, h *hubsim.Client, clOrdID, et string) hubsim.Exec {
+	t.Helper()
+	deadline := time.After(8 * time.Second)
+	for {
+		select {
+		case x := <-h.Execs:
+			if x.ClOrdID == clOrdID && x.ExecType == et {
+				return x
+			}
+			if x.ClOrdID == clOrdID && x.ExecType == "8" {
+				t.Fatalf("%s rejected: %+v", clOrdID, x)
+			}
+		case <-deadline:
+			t.Fatalf("no ExecType %s for %s", et, clOrdID)
+		}
+	}
+}
