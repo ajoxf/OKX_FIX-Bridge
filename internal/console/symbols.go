@@ -197,7 +197,7 @@ func (c *Console) marketRequest(w http.ResponseWriter, r *http.Request, who *cal
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	known := false
@@ -207,12 +207,12 @@ func (c *Console) marketRequest(w http.ResponseWriter, r *http.Request, who *cal
 		}
 	}
 	if !known {
-		fail(w, 404, "no OKX market "+in.Symbol)
+		fail(w, 404, "OKX market not found: "+in.Symbol)
 		return
 	}
 	l := in.Limits
 	if l.Trading && (!l.MaxOrderQty.IsPositive() || !l.MaxNetPosition.IsPositive() || !l.PriceCollarPct.IsPositive()) {
-		fail(w, 400, "to trade, give a max order, a max net position and a price collar, each above 0")
+		fail(w, 400, "To enable trading, enter a max order, a max net position and a price collar, each greater than 0")
 		return
 	}
 	payload, _ := json.Marshal(in.MarketRequest)
@@ -239,7 +239,7 @@ func (c *Console) applyMarket(ctx context.Context, ch Change, by string) (string
 		return "", err
 	}
 	if old.Version != ch.BaseVersion {
-		return "", errors.New("symbols were changed after this page was opened; open Symbols again")
+		return "", errors.New("Symbols were changed by another user. Reload and try again")
 	}
 	if ov.Markets == nil {
 		ov.Markets = map[string]*config.MarketLimits{}

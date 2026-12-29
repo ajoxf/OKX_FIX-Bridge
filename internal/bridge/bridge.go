@@ -10,6 +10,7 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -225,6 +226,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 			_ = f.Unsubscribe(ids...)
 		}
 	}
+	eng.Watch(tradingMarkets(c)...)
 
 	// Order entry: one pool of logged-in private WS links per OKX account.
 	creds := map[string]okx.Credentials{}
@@ -1234,6 +1236,7 @@ func (b *Bridge) ReloadRisk(by string) error {
 	if !b.Orders.SetRisk(rc) {
 		return errors.New("router busy")
 	}
+	b.MarketData.Watch(tradingMarkets(nc)...)
 	b.log.Warn("AUDIT risk settings reloaded", "by", by, "file", b.cfgPath)
 	if b.journal != nil {
 		if _, err := b.journal.Append("audit.risk", map[string]any{"by": by, "risk": nc.Risk, "routes": nc.Routes,
@@ -1242,6 +1245,20 @@ func (b *Bridge) ReloadRisk(by string) error {
 		}
 	}
 	return nil
+}
+
+// tradingMarkets lists the markets with trading switched on. Their OKX
+// prices are followed even before a counterparty subscribes, so the console
+// shows them and orders always have a fresh mid.
+func tradingMarkets(c *config.Config) []string {
+	var out []string
+	for sym, m := range c.Risk.Markets {
+		if m.Trading {
+			out = append(out, sym)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sameStructure(a, b *config.Config) error {

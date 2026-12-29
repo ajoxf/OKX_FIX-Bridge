@@ -117,7 +117,7 @@ type Overlay struct {
 var (
 	ErrNotFound = errors.New("not found")
 	ErrExists   = errors.New("already exists")
-	ErrConflict = errors.New("changed by someone else; reload and try again")
+	ErrConflict = errors.New("Changed by another user. Reload and try again")
 )
 
 // Store keeps console state. Production uses Postgres (shared by the

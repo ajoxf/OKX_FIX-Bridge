@@ -110,11 +110,11 @@ func (c *Console) passwordRequest(w http.ResponseWriter, r *http.Request, who *c
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	if c.o.SecretWriter == nil {
-		fail(w, 400, "this Nexus cannot save passwords from the console; ask your technical person")
+		fail(w, 400, "Passwords cannot be saved from the console on this server. Please contact technical support")
 		return
 	}
 	cfg, err := c.baseConfig()
@@ -162,7 +162,7 @@ func sessionRefs(cfg *config.Config, sessions []string) (map[string]string, erro
 		out[t] = ref
 	}
 	if len(out) == 0 {
-		return nil, errors.New("choose at least one session")
+		return nil, errors.New("Select at least one session")
 	}
 	return out, nil
 }
@@ -172,7 +172,7 @@ func sessionRefs(cfg *config.Config, sessions []string) (map[string]string, erro
 // they are kept nowhere else in the console.
 func (c *Console) makePasswords(ctx context.Context, refs map[string]string, sessions []string, by string) (map[string]string, error) {
 	if c.o.SecretWriter == nil {
-		return nil, errors.New("this Nexus cannot save passwords from the console")
+		return nil, errors.New("Passwords cannot be saved from the console on this server")
 	}
 	pws := map[string]string{}
 	var saved []string
@@ -186,7 +186,7 @@ func (c *Console) makePasswords(ctx context.Context, refs map[string]string, ses
 				// Those are in the vault: load them, so node and vault agree,
 				// and say so; the caller asks again for the rest.
 				_ = c.o.Backend.ReloadPasswords(by + " (partly saved)")
-				return nil, fmt.Errorf("saving the password for %s: %w; new passwords for %s were saved and are now in use, make them again to see them",
+				return nil, fmt.Errorf("saving the password for %s: %w. New passwords for %s were saved and are in use; generate them again to view them",
 					t, err, strings.Join(saved, ", "))
 			}
 			return nil, fmt.Errorf("saving the password for %s: %w", t, err)
@@ -195,7 +195,7 @@ func (c *Console) makePasswords(ctx context.Context, refs map[string]string, ses
 		saved = append(saved, t)
 	}
 	if err := c.o.Backend.ReloadPasswords(by); err != nil {
-		return nil, fmt.Errorf("saved, but this node could not load the new passwords (%v); restart Nexus", err)
+		return nil, fmt.Errorf("Saved, but this node could not load the new passwords (%v). Restart Nexus", err)
 	}
 	return pws, nil
 }

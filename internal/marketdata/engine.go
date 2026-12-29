@@ -75,6 +75,7 @@ type symState struct {
 	stalePub bool // last thing published was a stale (empty) book
 	lat      latency
 	subs     map[string]Subscription // key: session|MDReqID
+	watched  bool                    // followed with no subscriber (Watch)
 }
 
 // Engine is safe for concurrent use.
@@ -174,7 +175,7 @@ func (e *Engine) Unsubscribe(session, mdReqID string) bool {
 				delete(st.subs, k)
 			}
 		}
-		if len(st.subs) == 0 {
+		if len(st.subs) == 0 && !st.watched {
 			stop = append(stop, st.inst)
 			delete(e.syms, sym)
 			delete(e.byIns, st.inst)
@@ -185,6 +186,51 @@ func (e *Engine) Unsubscribe(session, mdReqID string) bool {
 		e.OnUnsubscribe(stop...)
 	}
 	return found
+}
+
+// Watch keeps these symbols' OKX prices flowing with no FIX subscriber, so
+// the console shows prices and OKX delays before any counterparty connects
+// (and orders have a fresh mid for the price collar). It replaces the
+// previous list; unknown symbols are ignored.
+func (e *Engine) Watch(symbols ...string) {
+	want := map[string]string{}
+	for _, s := range symbols {
+		if ent, ok := e.inst.ByHub(s); ok && ent.Config.MarketData {
+			want[s] = ent.Config.InstID
+		}
+	}
+	e.mu.Lock()
+	var start, stop []string
+	for sym, inst := range want {
+		st, ok := e.syms[sym]
+		if !ok {
+			st = &symState{inst: inst, subs: map[string]Subscription{}}
+			e.syms[sym] = st
+			e.byIns[inst] = st
+			start = append(start, inst)
+		}
+		st.watched = true
+	}
+	for sym, st := range e.syms {
+		if _, keep := want[sym]; keep || !st.watched {
+			continue
+		}
+		st.watched = false
+		if len(st.subs) == 0 {
+			stop = append(stop, st.inst)
+			delete(e.syms, sym)
+			delete(e.byIns, st.inst)
+		}
+	}
+	e.mu.Unlock()
+	sort.Strings(start)
+	sort.Strings(stop)
+	if len(start) > 0 && e.OnSubscribe != nil {
+		e.OnSubscribe(start...)
+	}
+	if len(stop) > 0 && e.OnUnsubscribe != nil {
+		e.OnUnsubscribe(stop...)
+	}
 }
 
 // DropSession removes every subscription of a FIX session (on logout).
@@ -239,6 +285,7 @@ func (e *Engine) OnBook(feed string, b okx.Book) {
 		}
 		st.lat.feed(now.Add(off).Sub(b.Ts))
 	}
+	st.lat.in.add(now)
 }
 
 // Run publishes snapshots on the throttle tick until ctx ends.
@@ -377,16 +424,18 @@ type Quote struct {
 	AskSz       string    `json:"ask_sz,omitempty"`
 	State       string    `json:"state"` // live, stale, waiting (no book yet)
 	Subscribers int       `json:"subscribers"`
+	Watched     bool      `json:"watched"`
 	LastUpdate  time.Time `json:"last_update"`
 	LastSent    time.Time `json:"last_sent"`
 	// OKX → Nexus: OKX's book time to Nexus receiving it (network), last
 	// and average, in ms. Nexus → FIX: received to sent to the
 	// counterparty (includes the throttle wait).
-	OKXToNexusMs    float64 `json:"okx_to_nexus_ms"`
-	OKXToNexusAvgMs float64 `json:"okx_to_nexus_avg_ms"`
-	NexusToFIXMs    float64 `json:"nexus_to_fix_ms"`
-	NexusToFIXAvgMs float64 `json:"nexus_to_fix_avg_ms"`
-	UpdatesPerSec   float64 `json:"updates_per_sec"`
+	OKXToNexusMs     float64 `json:"okx_to_nexus_ms"`
+	OKXToNexusAvgMs  float64 `json:"okx_to_nexus_avg_ms"`
+	NexusToFIXMs     float64 `json:"nexus_to_fix_ms"`
+	NexusToFIXAvgMs  float64 `json:"nexus_to_fix_avg_ms"`
+	UpdatesPerSec    float64 `json:"updates_per_sec"`     // sent to FIX
+	OKXUpdatesPerSec float64 `json:"okx_updates_per_sec"` // received from OKX
 }
 
 // Quotes returns the top of book of every symbol with a subscriber.
@@ -398,7 +447,8 @@ func (e *Engine) Quotes() []Quote {
 	for sym, st := range e.syms {
 		q := Quote{Symbol: sym, InstID: st.inst, Subscribers: len(st.subs), LastUpdate: st.lastRecv.UTC(), LastSent: st.lat.lastSent.UTC(),
 			OKXToNexusMs: msOf(st.lat.feedLast), OKXToNexusAvgMs: msOf(st.lat.feedAvg), NexusToFIXMs: msOf(st.lat.sendLast),
-			NexusToFIXAvgMs: msOf(st.lat.sendAvg), UpdatesPerSec: st.lat.rate(now)}
+			NexusToFIXAvgMs: msOf(st.lat.sendAvg), UpdatesPerSec: st.lat.out.rate(now), OKXUpdatesPerSec: st.lat.in.rate(now),
+			Watched: st.watched}
 		switch {
 		case !st.have:
 			q.State = "waiting"
@@ -420,14 +470,12 @@ func (e *Engine) Quotes() []Quote {
 }
 
 // latency keeps a symbol's last and average delays (exponential average
-// over about the last 20 updates) and its send rate.
+// over about the last 20 updates) and its update rates.
 type latency struct {
 	feedLast, feedAvg time.Duration
 	sendLast, sendAvg time.Duration
 	lastSent          time.Time
-	winStart          time.Time
-	winCount          int
-	perSec            float64
+	in, out           counter // books from OKX, snapshots sent to FIX
 }
 
 const avgWeight = 0.1
@@ -448,28 +496,41 @@ func (l *latency) feed(d time.Duration) {
 
 func (l *latency) sent(now time.Time, d time.Duration) {
 	l.sendLast, l.sendAvg, l.lastSent = d, ewma(l.sendAvg, d), now
-	if l.winStart.IsZero() {
-		l.winStart = now
+	l.out.add(now)
+}
+
+// counter measures events per second over 10 s windows.
+type counter struct {
+	last     time.Time
+	winStart time.Time
+	winCount int
+	perSec   float64
+}
+
+func (c *counter) add(now time.Time) {
+	c.last = now
+	if c.winStart.IsZero() {
+		c.winStart = now
 	}
-	l.winCount++
-	if el := now.Sub(l.winStart); el >= 10*time.Second {
-		l.perSec = float64(l.winCount) / el.Seconds()
-		l.winStart, l.winCount = now, 0
+	c.winCount++
+	if el := now.Sub(c.winStart); el >= 10*time.Second {
+		c.perSec = float64(c.winCount) / el.Seconds()
+		c.winStart, c.winCount = now, 0
 	}
 }
 
-// rate is updates sent per second over the last full 10 s window; 0 once
-// nothing has been sent for 10 s.
-func (l *latency) rate(now time.Time) float64 {
-	if l.lastSent.IsZero() || now.Sub(l.lastSent) > 10*time.Second {
+// rate is events per second over the last full 10 s window; 0 once
+// nothing has happened for 10 s.
+func (c *counter) rate(now time.Time) float64 {
+	if c.last.IsZero() || now.Sub(c.last) > 10*time.Second {
 		return 0
 	}
-	if l.perSec == 0 && l.winCount > 0 {
-		if el := now.Sub(l.winStart).Seconds(); el > 0 {
-			return float64(l.winCount) / el
+	if c.perSec == 0 && c.winCount > 0 {
+		if el := now.Sub(c.winStart).Seconds(); el > 0 {
+			return float64(c.winCount) / el
 		}
 	}
-	return l.perSec
+	return c.perSec
 }
 
 func msOf(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

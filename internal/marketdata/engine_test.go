@@ -261,3 +261,51 @@ func TestQuoteLatency(t *testing.T) {
 		t.Fatalf("rate after 11 s silence: %v", q.UpdatesPerSec)
 	}
 }
+
+func TestWatchFollowsPricesWithoutSubscriber(t *testing.T) {
+	e, sk, now := newTestEngine(t)
+	var started, stopped []string
+	e.OnSubscribe = func(ids ...string) { started = append(started, ids...) }
+	e.OnUnsubscribe = func(ids ...string) { stopped = append(stopped, ids...) }
+
+	e.Watch("BTCUSD", "XRPUSD", "NOPE") // XRPUSD has market data off; NOPE unknown
+	if len(started) != 1 || started[0] != "BTC-USDT" {
+		t.Fatalf("watch started %v", started)
+	}
+	e.OnBook("A", book("BTC-USDT", now.UnixMilli(), 1, "100", "1", "101", "1"))
+	*now = now.Add(150 * time.Millisecond)
+	e.flush()
+	if len(sk.all()) != 0 {
+		t.Fatal("published with no subscriber")
+	}
+	q := e.Quotes()
+	if len(q) != 1 || !q[0].Watched || q[0].State != "live" || q[0].Bid != "100" || q[0].OKXUpdatesPerSec == 0 {
+		t.Fatalf("watched quote: %+v", q)
+	}
+	if _, ok := e.Mid("BTCUSD"); !ok {
+		t.Fatal("no mid for a watched symbol")
+	}
+
+	// A FIX subscriber comes and goes: the feed stays while watched.
+	_ = e.Subscribe(Subscription{Session: "s", MDReqID: "1", HubSymbol: "BTCUSD"})
+	e.DropSession("s")
+	if len(stopped) != 0 || len(e.Quotes()) != 1 {
+		t.Fatalf("watched feed stopped: %v", stopped)
+	}
+
+	// Taken off the list: stops, unless a subscriber still has it.
+	_ = e.Subscribe(Subscription{Session: "s", MDReqID: "2", HubSymbol: "BTCUSD"})
+	e.Watch()
+	if len(stopped) != 0 {
+		t.Fatal("feed stopped while subscribed")
+	}
+	e.DropSession("s")
+	if len(stopped) != 1 || stopped[0] != "BTC-USDT" || len(e.Quotes()) != 0 {
+		t.Fatalf("not stopped after unwatch: %v", stopped)
+	}
+	e.Watch("BTCUSD")
+	e.Watch()
+	if len(stopped) != 2 {
+		t.Fatalf("unwatched with no subscriber not stopped: %v", stopped)
+	}
+}

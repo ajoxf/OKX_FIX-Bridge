@@ -113,11 +113,11 @@ func (c *Console) updateGet(w http.ResponseWriter, _ *http.Request, _ *caller) {
 
 func (c *Console) updateCheck(w http.ResponseWriter, r *http.Request, who *caller) {
 	if c.updateDir() == "" {
-		fail(w, 400, "updates from the console are not set up on this server")
+		fail(w, 400, "Updates from the console are not set up on this server")
 		return
 	}
 	if err := writeFileAtomic(filepath.Join(c.updateDir(), "check-request"), []byte(time.Now().UTC().Format(time.RFC3339))); err != nil {
-		fail(w, 500, "could not ask the updater: "+err.Error())
+		fail(w, 500, "The update service could not be reached: "+err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "checking"})
@@ -140,35 +140,35 @@ func (c *Console) updateStart(w http.ResponseWriter, r *http.Request, who *calle
 		return
 	}
 	if strings.TrimSpace(in.Reason) == "" {
-		fail(w, 400, "give a reason")
+		fail(w, 400, "Enter a reason for the change")
 		return
 	}
 	st := c.updateState()
 	switch {
 	case c.updateDir() == "":
-		fail(w, 400, "updates from the console are not set up on this server")
+		fail(w, 400, "Updates from the console are not set up on this server")
 		return
 	case st["installed"] != true:
-		fail(w, 409, "the updater is not installed on the server (one time: sudo bash deploy/livetest/install-updater.sh)")
+		fail(w, 409, "The update service is not installed on the server. Please contact technical support (setup: deploy/livetest/install-updater.sh)")
 		return
 	case st["pending"] == true:
-		fail(w, 409, "an update is already starting")
+		fail(w, 409, "An update is already starting")
 		return
 	}
 	if s, ok := st["status"].(updateStatus); ok && s.State == "running" {
-		fail(w, 409, "an update is running")
+		fail(w, 409, "An update is already in progress")
 		return
 	}
 	if n := c.o.Backend.OpenOrders(); n > 0 {
 		c.audit(r, who, "", "", "node.update", c.o.Node, "denied", map[string]any{"reason": in.Reason, "open_orders": n})
-		fail(w, 409, fmt.Sprintf("%d orders are working at OKX: cancel them first (Monitor > Cancel all orders), then update", n))
+		fail(w, 409, fmt.Sprintf("%d orders are working at OKX. Cancel them first (Monitor > Cancel all orders), then install the update", n))
 		return
 	}
 	req := updateRequest{ID: newUpdateID(), By: who.user.Username, Reason: in.Reason, At: time.Now().UTC().Format(time.RFC3339)}
 	b, _ := json.Marshal(req)
 	if err := writeFileAtomic(filepath.Join(c.updateDir(), "update-request"), b); err != nil {
 		c.audit(r, who, "", "", "node.update", c.o.Node, "failed", map[string]any{"reason": in.Reason, "error": err.Error()})
-		fail(w, 500, "could not ask the updater: "+err.Error())
+		fail(w, 500, "The update service could not be reached: "+err.Error())
 		return
 	}
 	var from any

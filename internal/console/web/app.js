@@ -41,7 +41,7 @@ async function api(method, path, body) {
   if (r.status === 401 && path !== "/api/login" && path !== "/api/me") {
     stopTimers();
     S.me = null;
-    loginView("Your session ended. Log in again.");
+    loginView("Your session has ended. Please sign in again.");
     throw new Error("logged out");
   }
   if (!r.ok) throw new Error((data && data.error) || r.statusText);
@@ -51,6 +51,9 @@ async function api(method, path, body) {
 function toast(msg, bad) {
   let box = $("#toasts");
   if (!box) { box = el("div", { id: "toasts", class: "toasts", "aria-live": "polite" }); document.body.append(box); }
+  msg = String(msg || "");
+  if (msg) msg = msg.charAt(0).toUpperCase() + msg.slice(1);
+  if (msg && !/[.!?…)]$/.test(msg)) msg += ".";
   const t = el("div", { class: "toast" + (bad ? " bad" : ""), text: msg });
   box.append(t);
   setTimeout(() => t.remove(), bad ? 7000 : 3500);
@@ -238,13 +241,13 @@ async function totpView() {
   const err = el("p", { class: "banner bad", hidden: true });
   const form = el("form", null,
     el("h2", { text: "Set up your authenticator" }),
-    el("p", { class: "sub", text: "Step 2 of 2. Every login needs a code from an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…)." }),
+    el("p", { class: "sub", text: "Step 2 of 2. Every sign-in needs a code from an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…)." }),
     el("ol", { class: "steps" },
       el("li", null, "In the app, choose ", el("b", { text: "Add account" }), " → ", el("b", { text: "Enter a setup key" }), "."),
       el("li", { text: "Name the account Nexus and type this key:" })),
     el("p", { class: "key", text: grouped }),
     el("p", null, "On this phone? ", el("a", { href: b.uri, text: "Open in the authenticator app" })),
-    el("ol", { class: "steps", start: "3" }, el("li", { text: "Type the 6-digit code the app shows:" })),
+    el("ol", { class: "steps", start: "3" }, el("li", { text: "Enter the 6-digit code shown in the app:" })),
     err, field("Code", code),
     el("button", { class: "primary", type: "submit", text: "Finish" }));
   form.addEventListener("submit", async (e) => {
@@ -263,12 +266,12 @@ const TABS = [
   { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live state of this node: sessions, OKX links, prices, orders. Refreshes every 2 seconds." },
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
-  { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, by the name FXCubic maps to. Prices for all; trading where switched on." },
+  { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, under the name FXCubic maps to. Prices for all markets; trading where enabled." },
   { id: "orders", label: "Orders", perm: "view", view: ordersView, desc: "Every order FXCubic sent, with its final state and the reason when it did not fill." },
-  { id: "fills", label: "Fills", perm: "view", view: fillsView, desc: "Every fill Nexus got on OKX: maker or taker, and what OKX charged." },
+  { id: "fills", label: "Fills", perm: "view", view: fillsView, desc: "Every fill Nexus received from OKX, with maker or taker and the OKX fee." },
   { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "The FIX details FXCubic (or another platform) types in to connect to Nexus, and the session passwords." },
   // Approvals tab shown only while a change from before is still waiting.
-  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested before changes were applied at once.", hidden: () => !S.pending },
+  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested in an earlier version, waiting for a decision.", hidden: () => !S.pending },
   { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
   { id: "settings", label: "Settings", perm: "view", view: settingsView, desc: "Risk limits, kill switches and console users. Changes apply at once and are recorded." },
 ];
@@ -351,12 +354,12 @@ function setupPanels(nd) {
   return [
     panel("Why Nexus is not trading", el("div", null,
       nd.hint ? el("p", { class: "lead", text: nd.hint }) : null,
-      el("p", { class: "muted", text: "The error, word for word (for the developers):" }),
+      el("p", { class: "muted", text: "Technical details (for support):" }),
       el("pre", { class: "errtext", text: nd.problem })), { wide: true }),
     panel("What to do", el("div", null,
       el("ol", { class: "steps" },
-        el("li", { text: "Fix what is described above. For an OKX key: change it in AWS Secrets Manager (the Exchanges page shows the secret's exact name)." }),
-        el("li", null, "On ", el("b", { text: "Exchanges" }), ", press ", el("b", { text: "Test" }), " until every line is ticked."),
+        el("li", { text: "Resolve the issue described above. For an OKX API key, update it in AWS Secrets Manager (the Exchanges page shows the exact secret name)." }),
+        el("li", null, "On ", el("b", { text: "Exchanges" }), ", press ", el("b", { text: "Test" }), " until every check passes."),
         el("li", null, "Press ", el("b", { text: "Retry now" }), ". Nexus also retries by itself every 5 minutes.")),
       el("p", { class: "muted", text: "Nothing trades and no FIX port is open until Nexus starts properly. Your sign-in and settings are kept." })),
       { wide: true, actions: el("span", { class: "row" }, el("button", { class: "small", text: "Exchanges", onclick: () => showTab("exchanges") }), retry) }),
@@ -385,14 +388,14 @@ function versionRows() {
 
 function updateModal() {
   const u = S.update;
-  const reason = el("input", { placeholder: "why (recorded in the audit log)" });
-  modal("Update Nexus?",
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
+  modal("Install update",
     el("div", null,
-      el("p", { text: "These changes will be installed:" }),
+      el("p", { text: "The following changes will be installed:" }),
       el("ul", { class: "steps" }, (u.available || []).slice(0, 30).map((c) => el("li", null, el("span", { class: "mono muted", text: c.commit.slice(0, 7) + " " }), c.subject))),
-      el("p", { class: "muted", text: "Nexus keeps running while the new version is built (a few minutes), then restarts (about 30 seconds). FXCubic and the price feeds reconnect by themselves. Not possible while orders are working." }),
+      el("p", { class: "muted", text: "Nexus continues to run while the new version is built (a few minutes), then restarts (approximately 30 seconds). FIX sessions and price feeds reconnect automatically. Updates cannot be installed while orders are working." }),
       field("Reason", reason)),
-    (close) => [el("button", { class: "primary", text: "Update now", onclick: async () => {
+    (close) => [el("button", { class: "primary", text: "Install update", onclick: async () => {
       try {
         const r = await api("POST", "/api/update", { reason: reason.value });
         close();
@@ -402,8 +405,8 @@ function updateModal() {
 }
 
 function waitForUpdate(id) {
-  const title = el("h3", { text: "Updating Nexus…" });
-  const msg = el("p", { class: "muted", text: "Asking the server to start the update." });
+  const title = el("h3", { text: "Installing update" });
+  const msg = el("p", { class: "muted", text: "Requesting the update from the server." });
   const log = el("pre", { class: "errtext", text: "" });
   const done = el("div", { class: "actions" });
   const back = el("div", { class: "modal-back" }, el("div", { class: "modal" }, title, el("div", { class: "mbody" }, msg, log), done));
@@ -415,7 +418,7 @@ function waitForUpdate(id) {
       const resp = await fetch("/api/update", { credentials: "same-origin", cache: "no-store" });
       if (!resp.ok) throw new Error("down");
       r = await resp.json();
-    } catch (_) { down = true; msg.textContent = "Nexus is restarting with the new version…"; return; }
+    } catch (_) { down = true; msg.textContent = "Nexus is restarting with the new version."; return; }
     if (down) { clearInterval(t); location.reload(); return; }
     const st = r.status;
     if (st && st.id === id) {
@@ -430,8 +433,8 @@ function waitForUpdate(id) {
       }
     } else if (!r.pending && Date.now() - started > 60000) {
       clearInterval(t);
-      title.textContent = "The server did not start the update";
-      msg.textContent = "The updater on the server did not answer. Ask the technical team to check it (sudo systemctl status nexus-updater.path).";
+      title.textContent = "Update not started";
+      msg.textContent = "The server's update service did not respond. Please contact technical support (service: nexus-updater).";
       done.append(el("button", { text: "Close", onclick: () => back.remove() }));
     }
   }, 2000);
@@ -439,13 +442,13 @@ function waitForUpdate(id) {
 }
 
 function restartModal(retry) {
-  const reason = el("input", { placeholder: "why (recorded in the audit log)", value: retry ? "retry after fixing the start-up problem" : "" });
-  modal(retry ? "Retry starting Nexus?" : "Restart Nexus?",
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)", value: retry ? "Retry after resolving the start-up issue" : "" });
+  modal(retry ? "Retry start-up" : "Restart Nexus",
     el("div", null,
-      el("p", { text: retry ? "Nexus starts again with the current settings and keys. This page reconnects by itself in about a minute."
-        : "Nexus stops cleanly and starts again; FXCubic and the price feeds reconnect by themselves. Not possible while orders are working." }),
+      el("p", { text: retry ? "Nexus will start again with the current settings and keys. This page reconnects automatically within about a minute."
+        : "Nexus will shut down cleanly and start again. FIX sessions and price feeds reconnect automatically. A restart is not possible while orders are working." }),
       field("Reason", reason)),
-    (close) => [el("button", { class: "primary", text: retry ? "Retry now" : "Restart", onclick: async () => {
+    (close) => [el("button", { class: "primary", text: retry ? "Retry" : "Restart", onclick: async () => {
       try {
         await api("POST", "/api/node/restart", { reason: reason.value });
         close();
@@ -456,8 +459,8 @@ function restartModal(retry) {
 
 // After a restart the console is down for a moment: wait, then reload.
 function waitForRestart() {
-  const back = el("div", { class: "modal-back" }, el("div", { class: "modal" }, el("h3", { text: "Restarting…" }),
-    el("div", { class: "mbody" }, el("p", { class: "muted", text: "Waiting for Nexus to come back. This page reloads by itself." }))));
+  const back = el("div", { class: "modal-back" }, el("div", { class: "modal" }, el("h3", { text: "Restarting" }),
+    el("div", { class: "mbody" }, el("p", { class: "muted", text: "Waiting for Nexus to come back online. This page reloads automatically." }))));
   document.body.append(back);
   let down = false;
   const t = setInterval(async () => {
@@ -473,7 +476,7 @@ function waitForRestart() {
 // ---------- monitor ----------
 
 const SIDE = { "1": "Buy", "2": "Sell" };
-const ORDSTATUS = { "0": "New", "1": "Partially filled", "2": "Filled", "4": "Canceled", "5": "Replaced", "6": "Pending cancel", "8": "Rejected", "A": "Pending new", "C": "Expired", "E": "Pending replace" };
+const ORDSTATUS = { "0": "New", "1": "Partially filled", "2": "Filled", "4": "Cancelled", "5": "Replaced", "6": "Pending cancel", "8": "Rejected", "A": "Pending new", "C": "Expired", "E": "Pending replace" };
 
 function monitorView(main) {
   const box = el("div", { class: "grid" });
@@ -503,7 +506,7 @@ function monitorPanels(m, msgs) {
     el("dt", { text: "OKX clock offset" }), el("dd", { text: m.clock.offset_ms + " ms (synced " + ago(m.clock.last_sync) + ")" }),
     ...versionRows()),
     { actions: el("span", { class: "row" },
-      can("ha") && S.update && S.update.installed && (S.update.available || []).length ? el("button", { class: "small primary", text: "Update…", onclick: updateModal }) : null,
+      can("ha") && S.update && S.update.installed && (S.update.available || []).length ? el("button", { class: "small primary", text: "Install update…", onclick: updateModal }) : null,
       can("ha") && S.node && S.node.can_restart ? el("button", { class: "small", text: "Restart…", onclick: () => restartModal(false) }) : null,
       can("ha") && ha.role === "active" ? el("button", { class: "small", text: "Switch over…", onclick: demoteModal }) : null) }));
 
@@ -522,30 +525,32 @@ function monitorPanels(m, msgs) {
     table([{ label: "Account", get: (l) => l[0] }, { label: "Order links up", num: true, get: (l) => l[1][0] + " / " + l[1][1] },
       { label: "", get: (l) => (l[1][0] > 0 ? pill("ok", "ok") : pill("bad", "no link")) }], links))));
 
-  out.push(panel("Prices from OKX", table([
+  out.push(panel("Prices from OKX", el("div", null, table([
     { label: "Symbol", get: (q) => q.symbol },
     (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
     { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
     { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
-    { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale: pulled") : pill("dim", "waiting")) },
+    { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
     { label: "OKX → Nexus", num: true, title: "OKX's book time to Nexus receiving it (network). Last update, then the average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
     { label: "Nexus → FIX", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
-    { label: "Updates / s", num: true, get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
+    { label: "From OKX / s", num: true, title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
+    { label: "To FIX / s", num: true, title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
     { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
-    { label: "Subs", num: true, get: (q) => q.subscribers },
-  ].filter(Boolean), m.quotes || [], { empty: "No symbol is subscribed by a counterparty." }), { wide: true }));
+    { label: "Subscribers", num: true, get: (q) => q.subscribers },
+  ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." }),
+  el("p", { class: "muted", text: "Markets with trading enabled are always streamed from OKX, so prices and OKX latency are visible before any FIX session connects. Other markets appear when a counterparty subscribes." })), { wide: true }));
 
   out.push(panel("Kill switches", killPanel(kills), { actions: killActions() }));
 
   const st = m.orders || {};
   out.push(panel("Orders today (this node)", el("dl", { class: "kv" },
-    ...[["Received", st.Received], ["Sent to OKX", st.Sent], ["Filled", st.Filled], ["Canceled", st.Canceled],
+    ...[["Received", st.Received], ["Sent to OKX", st.Sent], ["Filled", st.Filled], ["Cancelled", st.Canceled],
       ["Rejected", st.Rejected], ["Working now", st.Open], ["Rate-limited", st.RateLimited], ["Unexplained OKX fills", st.Unexplained],
       ["Journal errors", st.JournalErrors]].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: n(v) })]))));
 
   const tm = m.order_timings || [];
   out.push(panel("Order speed (latest " + tm.length + " orders, ms)", el("div", null,
-    tm.length ? el("dl", { class: "kv" }, ...[["FIX → OKX (inside Nexus)", "to_okx_ms"], ["OKX answer", "ack_ms"], ["Order to final report", "total_ms"]]
+    tm.length ? el("dl", { class: "kv" }, ...[["FIX → OKX (inside Nexus)", "to_okx_ms"], ["OKX response", "ack_ms"], ["Order to final report", "total_ms"]]
       .flatMap(([k, f]) => { const v = tm.map((t) => t[f]).filter((x) => x > 0); return [el("dt", { text: k }), el("dd", { text: v.length ? "avg " + fmtMs(v.reduce((a, b) => a + b, 0) / v.length) + " · max " + fmtMs(Math.max(...v)) : "—" })]; })) : null,
     table([
       { label: "Time (UTC)", get: (t) => fmtClock(t.at) },
@@ -554,7 +559,7 @@ function monitorPanels(m, msgs) {
       { label: "Side", get: (t) => t.side },
       { label: "Status", get: (t) => t.status },
       { label: "FIX → OKX", num: true, title: "FIX order received to the order written to OKX: time inside Nexus.", get: (t) => fmtMs(t.to_okx_ms) },
-      { label: "OKX answer", num: true, title: "Order written to OKX to OKX's first answer: network and OKX.", get: (t) => fmtMs(t.ack_ms) },
+      { label: "OKX response", num: true, title: "Order written to OKX to OKX's first response: network and OKX.", get: (t) => fmtMs(t.ack_ms) },
       { label: "Total", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
     ], tm.slice(0, 20), { click: (t) => traceInLog([t.cl_ord_id]), empty: "No orders sent to OKX since this node started." })), { wide: true }));
 
@@ -618,13 +623,13 @@ const msPair = (last, avg) => (last || avg ? fmtMs(last) + " / " + fmtMs(avg) : 
 const killName = (k) => (k.Scope === "global" ? "GLOBAL" : k.Scope + " " + k.Value);
 
 function killPanel(kills) {
-  if (!kills.length) return el("p", { class: "muted", text: "All kill switches are off." });
+  if (!kills.length) return el("p", { class: "muted", text: "No kill switches are active." });
   return table([
     { label: "Scope", get: (k) => pill("bad", killName(k)) },
     { label: "Reason", get: (k) => k.Reason },
     { label: "By", get: (k) => k.By },
     { label: "Since", get: (k) => fmtTime(k.At) },
-    { label: "", get: (k) => canKillOff(k) ? el("button", { class: "small", text: "Turn off", onclick: (e) => { e.stopPropagation(); killOff(k); } }) : null },
+    { label: "", get: (k) => canKillOff(k) ? el("button", { class: "small", text: "Deactivate", onclick: (e) => { e.stopPropagation(); killOff(k); } }) : null },
   ], kills);
 }
 
@@ -637,55 +642,55 @@ function canKillOff(k) {
 function killActions() {
   const b = [];
   if (can("kill")) {
-    b.push(el("button", { class: "small", text: "Kill switch…", onclick: killModal }));
+    b.push(el("button", { class: "small", text: "Activate kill switch…", onclick: killModal }));
     b.push(el("button", { class: "small danger", text: "Cancel all orders…", onclick: cancelAllModal }));
   }
   return b.length ? el("span", { class: "row" }, b) : null;
 }
 
 function killModal() {
-  const scope = el("select", null, ["symbol", "client", "account"].concat(can("kill.global") ? ["global"] : []).map((s) => el("option", { value: s, text: s })));
-  const value = el("input", { placeholder: "e.g. XAUUSD.pp, a client id, or OKX-UAT" });
-  const reason = el("input", { placeholder: "why (recorded in the audit log)" });
+  const scope = el("select", null, ["symbol", "client", "account"].concat(can("kill.global") ? ["global"] : []).map((s) => el("option", { value: s, text: s.charAt(0).toUpperCase() + s.slice(1) })));
+  const value = el("input", { placeholder: "e.g. BTC-USDT, a client ID or an account name" });
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
   scope.addEventListener("change", () => { value.disabled = scope.value === "global"; });
-  modal("Turn a kill switch on",
+  modal("Activate kill switch",
     el("div", null,
-      el("p", { class: "muted", text: "Blocks new orders in this scope and cancels its working orders at OKX." }),
-      field("Scope", scope), field("Symbol / client / account", value), field("Reason", reason)),
-    (close) => [el("button", { class: "danger", text: "Turn on", onclick: async () => {
+      el("p", { class: "muted", text: "New orders in the selected scope are rejected and its working orders are cancelled at OKX." }),
+      field("Scope", scope), field("Symbol, client or account", value), field("Reason", reason)),
+    (close) => [el("button", { class: "danger", text: "Activate", onclick: async () => {
       try {
         const r = await api("POST", "/api/kill", { scope: scope.value, value: value.value.trim(), on: true, reason: reason.value });
-        close(); toast("Kill switch on; " + r.cancels_sent + " cancels sent." + (r.warning ? " " + r.warning : ""), !!r.warning);
+        close(); toast("Kill switch activated. " + r.cancels_sent + " cancel request(s) sent." + (r.warning ? " " + r.warning : ""), !!r.warning);
       } catch (x) { toast(x.message, true); }
     } })]);
 }
 
 async function killOff(k) {
-  modal("Turn off kill switch " + killName(k) + "?", el("p", { text: "New orders in this scope will be accepted again." }),
-    (close) => [el("button", { class: "primary", text: "Turn off", onclick: async () => {
-      try { await api("POST", "/api/kill", { scope: k.Scope, value: k.Value, on: false, reason: "" }); close(); toast("Kill switch off."); }
+  modal("Deactivate kill switch: " + killName(k), el("p", { text: "New orders in this scope will be accepted again." }),
+    (close) => [el("button", { class: "primary", text: "Deactivate", onclick: async () => {
+      try { await api("POST", "/api/kill", { scope: k.Scope, value: k.Value, on: false, reason: "" }); close(); toast("Kill switch deactivated."); }
       catch (x) { toast(x.message, true); }
     } })]);
 }
 
 function cancelAllModal() {
-  const reason = el("input", { placeholder: "why (recorded in the audit log)" });
-  modal("Cancel every working order at OKX?",
-    el("div", null, el("p", { text: "Cancels all working orders on every account. New orders are still accepted; use a kill switch to stop them." }), field("Reason", reason)),
-    (close) => [el("button", { class: "danger", text: "Cancel all", onclick: async () => {
-      try { const r = await api("POST", "/api/cancel-all", { reason: reason.value }); close(); toast(r.cancels_sent + " cancels sent."); }
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
+  modal("Cancel all working orders",
+    el("div", null, el("p", { text: "All working orders on every OKX account will be cancelled. New orders will still be accepted; activate a kill switch to block them." }), field("Reason", reason)),
+    (close) => [el("button", { class: "danger", text: "Cancel all orders", onclick: async () => {
+      try { const r = await api("POST", "/api/cancel-all", { reason: reason.value }); close(); toast(r.cancels_sent + " cancel request(s) sent."); }
       catch (x) { toast(x.message, true); }
     } })]);
 }
 
 function demoteModal() {
   const force = el("input", { type: "checkbox" });
-  modal("Switch trading to the standby node?",
+  modal("Switch over to standby node",
     el("div", null,
-      el("p", { text: "This node steps down; the standby takes over within seconds and FXCubic / oneZero reconnect to it." }),
-      el("label", { class: "inline" }, force, " Switch even with working orders (OKX's Cancel All After cancels them if the standby cannot)")),
+      el("p", { text: "This node will step down and the standby node will take over within seconds. FIX counterparties reconnect to it automatically." }),
+      el("label", { class: "inline" }, force, " Switch over even with working orders (OKX Cancel All After cancels them if the standby cannot)")),
     (close) => [el("button", { class: "danger", text: "Switch over", onclick: async () => {
-      try { await api("POST", "/api/ha/demote", { force: force.checked }); close(); toast("This node is stepping down."); }
+      try { await api("POST", "/api/ha/demote", { force: force.checked }); close(); toast("Switch-over started. This node is stepping down."); }
       catch (x) { toast(x.message, true); }
     } })]);
 }
@@ -695,7 +700,7 @@ function demoteModal() {
 const FIXTYPE = { A: "Logon", 5: "Logout", 3: "Reject", j: "Business reject", 2: "Resend request", 4: "Sequence reset",
   D: "New order", F: "Cancel request", G: "Replace request", H: "Status request", 8: "Execution report", 9: "Cancel reject",
   V: "Market data request", Y: "Market data reject" };
-const EXECTYPE = { 0: "NEW", 4: "CANCELED", 5: "REPLACED", 6: "PENDING CANCEL", 8: "REJECTED", C: "EXPIRED", E: "PENDING REPLACE", F: "FILL", I: "STATUS", A: "PENDING NEW" };
+const EXECTYPE = { 0: "NEW", 4: "CANCELLED", 5: "REPLACED", 6: "PENDING CANCEL", 8: "REJECTED", C: "EXPIRED", E: "PENDING REPLACE", F: "FILL", I: "STATUS", A: "PENDING NEW" };
 const ORDTYPE = { 1: "market", 2: "limit" };
 const TIF = { 0: "day", 1: "GTC", 3: "IOC", 4: "FOK" };
 
@@ -771,7 +776,7 @@ function messagesView(main) {
   };
   const trace = async () => {
     const terms = q.value.split(",").map((s) => s.trim()).filter(Boolean);
-    if (!terms.length) { toast("Type a ClOrdID first.", true); return; }
+    if (!terms.length) { toast("Enter a ClOrdID to trace.", true); return; }
     q.value = (await relatedIDs(terms)).join(", ");
     await reload();
   };
@@ -895,17 +900,17 @@ async function riskView(main) {
     return el("tr", null, el("td", { text: a }), el("td", null, i));
   });
 
-  const reason = el("input", { class: "grow", placeholder: "Reason for the change (required; recorded)" });
+  const reason = el("input", { class: "grow", placeholder: "Reason (recorded in the audit log)" });
   const submit = async () => {
     const changes = diffRisk(cur, L);
-    if (!changes.length) { toast("Nothing changed.", true); return; }
-    if (!reason.value.trim()) { toast("Type a reason first.", true); reason.focus(); return; }
-    modal("Save " + changes.length + " limit change" + (changes.length > 1 ? "s" : "") + "?",
+    if (!changes.length) { toast("No changes to save.", true); return; }
+    if (!reason.value.trim()) { toast("Enter a reason for the change.", true); reason.focus(); return; }
+    modal("Save " + changes.length + " limit change" + (changes.length > 1 ? "s" : ""),
       el("ul", null, changes.map((c) => el("li", { text: c.what + ": " + (c.old ?? "—") + " → " + (c.new ?? "—") }))),
       (close) => [el("button", { class: "primary", text: "Save and apply", onclick: async () => {
         try {
           await api("POST", "/api/risk/changes", { limits: L, reason: reason.value, base_version: r.version });
-          close(); toast("Saved. The new limits apply now."); showTab("settings");
+          close(); toast("Limits saved and applied."); showTab("settings");
         } catch (x) { close(); toast(x.message, true); }
       } })]);
   };
@@ -965,7 +970,7 @@ async function exchangesView(main) {
       { label: "Exchange", get: (a) => a.exchange },
       { label: "Environment", get: (a) => (a.environment === "live" ? pill("warn", "Live") : pill("info", "Demo")) },
       { label: "API domain", get: (a) => a.domain },
-      { label: "Secret in the vault", get: (a) => el("span", { class: "mono", text: a.vault_name || a.vault_ref }) },
+      { label: "AWS secret", get: (a) => el("span", { class: "mono", text: a.vault_name || a.vault_ref }) },
       { label: "Order links", num: true, get: (a) => a.links_up + " / " + a.order_links },
       { label: "Max orders / 2 s", num: true, get: (a) => a.max_orders_per_2s },
       { label: "Cancel All After", num: true, get: (a) => a.cancel_all_after_s + " s" },
@@ -997,11 +1002,11 @@ function keysHelp(accounts) {
 }
 
 async function testAccount(ref) {
-  const close = modal("Testing " + ref + "…", el("p", { class: "muted", text: "Connecting to OKX with the key in this vault entry." }), () => []);
+  const close = modal("Testing connection: " + ref, el("p", { class: "muted", text: "Connecting to OKX with the API key stored in this secret." }), () => []);
   try {
     const r = await api("POST", "/api/exchanges/test", { vault_ref: ref });
     close();
-    modal((r.ok ? "All checks passed: " : "Checks failed: ") + ref, el("ul", { class: "checks" }, r.checks.map((c) =>
+    modal((r.ok ? "Connection test passed: " : "Connection test failed: ") + ref, el("ul", { class: "checks" }, r.checks.map((c) =>
       el("li", { class: c.ok ? "ok" : "bad" }, el("span", { text: c.name }), el("span", { class: "detail", text: c.detail })))), () => []);
   } catch (x) { close(); toast(x.message, true); }
 }
@@ -1015,14 +1020,14 @@ function accountModal(action, a, version) {
   const caa = el("input", { type: "number", min: "10", max: "120", value: String(a.cancel_all_after_s) });
   const floor = el("input", { value: String(a.free_margin_floor) });
   const enabled = el("input", { type: "checkbox", checked: a.enabled, disabled: action === "add" });
-  const reason = el("input", { placeholder: "why (required; recorded)" });
-  modal(action === "add" ? "Add exchange account" : "Edit " + a.name,
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
+  modal(action === "add" ? "Add exchange account" : "Edit exchange account: " + a.name,
     el("div", null,
-      el("p", { class: "muted", text: "Store the OKX key first in AWS Secrets Manager (trade only, withdraw off, bound to the servers' IPs), then name that vault entry here. New accounts start disabled; saved changes take effect after a restart." }),
-      field("Account name", name), field("Vault entry name", vault),
+      el("p", { class: "muted", text: "First store the OKX API key in AWS Secrets Manager (trade permission only, withdrawals disabled, restricted to the server IP addresses), then enter the secret name here. New accounts are created disabled. Saved changes take effect after a restart." }),
+      field("Account name", name), field("AWS secret name", vault),
       el("div", { class: "row" }, field("Order links", links), field("Max orders / 2 s", max), field("Cancel All After (s)", caa)),
       field("Free-margin floor (USD, 0 = none)", floor),
-      action === "edit" ? el("label", { class: "inline" }, enabled, " Enabled (needs a passing connection test)") : null,
+      action === "edit" ? el("label", { class: "inline" }, enabled, " Enabled (requires a successful connection test)") : null,
       field("Reason", reason)),
     (close) => [
       el("button", { text: "Test connection", onclick: () => testAccount(vault.value.trim()) }),
@@ -1031,15 +1036,15 @@ function accountModal(action, a, version) {
           await api("POST", "/api/exchanges/changes", { action, reason: reason.value, base_version: version, account: {
             name: name.value.trim(), vault_ref: vault.value.trim(), order_links: parseInt(links.value, 10), max_orders_per_2s: parseInt(max.value, 10),
             cancel_all_after_s: parseInt(caa.value, 10), enabled: enabled.checked, free_margin_floor: floor.value.trim() || "0" } });
-          close(); toast("Saved. It takes effect when Nexus restarts (Restart on Monitor)."); showTab("exchanges");
+          close(); toast("Saved. Changes take effect after a restart (Monitor > Restart)."); showTab("exchanges");
         } catch (x) { toast(x.message, true); }
       } })]);
 }
 
 function accountSwitch(a, off) {
-  const reason = el("input", { placeholder: "why (recorded)" });
-  modal((off ? "Disable " : "Enable ") + a.name + "?",
-    el("div", null, el("p", { text: off ? "Blocks new orders on this OKX account and cancels its working orders. Takes effect now." : "Orders on this account are accepted again." }),
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
+  modal((off ? "Disable exchange account: " : "Enable exchange account: ") + a.name,
+    el("div", null, el("p", { text: off ? "New orders on this OKX account will be rejected and its working orders cancelled, effective immediately." : "Orders on this account will be accepted again." }),
       off ? field("Reason", reason) : null),
     (close) => [el("button", { class: off ? "danger" : "primary", text: off ? "Disable" : "Enable", onclick: async () => {
       try { await api("POST", "/api/kill", { scope: "account", value: a.name, on: off, reason: reason.value }); close(); toast(a.name + (off ? " disabled." : " enabled.")); showTab("exchanges"); }
@@ -1100,7 +1105,7 @@ async function symbolsView(main) {
       el("div", { class: "row spread" },
         el("p", { class: "muted", text: rows.length.toLocaleString() + " of " + all.length.toLocaleString() + " markets" + (rows.length ? " (showing " + (from + 1).toLocaleString() + "–" + (from + shown.length).toLocaleString() + ")" : "") }), nav(true)),
       table([
-        { label: "Symbol for FXCubic", get: (x) => el("b", { class: "mono", text: x.symbol }) },
+        { label: "FIX symbol", get: (x) => el("b", { class: "mono", text: x.symbol }) },
         { label: "Type", get: (x) => ({ SPOT: "Spot", SWAP: "Perp", FUTURES: "Future" }[typeOf(x)] || "—") },
         { label: "Quote", get: (x) => quoteOf(x) },
         { label: "Quantity in", get: (x) => unit(x) + (x.okx && x.okx.ct_val ? " (1 contract = " + x.okx.ct_val + ")" : "") },
@@ -1126,7 +1131,7 @@ async function symbolsView(main) {
       el("div", { class: "row" }, q, el("label", { class: "inline" }, only, " Trading on only"), el("label", { class: "inline" }, liveOnly, " Live at OKX only"), size,
         el("button", { class: "small", text: "Download CSV", onclick: () => { window.location.href = "/api/symbols.csv"; } })),
       body), { wide: true }),
-    panel("Good to know", el("ul", { class: "steps" },
+    panel("Notes", el("ul", { class: "steps" },
       el("li", { text: "Quantities are in coins or ounces, never OKX contracts. FXCubic sets contract size 1." }),
       el("li", { text: "Dated futures carry their expiry date in the name (BTC-USDT-250627): FXCubic remaps when one expires. Perpetual swaps never change name." }),
       el("li", { text: "Trading on, off and the limits apply at once. The list of markets is refreshed from OKX every hour." }),
@@ -1141,20 +1146,20 @@ function tradingModal(x, r) {
   const pos = el("input", { class: "num", value: l.trading ? l.max_net_position : "", placeholder: unit });
   const collar = el("input", { class: "num", value: l.trading && l.price_collar_pct !== "0" ? l.price_collar_pct : "0.5" });
   const value = el("input", { class: "num", value: l.trading && l.max_order_notional !== "0" ? l.max_order_notional : "", placeholder: "optional" });
-  const reason = el("input", { placeholder: "why (required; recorded)" });
-  modal((l.trading ? "Trading on " : "Turn trading on for ") + x.symbol,
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
+  modal((l.trading ? "Trading settings: " : "Enable trading: ") + x.symbol,
     el("div", null,
-      el("label", { class: "inline" }, tr, " Accept FXCubic's orders on " + x.symbol),
+      el("label", { class: "inline" }, tr, " Accept orders on " + x.symbol),
       el("div", { class: "row" }, field("Max order (" + unit + ")", qty), field("Max net position (" + unit + ")", pos)),
       el("div", { class: "row" }, field("Price collar (% from OKX mid)", collar), field("Max order value (" + (x.symbol.split("-")[1] || "quote") + ")", value)),
-      x.okx ? el("p", { class: "muted", text: "OKX's smallest order is " + x.okx.min_base + " " + unit + ", in steps of " + x.okx.step_base + "." }) : null,
+      x.okx ? el("p", { class: "muted", text: "OKX minimum order size: " + x.okx.min_base + " " + unit + ", in increments of " + x.okx.step_base + "." }) : null,
       field("Reason", reason)),
     (close) => [el("button", { class: "primary", text: "Save", onclick: async () => {
       const limits = { trading: tr.checked, max_order_qty: qty.value.trim() || "0", max_net_position: pos.value.trim() || "0",
         price_collar_pct: collar.value.trim() || "0", max_order_notional: value.value.trim() || "0" };
       try {
         const out = await api("POST", "/api/symbols/trading", { symbol: x.symbol, limits, reason: reason.value, base_version: r.version });
-        close(); toast(out.result || "Saved."); showTab("symbols");
+        close(); toast(out.result || "Trading settings saved."); showTab("symbols");
       } catch (e) { toast(e.message, true); }
     } })]);
 }
@@ -1283,14 +1288,14 @@ async function counterpartiesView(main) {
     return s;
   });
   const editable = can("counterparties") && r.can_set_passwords;
-  const reason = el("input", { placeholder: "why (required; recorded)" });
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
   const request = () => {
     const sessions = Object.entries(pick).filter(([, c]) => c.checked).map(([t]) => t);
-    if (!sessions.length) { toast("Tick the sessions that need a new password.", true); return; }
-    if (!reason.value.trim()) { toast("Type a reason first.", true); reason.focus(); return; }
-    modal("Make new passwords for " + sessions.join(", ") + "?",
-      el("p", { text: "The old passwords stop working at the counterparty's next logon. Sessions logged on now stay connected. You will see the new passwords once, on the next screen." }),
-      (close) => [el("button", { class: "primary", text: "Make new passwords", onclick: async () => {
+    if (!sessions.length) { toast("Select the sessions to generate passwords for.", true); return; }
+    if (!reason.value.trim()) { toast("Enter a reason for the change.", true); reason.focus(); return; }
+    modal("Generate passwords: " + sessions.join(", "),
+      el("p", { text: "The current passwords stop working at the counterparty's next logon. Sessions that are logged on remain connected. The new passwords are shown once, on the next screen." }),
+      (close) => [el("button", { class: "primary", text: "Generate passwords", onclick: async () => {
         try {
           const r = await api("POST", "/api/counterparties/passwords", { sessions, reason: reason.value });
           close();
@@ -1301,37 +1306,37 @@ async function counterpartiesView(main) {
   };
   main.append(el("div", { class: "grid" },
     panel("Details to give the counterparty", el("div", null,
-      el("p", { class: "muted", text: "Type these into the counterparty's LP settings (in FXCubic: the ONEZERO provider). Sender and target are from their side." }),
+      el("p", { class: "muted", text: "Enter these in the counterparty's LP settings (in FXCubic: the ONEZERO provider). SenderCompID and TargetCompID are from the counterparty's side." }),
       table([
-        editable ? { label: "New password", get: (s) => pick[s.target_comp_id] } : null,
+        editable ? { label: "Generate", get: (s) => pick[s.target_comp_id] } : null,
         { label: "Session", get: (s) => el("b", { text: ROLE_NAME[s.role] || s.role }) },
-        { label: "Host", get: () => el("span", { class: "muted", text: "this server's public IP" }) },
+        { label: "Host", get: () => el("span", { class: "mono", text: location.hostname }) },
         { label: "Port", num: true, get: (s) => s.port },
-        { label: "Their Sender Comp ID", get: (s) => el("span", { class: "mono", text: s.target_comp_id }) },
-        { label: "Their Target Comp ID", get: (s) => el("span", { class: "mono", text: s.sender_comp_id }) },
+        { label: "Their SenderCompID", get: (s) => el("span", { class: "mono", text: s.target_comp_id }) },
+        { label: "Their TargetCompID", get: (s) => el("span", { class: "mono", text: s.sender_comp_id }) },
         { label: "FIX", get: (s) => s.fix_version },
         { label: "Status", get: status },
       ].filter(Boolean), rows),
       el("p", { class: "muted" }, "Enable SSL: ", el("b", { text: r.ssl ? "Yes" : "No" }),
         r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". Nexus does not encrypt FIX yet, so FXCubic must set Enable SSL to No; the server firewall allows only FXCubic's addresses."),
       el("p", { class: "muted" }, "Logon timeout 10 s. FXCubic maps its instruments 1:1 to the OKX names listed on ", el("a", { href: "#", text: "Symbols", onclick: (e) => { e.preventDefault(); showTab("symbols"); } }), ".")),
-      { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Make new passwords", onclick: request })) : null }),
+      { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Generate passwords", onclick: request })) : null }),
     panel("Passwords", el("div", null,
       el("p", { class: "muted", text: r.can_set_passwords
-        ? "Nexus makes each new password. It is shown once, to the admin who makes it, to read out to the counterparty by phone. Then it is kept only in " + r.vault + ". Recorded in the audit log."
-        : "Passwords cannot be changed from this console; your technical person sets them." }),
-      el("p", { class: "muted", text: "A new password is used from the counterparty's next logon. A session logged on now stays connected." }))),
-    r.pending.length ? panel("Older password requests waiting in Approvals", table([{ label: "#", get: (c) => c.id }, { label: "Sessions", get: (c) => c.target.replace("new password: ", "") }, { label: "By", get: (c) => c.requested_by }],
+        ? "Nexus generates each password. It is shown once, to the administrator who generates it, to be given to the counterparty by phone. It is then stored only in " + r.vault + ". Every change is recorded in the audit log."
+        : "Passwords cannot be changed from this console. Please contact technical support." }),
+      el("p", { class: "muted", text: "A new password applies from the counterparty's next logon. Sessions that are logged on remain connected." }))),
+    r.pending.length ? panel("Pending password requests (Approvals)", table([{ label: "#", get: (c) => c.id }, { label: "Sessions", get: (c) => c.target.replace("new password: ", "") }, { label: "By", get: (c) => c.requested_by }],
       r.pending, { click: () => showTab("changes") })) : null));
 }
 
 function showPasswords(pws) {
   const list = el("table", { class: "pwlist" }, el("tbody", null, Object.entries(pws).sort().map(([t, p]) =>
     el("tr", null, el("td", { class: "mono", text: t }), el("td", null, el("span", { class: "key", text: p.match(/.{1,4}/g).join(" ") }))))));
-  modal("New passwords: shown once", el("div", null,
-    el("p", { class: "banner warn", text: "Read these to the counterparty by phone now. They are not shown again, here or anywhere else. Do not email or screenshot them." }),
+  modal("New passwords (shown once)", el("div", null,
+    el("p", { class: "banner warn", text: "Give these to the counterparty by phone now. They will not be shown again. Do not send them by email or chat, and do not take screenshots." }),
     list,
-    el("p", { class: "muted", text: "Spaces are for reading only; the password has none." })), () => []);
+    el("p", { class: "muted", text: "Spaces are added for readability only and are not part of the password." })), () => []);
 }
 
 // ---------- approvals ----------
@@ -1348,19 +1353,19 @@ async function changesView(main) {
       return el("ul", { class: "diff" }, d.slice(0, 40).map((x) => el("li", null, x.what + ": ", el("span", { class: "old", text: n(x.old) }), " → ", el("span", { class: "new", text: n(x.new) }))));
     }
     if (c.kind === "password") {
-      return el("span", null, "New password for ", el("span", { class: "mono", text: (c.payload.sessions || []).join(", ") }), ", made by Nexus on approval");
+      return el("span", null, "New password for ", el("span", { class: "mono", text: (c.payload.sessions || []).join(", ") }), ", generated by Nexus on approval");
     }
     const a = c.payload.account || {};
     return el("span", { class: "mono", text: c.payload.action + " " + a.name + ": vault " + a.vault_ref + ", " + a.order_links + " links, " + a.max_orders_per_2s + "/2 s, CAA " + a.cancel_all_after_s + " s, floor " + a.free_margin_floor + ", enabled " + a.enabled });
   };
   const decide = (c, ok) => {
-    const note = el("input", { placeholder: "note (optional)" });
+    const note = el("input", { placeholder: "Note (optional)" });
     const self = c.requested_by === S.me.user.username;
-    modal((ok ? "Approve" : "Reject") + " change #" + c.id + "?", el("div", null,
-      details(c), self && ok ? el("p", { class: "banner warn", text: "You requested this change yourself; the approval is recorded as a self-approval." }) : null,
+    modal((ok ? "Approve" : "Reject") + " change #" + c.id, el("div", null,
+      details(c), self && ok ? el("p", { class: "banner warn", text: "You requested this change. The approval will be recorded as a self-approval." }) : null,
       field("Note", note)),
       (close) => [el("button", { class: ok ? "primary" : "danger", text: ok ? "Approve and apply" : "Reject", onclick: async () => {
-        try { const r = await api("POST", "/api/changes/" + c.id + "/" + (ok ? "approve" : "reject"), { note: note.value }); close(); toast(ok ? "Applied: " + r.result : "Rejected."); showTab("changes"); if (r.passwords) showPasswords(r.passwords); }
+        try { const r = await api("POST", "/api/changes/" + c.id + "/" + (ok ? "approve" : "reject"), { note: note.value }); close(); toast(ok ? "Change approved and applied: " + r.result : "Change rejected."); showTab("changes"); if (r.passwords) showPasswords(r.passwords); }
         catch (x) { close(); toast(x.message, true); showTab("changes"); }
       } })]);
   };
@@ -1408,7 +1413,7 @@ function auditView(main) {
     ], rows));
   };
   more.addEventListener("click", () => load().catch((x) => toast(x.message, true)));
-  main.append(panel("Audit log: every login and action, newest first", el("div", null, holder, more), { wide: true }));
+  main.append(panel("Audit log", el("div", null, holder, more), { wide: true }));
   load().catch((x) => toast(x.message, true));
 }
 
@@ -1417,15 +1422,15 @@ function auditView(main) {
 async function usersView(main) {
   let us;
   try { us = await api("GET", "/api/users"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
-  const showTemp = (who, pw) => modal("One-time password for " + who, el("div", null,
+  const showTemp = (who, pw) => modal("Temporary password: " + who, el("div", null,
     el("p", { class: "key", text: pw }),
-    el("p", { class: "muted", text: "Give it to the user through a secure channel. It is shown only now. At first login they choose their own password and set up an authenticator app." })),
+    el("p", { class: "muted", text: "Share this password with the user through a secure channel. It will not be shown again. At first sign-in, the user sets a new password and an authenticator app." })),
     () => []);
   const roleSel = (u) => {
-    const s = el("select", null, ["viewer", "dealer", "risk", "admin"].map((r) => el("option", { value: r, text: r })));
+    const s = el("select", null, ["viewer", "dealer", "risk", "admin"].map((r) => el("option", { value: r, text: r.charAt(0).toUpperCase() + r.slice(1) })));
     s.value = u.role;
     s.addEventListener("change", async () => {
-      try { await api("POST", "/api/users/" + u.id, { role: s.value }); toast(u.username + " is now " + s.value + "."); }
+      try { await api("POST", "/api/users/" + u.id, { role: s.value }); toast("Role of " + u.username + " changed to " + s.value + "."); }
       catch (x) { s.value = u.role; toast(x.message, true); }
     });
     return s;
@@ -1436,25 +1441,25 @@ async function usersView(main) {
     el("button", { class: "small", text: "Reset password", onclick: async () => {
       try { const r = await api("POST", "/api/users/" + u.id + "/reset-password", {}); showTemp(u.username, r.temporary_password); } catch (x) { toast(x.message, true); } } }),
     el("button", { class: "small", text: "Reset authenticator", onclick: async () => {
-      try { await api("POST", "/api/users/" + u.id + "/reset-2fa", {}); toast("They set up a new authenticator at next login."); showTab("settings"); } catch (x) { toast(x.message, true); } } }));
-  const name = el("input", { placeholder: "username, e.g. a.sharma" });
-  const role = el("select", null, ["viewer", "dealer", "risk", "admin"].map((r) => el("option", { value: r, text: r })));
+      try { await api("POST", "/api/users/" + u.id + "/reset-2fa", {}); toast("Authenticator reset. " + u.username + " will set up a new one at the next sign-in."); showTab("settings"); } catch (x) { toast(x.message, true); } } }));
+  const name = el("input", { placeholder: "Username, e.g. a.sharma" });
+  const role = el("select", null, ["viewer", "dealer", "risk", "admin"].map((r) => el("option", { value: r, text: r.charAt(0).toUpperCase() + r.slice(1) })));
   main.append(el("div", { class: "grid" },
     panel("Users", table([
       { label: "User", get: (u) => el("b", { text: u.username }) },
       { label: "Role", get: roleSel },
       { label: "Status", get: (u) => u.disabled ? pill("dim", "disabled") : u.locked_until && new Date(u.locked_until) > new Date() ? pill("bad", "locked") : u.must_change || !u.authenticator_set ? pill("warn", "setup pending") : pill("ok", "active") },
       { label: "Authenticator", get: (u) => (u.authenticator_set ? "set" : "not set") },
-      { label: "Last login", get: (u) => fmtTime(u.last_login) },
+      { label: "Last sign-in", get: (u) => fmtTime(u.last_login) },
       { label: "Created", get: (u) => u.created_by + ", " + fmtTime(u.created_at) },
       { label: "", get: act },
     ], us), { wide: true }),
     panel("Add a user", el("div", null,
       el("div", { class: "row" }, field("Username", name), field("Role", role),
-        el("button", { class: "primary", text: "Add", onclick: async () => {
+        el("button", { class: "primary", text: "Add user", onclick: async () => {
           try { const r = await api("POST", "/api/users", { username: name.value, role: role.value }); showTemp(r.user.username, r.temporary_password); name.value = ""; }
           catch (x) { toast(x.message, true); } } })),
-      el("p", { class: "muted", text: "viewer: sees everything · dealer: + kill switches for a symbol, client or account, cancel all · risk: + global kill switch, audit log · admin: + changes limits, symbols, exchange accounts, FIX passwords, users, switch-over." })))));
+      el("p", { class: "muted", text: "Viewer: read-only access. Dealer: viewer, plus symbol, client and account kill switches and cancel all. Risk: dealer, plus the global kill switch and the audit log. Admin: full access, including limits, symbols, exchange accounts, FIX passwords, users and switch-over." })))));
 }
 
 // ---------- start ----------
