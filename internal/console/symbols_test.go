@@ -2,6 +2,8 @@ package console
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,5 +133,24 @@ func TestApplyMarkets(t *testing.T) {
 	ApplyMarkets(cfg, MarketsOverlay{Markets: map[string]*config.MarketLimits{"NEW-USDT": &l}})
 	if len(cfg.Risk.Markets) != 0 {
 		t.Fatal("applied with okx_markets off")
+	}
+}
+
+func TestSymbolsCSV(t *testing.T) {
+	path := marketsConfig(t)
+	e := newEnvOpts(t, func(o *Options) { o.ConfigPath = path })
+	e.be.cfgPath = path
+	_, vs := e.onboard("vic", RoleViewer)
+	viewer := e.login("vic", vs)
+	req, _ := http.NewRequest("GET", viewer.e.srv.URL+"/api/symbols.csv", nil)
+	resp, err := viewer.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	out := string(b)
+	if resp.StatusCode != 200 || !strings.HasPrefix(out, "symbol,type,quote") || !strings.Contains(out, "XAU-USDT-SWAP,SWAP,USDT,BTC,0.01,0.01,0.01,0.1,live,false") {
+		t.Fatalf("csv %d:\n%s", resp.StatusCode, out)
 	}
 }

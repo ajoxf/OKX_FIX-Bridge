@@ -364,6 +364,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exchanges/test", c.authed(PermExchanges, false, c.exchangeTest))
 	mux.HandleFunc("POST /api/exchanges/changes", c.authed(PermExchanges, false, c.exchangeRequest))
 	mux.HandleFunc("GET /api/symbols", c.authed(PermView, false, c.symbols))
+	mux.HandleFunc("GET /api/symbols.csv", c.authed(PermView, false, c.symbolsCSV))
 	mux.HandleFunc("POST /api/symbols/trading", c.authed(PermApprove, false, c.marketRequest))
 	mux.HandleFunc("GET /api/fills", c.authed(PermView, false, c.fills))
 	mux.HandleFunc("GET /api/fills.csv", c.authed(PermView, false, c.fillsCSV))

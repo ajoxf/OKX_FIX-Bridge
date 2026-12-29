@@ -266,7 +266,7 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	want := map[string]string{"m-buy": "filled", "ioc-miss": "cancelled", "big": "rejected", "gold": "rejected", "rest3": "", "rest2": "cancelled", "rest": "replaced"}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		h, err := (ConsoleBackend{B: br}).OrderHistory(t.Context(), console.OrderQuery{From: started.Add(-time.Hour), To: time.Now().Add(time.Hour)})
+		h, err := (ConsoleBackend{B: br}).OrderHistory(t.Context(), console.OrderQuery{From: started.Add(-48 * time.Hour), To: time.Now().Add(time.Hour)})
 		got := map[string]orders.OrderRow{}
 		dups := 0
 		for _, o := range h.Rows {

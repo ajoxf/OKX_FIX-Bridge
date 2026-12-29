@@ -257,3 +257,10 @@ tr.click:hover td { background: var(--hover); }
 
 .filters { margin: 0 0 16px; }
 .nowrap { white-space: nowrap; }
+.row.spread { justify-content: space-between; align-items: center; }
+.row.end { justify-content: flex-end; margin-top: .5rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; margin: 0 0 .75rem; }
+.chip { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 999px; padding: 2px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.chip:hover { border-color: var(--accent); }
+.chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip.on .muted { color: rgba(255,255,255,.8); }
