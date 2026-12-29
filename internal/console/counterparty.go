@@ -41,8 +41,8 @@ type LinkLive struct {
 	LogonRejects int  `json:"logon_rejects"`
 }
 
-// PasswordRequest is the payload of a "password" change: which sessions get
-// a new password. Nexus makes the passwords when the change is approved.
+// PasswordRequest is the payload of a "password" change (from before
+// passwords were made at once): which sessions get a new password.
 type PasswordRequest struct {
 	Sessions []string `json:"sessions"` // TargetCompIDs
 }
@@ -132,15 +132,19 @@ func (c *Console) passwordRequest(w http.ResponseWriter, r *http.Request, who *c
 		names = append(names, t)
 	}
 	sort.Strings(names)
-	payload, _ := json.Marshal(PasswordRequest{Sessions: names})
-	ch, err := c.o.Store.CreateChange(r.Context(), Change{Kind: "password", Target: "new password: " + strings.Join(names, ", "), Payload: payload,
-		Status: ChangePending, RequestedBy: who.user.Username, RequestedAt: c.o.Now().UTC(), Reason: in.Reason})
+	// Applied at once (agreed with the business): Nexus makes the
+	// passwords, saves them and shows them to this admin only, once.
+	pws, err := c.makePasswords(r.Context(), refs, names, fmt.Sprintf("console (%s: %s)", who.user.Username, in.Reason))
+	details := map[string]any{"reason": in.Reason, "sessions": names} // never the passwords
 	if err != nil {
-		fail(w, 500, err.Error())
+		details["error"] = err.Error()
+		c.audit(r, who, "", "", "fix.password.new", strings.Join(names, ", "), "failed", details)
+		fail(w, 422, err.Error())
 		return
 	}
-	c.audit(r, who, "", "", "change.request", fmt.Sprintf("#%d %s", ch.ID, ch.Target), "ok", map[string]any{"reason": in.Reason})
-	writeJSON(w, 200, ch)
+	c.audit(r, who, "", "", "fix.password.new", strings.Join(names, ", "), "ok", details)
+	writeJSON(w, 200, map[string]any{"result": "new passwords made and saved; the counterparty must use them at its next logon (sessions logged on now stay connected)",
+		"passwords": pws})
 }
 
 // sessionRefs maps the requested TargetCompIDs to their password references.
@@ -163,16 +167,45 @@ func sessionRefs(cfg *config.Config, sessions []string) (map[string]string, erro
 	return out, nil
 }
 
-// applyPasswords makes the new passwords, saves them in the vault and tells
-// the node. It returns them to show the approver once; they are kept
-// nowhere else in the console.
+// makePasswords makes a password for each session, saves it in the vault
+// and has the node use it. The passwords are returned to be shown once;
+// they are kept nowhere else in the console.
+func (c *Console) makePasswords(ctx context.Context, refs map[string]string, sessions []string, by string) (map[string]string, error) {
+	if c.o.SecretWriter == nil {
+		return nil, errors.New("this Nexus cannot save passwords from the console")
+	}
+	pws := map[string]string{}
+	var saved []string
+	for _, t := range sessions {
+		pw := NewFIXPassword()
+		wctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		err := c.o.SecretWriter.PutSecret(wctx, refs[t], pw)
+		cancel()
+		if err != nil {
+			if len(saved) > 0 {
+				// Those are in the vault: load them, so node and vault agree,
+				// and say so; the caller asks again for the rest.
+				_ = c.o.Backend.ReloadPasswords(by + " (partly saved)")
+				return nil, fmt.Errorf("saving the password for %s: %w; new passwords for %s were saved and are now in use, make them again to see them",
+					t, err, strings.Join(saved, ", "))
+			}
+			return nil, fmt.Errorf("saving the password for %s: %w", t, err)
+		}
+		pws[t] = pw
+		saved = append(saved, t)
+	}
+	if err := c.o.Backend.ReloadPasswords(by); err != nil {
+		return nil, fmt.Errorf("saved, but this node could not load the new passwords (%v); restart Nexus", err)
+	}
+	return pws, nil
+}
+
+// applyPasswords approves a "password" change requested before passwords
+// were made at once (kept for changes still waiting from that time).
 func (c *Console) applyPasswords(ctx context.Context, ch Change, by string) (string, map[string]string, error) {
 	var req PasswordRequest
 	if err := json.Unmarshal(ch.Payload, &req); err != nil {
 		return "", nil, err
-	}
-	if c.o.SecretWriter == nil {
-		return "", nil, errors.New("this Nexus cannot save passwords from the console")
 	}
 	cfg, err := c.baseConfig()
 	if err != nil {
@@ -182,28 +215,9 @@ func (c *Console) applyPasswords(ctx context.Context, ch Change, by string) (str
 	if err != nil {
 		return "", nil, err
 	}
-	pws := map[string]string{}
-	var saved []string
-	for _, t := range req.Sessions {
-		pw := NewFIXPassword()
-		wctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		err := c.o.SecretWriter.PutSecret(wctx, refs[t], pw)
-		cancel()
-		if err != nil {
-			if len(saved) > 0 {
-				// Those are in the vault: load them, so node and vault agree,
-				// and say so; the caller asks again for the rest.
-				_ = c.o.Backend.ReloadPasswords(fmt.Sprintf("console change #%d (partly saved)", ch.ID))
-				return "", nil, fmt.Errorf("saving the password for %s: %w; new passwords for %s were saved and are now in use, request them again to see them",
-					t, err, strings.Join(saved, ", "))
-			}
-			return "", nil, fmt.Errorf("saving the password for %s: %w", t, err)
-		}
-		pws[t] = pw
-		saved = append(saved, t)
-	}
-	if err := c.o.Backend.ReloadPasswords(fmt.Sprintf("console change #%d (requested by %s, approved by %s)", ch.ID, ch.RequestedBy, by)); err != nil {
-		return "", nil, fmt.Errorf("saved, but this node could not load the new passwords (%v); restart Nexus", err)
+	pws, err := c.makePasswords(ctx, refs, req.Sessions, fmt.Sprintf("console change #%d (requested by %s, approved by %s)", ch.ID, ch.RequestedBy, by))
+	if err != nil {
+		return "", nil, err
 	}
 	return "new passwords made and saved; the counterparty must use them at its next logon (sessions logged on now stay connected)", pws, nil
 }

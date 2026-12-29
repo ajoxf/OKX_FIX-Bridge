@@ -925,14 +925,20 @@ async function counterpartiesView(main) {
   });
   const editable = can("counterparties") && r.can_set_passwords;
   const reason = el("input", { placeholder: "why (required; recorded)" });
-  const request = async () => {
+  const request = () => {
     const sessions = Object.entries(pick).filter(([, c]) => c.checked).map(([t]) => t);
     if (!sessions.length) { toast("Tick the sessions that need a new password.", true); return; }
-    try {
-      const ch = await api("POST", "/api/counterparties/passwords", { sessions, reason: reason.value });
-      toast("Change #" + ch.id + " requested. Approve it in Approvals; the new passwords are shown there once.");
-      showTab("changes");
-    } catch (x) { toast(x.message, true); }
+    if (!reason.value.trim()) { toast("Type a reason first.", true); reason.focus(); return; }
+    modal("Make new passwords for " + sessions.join(", ") + "?",
+      el("p", { text: "The old passwords stop working at the counterparty's next logon. Sessions logged on now stay connected. You will see the new passwords once, on the next screen." }),
+      (close) => [el("button", { class: "primary", text: "Make new passwords", onclick: async () => {
+        try {
+          const r = await api("POST", "/api/counterparties/passwords", { sessions, reason: reason.value });
+          close();
+          showTab("counterparties");
+          showPasswords(r.passwords);
+        } catch (x) { close(); toast(x.message, true); }
+      } })]);
   };
   main.append(el("div", { class: "grid" },
     panel("Details to give the counterparty", el("div", null,
@@ -950,14 +956,14 @@ async function counterpartiesView(main) {
       el("p", { class: "muted" }, "Enable SSL: ", el("b", { text: r.ssl ? "Yes" : "No" }),
         r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". Nexus does not encrypt FIX yet, so FXCubic must set Enable SSL to No; the server firewall allows only FXCubic's addresses."),
       el("p", { class: "muted", text: "Logon timeout 10 s. Map FXCubic's instruments to these Nexus symbols on the FXCubic side." })),
-      { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Request new passwords", onclick: request })) : null }),
+      { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Make new passwords", onclick: request })) : null }),
     panel("Passwords", el("div", null,
       el("p", { class: "muted", text: r.can_set_passwords
-        ? "Nexus makes each new password. It is shown once, to the admin who approves the change, to read out to the counterparty by phone. Then it is kept only in " + r.vault + "."
+        ? "Nexus makes each new password. It is shown once, to the admin who makes it, to read out to the counterparty by phone. Then it is kept only in " + r.vault + ". Recorded in the audit log."
         : "Passwords cannot be changed from this console; your technical person sets them." }),
       el("p", { class: "muted", text: "A new password is used from the counterparty's next logon. A session logged on now stays connected." }))),
-    panel("Pending password changes", r.pending.length ? table([{ label: "#", get: (c) => c.id }, { label: "Sessions", get: (c) => c.target.replace("new password: ", "") }, { label: "By", get: (c) => c.requested_by }],
-      r.pending, { click: () => showTab("changes") }) : el("p", { class: "muted", text: "None." }))));
+    r.pending.length ? panel("Older password requests waiting in Approvals", table([{ label: "#", get: (c) => c.id }, { label: "Sessions", get: (c) => c.target.replace("new password: ", "") }, { label: "By", get: (c) => c.requested_by }],
+      r.pending, { click: () => showTab("changes") })) : null));
 }
 
 function showPasswords(pws) {
