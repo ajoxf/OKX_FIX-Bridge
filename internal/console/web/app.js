@@ -262,10 +262,11 @@ async function totpView() {
 const TABS = [
   { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live state of this node: sessions, OKX links, prices, orders. Refreshes every 2 seconds." },
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
-  { id: "risk", label: "Risk & Limits", perm: "view", view: riskView, desc: "Kill switches and pre-trade limits. Limit changes apply after an admin approves them." },
+  { id: "risk", label: "Risk & Limits", perm: "view", view: riskView, desc: "Kill switches and pre-trade limits. An admin's limit changes apply at once." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
   { id: "counterparties", label: "Counterparties", perm: "view", view: counterpartiesView, desc: "What each counterparty (FXCubic, oneZero) types in to connect to Nexus, and their passwords." },
-  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Requested changes to limits, exchange accounts and counterparties." },
+  // Approvals tab shown only while a change from before is still waiting.
+  { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested before changes were applied at once.", hidden: () => !S.pending },
   { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
   { id: "users", label: "Users", perm: "users", view: usersView, desc: "Who can use the console, and with which role." },
 ];
@@ -293,7 +294,7 @@ function appView() {
 function renderNav() {
   const nav = $("#nav");
   if (!nav) return;
-  nav.replaceChildren(...TABS.filter((t) => can(t.perm)).map((t) =>
+  nav.replaceChildren(...TABS.filter((t) => can(t.perm) && !(t.hidden && t.hidden())).map((t) =>
     el("button", { class: t.id === S.tab ? "on" : "", "aria-current": t.id === S.tab ? "page" : null, onclick: () => showTab(t.id) }, t.label,
       t.id === "changes" && S.pending > 0 ? el("span", { class: "count", text: String(S.pending) }) : null)));
 }
@@ -714,15 +715,11 @@ async function traceInLog(terms) {
 async function riskView(main) {
   let r;
   try { r = await api("GET", "/api/risk"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
-  const editable = can("risk.request");
+  const editable = can("approve");
   const L = JSON.parse(JSON.stringify(r.limits));
   const cur = r.limits;
   main.append(el("div", { class: "grid" },
-    panel("Kill switches", killPanel(r.kill_switches || []), { actions: killActions() }),
-    panel("Pending limit changes", r.pending.filter((c) => c.kind === "risk").length
-      ? table([{ label: "#", get: (c) => c.id }, { label: "By", get: (c) => c.requested_by }, { label: "Reason", get: (c) => c.reason }, { label: "When", get: (c) => ago(c.requested_at) }],
-        r.pending.filter((c) => c.kind === "risk"), { click: () => showTab("changes") })
-      : el("p", { class: "muted", text: "None. Changes take effect when an admin approves them." }))));
+    panel("Kill switches", killPanel(r.kill_switches || []), { actions: killActions() })));
 
   const inp = (obj, key, ro) => {
     const i = el("input", { class: "num", value: String(obj[key] ?? "0"), disabled: ro || !editable });
@@ -762,11 +759,15 @@ async function riskView(main) {
   const submit = async () => {
     const changes = diffRisk(cur, L);
     if (!changes.length) { toast("Nothing changed.", true); return; }
-    try {
-      const ch = await api("POST", "/api/risk/changes", { limits: L, reason: reason.value, base_version: r.version });
-      toast("Change #" + ch.id + " requested (" + changes.length + " values). An admin approves it in Approvals.");
-      showTab("changes");
-    } catch (x) { toast(x.message, true); }
+    if (!reason.value.trim()) { toast("Type a reason first.", true); reason.focus(); return; }
+    modal("Save " + changes.length + " limit change" + (changes.length > 1 ? "s" : "") + "?",
+      el("ul", null, changes.map((c) => el("li", { text: c.what + ": " + (c.old ?? "—") + " → " + (c.new ?? "—") }))),
+      (close) => [el("button", { class: "primary", text: "Save and apply", onclick: async () => {
+        try {
+          await api("POST", "/api/risk/changes", { limits: L, reason: reason.value, base_version: r.version });
+          close(); toast("Saved. The new limits apply now."); showTab("risk");
+        } catch (x) { close(); toast(x.message, true); }
+      } })]);
   };
   main.append(el("div", { class: "grid" },
     panel("Default client limits (0 = no limit)", el("div", { class: "scroll" }, el("table", null,
@@ -778,9 +779,9 @@ async function riskView(main) {
       el("thead", null, el("tr", null, ["Symbol", "Trading", "Price collar %", "Max order qty", "Max net position", "Max order notional"].map((h, i) => el("th", { class: i > 1 ? "num" : "", text: h })))),
       el("tbody", null, instRows))), { wide: true }),
     panel("Free-margin floors (USD; orders rejected below)", el("table", null, el("tbody", null, floorRows))),
-    editable ? panel("Request the change", el("div", null,
-      el("p", { class: "muted", text: "Changes are applied after an admin approves them in Approvals. Version " + r.version + (r.updated_by ? ", last changed by " + r.updated_by + " " + ago(r.updated_at) : "") + "." }),
-      el("div", { class: "row" }, reason, el("button", { class: "primary", text: "Request change", onclick: submit })))) : null));
+    editable ? panel("Save the changes", el("div", null,
+      el("p", { class: "muted", text: "Changes apply as soon as you save them, and are recorded in the audit log. Version " + r.version + (r.updated_by ? ", last changed by " + r.updated_by + " " + ago(r.updated_at) : "") + "." }),
+      el("div", { class: "row" }, reason, el("button", { class: "primary", text: "Save changes", onclick: submit })))) : null));
 }
 
 // diffRisk lists "what: old → new" for every changed value.
@@ -834,9 +835,7 @@ async function exchangesView(main) {
     panel("Saved, waiting for a restart", r.waiting_restart.length ? table([
       { label: "Name", get: (a) => a.name }, { label: "Vault entry", get: (a) => a.vault_ref }, { label: "Links", num: true, get: (a) => a.order_links },
       { label: "Enabled", get: (a) => (a.enabled ? "yes" : "no") }], r.waiting_restart)
-      : el("p", { class: "muted", text: "Nothing waiting. Approved account changes take effect when each node restarts (standby first, then switch over)." })),
-    panel("Pending account changes", r.pending.length ? table([{ label: "#", get: (c) => c.id }, { label: "Change", get: (c) => c.target }, { label: "By", get: (c) => c.requested_by }, { label: "Reason", get: (c) => c.reason }],
-      r.pending, { click: () => showTab("changes") }) : el("p", { class: "muted", text: "None." })),
+      : el("p", { class: "muted", text: "Nothing waiting. Saved account changes take effect when Nexus restarts (Restart on Monitor)." })),
     ...r.accounts.filter((a) => a.problem).map((a) => panel(a.name + " is not connected", el("div", null,
       a.hint ? el("p", { class: "lead", text: a.hint }) : null,
       el("pre", { class: "errtext", text: a.problem })), { wide: true, actions: can("exchanges") ? el("button", { class: "small primary", text: "Test", onclick: () => testAccount(a.vault_ref) }) : null })),
@@ -877,7 +876,7 @@ function accountModal(action, a, version) {
   const reason = el("input", { placeholder: "why (required; recorded)" });
   modal(action === "add" ? "Add exchange account" : "Edit " + a.name,
     el("div", null,
-      el("p", { class: "muted", text: "Store the OKX key first in AWS Secrets Manager (trade only, withdraw off, bound to the servers' IPs), then name that vault entry here. New accounts start disabled; the change is applied after approval and a restart." }),
+      el("p", { class: "muted", text: "Store the OKX key first in AWS Secrets Manager (trade only, withdraw off, bound to the servers' IPs), then name that vault entry here. New accounts start disabled; saved changes take effect after a restart." }),
       field("Account name", name), field("Vault entry name", vault),
       el("div", { class: "row" }, field("Order links", links), field("Max orders / 2 s", max), field("Cancel All After (s)", caa)),
       field("Free-margin floor (USD, 0 = none)", floor),
@@ -885,12 +884,12 @@ function accountModal(action, a, version) {
       field("Reason", reason)),
     (close) => [
       el("button", { text: "Test connection", onclick: () => testAccount(vault.value.trim()) }),
-      el("button", { class: "primary", text: "Request", onclick: async () => {
+      el("button", { class: "primary", text: "Save", onclick: async () => {
         try {
-          const ch = await api("POST", "/api/exchanges/changes", { action, reason: reason.value, base_version: version, account: {
+          await api("POST", "/api/exchanges/changes", { action, reason: reason.value, base_version: version, account: {
             name: name.value.trim(), vault_ref: vault.value.trim(), order_links: parseInt(links.value, 10), max_orders_per_2s: parseInt(max.value, 10),
             cancel_all_after_s: parseInt(caa.value, 10), enabled: enabled.checked, free_margin_floor: floor.value.trim() || "0" } });
-          close(); toast("Change #" + ch.id + " requested; approve it in Approvals."); showTab("changes");
+          close(); toast("Saved. It takes effect when Nexus restarts (Restart on Monitor)."); showTab("exchanges");
         } catch (x) { toast(x.message, true); }
       } })]);
 }
@@ -1095,7 +1094,7 @@ async function usersView(main) {
         el("button", { class: "primary", text: "Add", onclick: async () => {
           try { const r = await api("POST", "/api/users", { username: name.value, role: role.value }); showTemp(r.user.username, r.temporary_password); name.value = ""; }
           catch (x) { toast(x.message, true); } } })),
-      el("p", { class: "muted", text: "viewer: sees everything · dealer: + kill switches for a symbol, client or account, cancel all · risk: + global kill switch, requests limit changes, audit log · admin: + approves changes, exchange accounts, users, switch-over." })))));
+      el("p", { class: "muted", text: "viewer: sees everything · dealer: + kill switches for a symbol, client or account, cancel all · risk: + global kill switch, audit log · admin: + changes limits, exchange accounts, counterparty passwords, users, switch-over." })))));
 }
 
 // ---------- start ----------

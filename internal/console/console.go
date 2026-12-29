@@ -339,7 +339,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /api/risk", c.authed(PermView, false, c.riskGet))
 	mux.HandleFunc("POST /api/kill", c.authed(PermKill, false, c.kill))
 	mux.HandleFunc("POST /api/cancel-all", c.authed(PermKill, false, c.cancelAll))
-	mux.HandleFunc("POST /api/risk/changes", c.authed(PermRiskRequest, false, c.riskRequest))
+	mux.HandleFunc("POST /api/risk/changes", c.authed(PermApprove, false, c.riskRequest)) // admin: applied at once
 
 	mux.HandleFunc("GET /api/changes", c.authed(PermView, false, c.changesList))
 	mux.HandleFunc("POST /api/changes/{id}/approve", c.authed(PermApprove, false, c.approve))
@@ -877,8 +877,7 @@ func (c *Console) riskRequest(w http.ResponseWriter, r *http.Request, who *calle
 		fail(w, 500, err.Error())
 		return
 	}
-	c.audit(r, who, "", "", "change.request", fmt.Sprintf("#%d risk limits", ch.ID), "ok", map[string]any{"reason": in.Reason})
-	writeJSON(w, 200, ch)
+	c.applyNow(w, r, who, ch)
 }
 
 func (c *Console) changesList(w http.ResponseWriter, r *http.Request, _ *caller) {
@@ -922,11 +921,22 @@ func (c *Console) reject(w http.ResponseWriter, r *http.Request, who *caller) {
 	writeJSON(w, 200, map[string]string{"status": ChangeRejected})
 }
 
+// applyNow applies a change as soon as it is made (agreed with the
+// business: no approval step). The change is still stored, with its
+// result, and audited as change.apply.
+func (c *Console) applyNow(w http.ResponseWriter, r *http.Request, who *caller, ch Change) {
+	c.decide(w, r, who, ch, "", "change.apply")
+}
+
 func (c *Console) approve(w http.ResponseWriter, r *http.Request, who *caller) {
 	ch, note, ok := c.changeOf(w, r)
 	if !ok {
 		return
 	}
+	c.decide(w, r, who, ch, note, "change.approve")
+}
+
+func (c *Console) decide(w http.ResponseWriter, r *http.Request, who *caller, ch Change, note, action string) {
 	self := ch.RequestedBy == who.user.Username
 	target := fmt.Sprintf("#%d %s %s", ch.ID, ch.Kind, ch.Target)
 	var result string
@@ -943,11 +953,11 @@ func (c *Console) approve(w http.ResponseWriter, r *http.Request, who *caller) {
 		err = fmt.Errorf("unknown change kind %q", ch.Kind)
 	}
 	now := c.o.Now().UTC()
-	details := map[string]any{"note": note, "requested_by": ch.RequestedBy, "self_approved": self}
+	details := map[string]any{"note": note, "reason": ch.Reason, "requested_by": ch.RequestedBy, "self_approved": self}
 	if err != nil {
 		_ = c.o.Store.DecideChange(r.Context(), ch.ID, ChangeFailed, who.user.Username, err.Error(), now)
 		details["error"] = err.Error()
-		c.audit(r, who, "", "", "change.approve", target, "failed", details)
+		c.audit(r, who, "", "", action, target, "failed", details)
 		fail(w, 422, err.Error())
 		return
 	}
@@ -958,8 +968,8 @@ func (c *Console) approve(w http.ResponseWriter, r *http.Request, who *caller) {
 		c.o.Log.Error("change applied but its status could not be saved", "change", ch.ID, "err", err)
 	}
 	details["result"] = result
-	c.audit(r, who, "", "", "change.approve", target, "ok", details)
-	out := map[string]any{"status": ChangeApplied, "result": result}
+	c.audit(r, who, "", "", action, target, "ok", details)
+	out := map[string]any{"id": ch.ID, "status": ChangeApplied, "result": result}
 	if passwords != nil {
 		// Shown once, to the approver, who gives them to the counterparty.
 		out["passwords"] = passwords
@@ -1192,9 +1202,7 @@ func (c *Console) exchangeRequest(w http.ResponseWriter, r *http.Request, who *c
 		fail(w, 500, err.Error())
 		return
 	}
-	c.audit(r, who, "", "", "change.request", fmt.Sprintf("#%d account %s %s", ch.ID, in.Action, a.Name), "ok",
-		map[string]any{"reason": in.Reason, "account": a})
-	writeJSON(w, 200, ch)
+	c.applyNow(w, r, who, ch)
 }
 
 // --- HA ---

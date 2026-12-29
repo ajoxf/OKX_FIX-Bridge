@@ -165,14 +165,15 @@ Roles (each includes the ones above it):
 | --- | --- |
 | viewer | see every tab except Audit Log and Users |
 | dealer | turn kill switches on/off for a symbol, client or account (disable an account); cancel all orders |
-| risk | global kill switch; request limit changes; read the audit log |
-| admin | approve or reject changes; test, add and edit exchange accounts; enable an account; switch over; manage users |
+| risk | global kill switch; read the audit log |
+| admin | change limits; test, add and edit exchange accounts; enable an account; new counterparty passwords; switch over; manage users |
 
-Changes that loosen or alter limits, and exchange accounts, are requested
-and then approved (Approvals tab). Any admin may approve, including the
-requester (agreed with the business; recorded as `self_approved`). Limits
-apply on approval; account changes apply when each node restarts (standby
-first, switch over, then the other). Kill switches act at once.
+There is no approval step (agreed with the business): an admin's change
+to limits or exchange accounts is applied when it is saved, stored with
+its result and audited as `change.apply` with the reason. Limits apply at
+once; account changes apply when each node restarts (standby first, switch
+over, then the other). Kill switches act at once. The Approvals tab
+appears only while a change requested by an earlier release still waits.
 
 Login protection: 5 wrong attempts lock the user for 15 minutes; 20
 attempts per 5 minutes per address are allowed; codes cannot be reused;
