@@ -178,6 +178,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 	cancelSync()
 	inst := instruments.New(rest, c.Instruments, o.Logger)
+	inst.SetMarkets(c.OKXMarkets)
 	loadCtx, cancelLoad := context.WithTimeout(ctx, 30*time.Second)
 	err := inst.Load(loadCtx)
 	cancelLoad()

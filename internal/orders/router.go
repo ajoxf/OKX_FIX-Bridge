@@ -744,7 +744,7 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decim
 		}
 	}
 	if lt := r.d.LiveTest; lt != nil {
-		if !lt.Symbols[symbol] {
+		if !lt.Symbols[symbol] && !r.risk.cfg.Markets[symbol] {
 			return fmt.Sprintf("live test: %s is not in live_test.symbols", symbol), false
 		}
 		p := mid

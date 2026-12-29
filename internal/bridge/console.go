@@ -264,12 +264,3 @@ func (c ConsoleBackend) Symbols() []console.SymbolStatus {
 	}
 	return out
 }
-
-// LookupInstrument implements console.Backend.
-func (c ConsoleBackend) LookupInstrument(ctx context.Context, instID string) (console.OKXInstrument, error) {
-	sp, err := c.B.Instruments.Lookup(ctx, instID)
-	if err != nil {
-		return console.OKXInstrument{}, err
-	}
-	return console.OKXInstrumentOf(sp), nil
-}

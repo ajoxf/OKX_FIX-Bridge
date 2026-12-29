@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"context"
 	"os"
 	"strings"
 	"testing"
@@ -100,22 +99,22 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Prices: BTCUSD and XAUUSD stream from OKX's books, sizes in base
+	// 2. Prices: BTC-USDT and XAU-USDT-SWAP stream from OKX's books, sizes in base
 	// units (XAU contracts of 0.01 oz -> oz); an unknown symbol is refused.
-	if err := f.SubscribeMD("quote", "md1", "1", 5, "BTCUSD", "XAUUSD"); err != nil {
+	if err := f.SubscribeMD("quote", "md1", "1", 5, "BTC-USDT", "XAU-USDT-SWAP"); err != nil {
 		t.Fatal(err)
 	}
-	btc := waitQuote(t, f, 5*time.Second, "BTCUSD price", func(q hubsim.Quote) bool { return q.Symbol == "BTCUSD" && len(q.Bids) > 0 })
+	btc := waitQuote(t, f, 5*time.Second, "BTC-USDT price", func(q hubsim.Quote) bool { return q.Symbol == "BTC-USDT" && len(q.Bids) > 0 })
 	if btc.Bids[0] != (hubsim.Level{Px: "50000.0", Qty: "1.5"}) || btc.Asks[0] != (hubsim.Level{Px: "50000.1", Qty: "0.75"}) {
-		t.Fatalf("BTCUSD: %+v", btc)
+		t.Fatalf("BTC-USDT: %+v", btc)
 	}
-	xau := waitQuote(t, f, 5*time.Second, "XAUUSD price", func(q hubsim.Quote) bool { return q.Symbol == "XAUUSD" && len(q.Bids) > 0 })
+	xau := waitQuote(t, f, 5*time.Second, "XAU-USDT-SWAP price", func(q hubsim.Quote) bool { return q.Symbol == "XAU-USDT-SWAP" && len(q.Bids) > 0 })
 	if xau.Bids[0] != (hubsim.Level{Px: "2600.00", Qty: "0.5"}) || xau.Asks[0] != (hubsim.Level{Px: "2600.10", Qty: "0.4"}) {
-		t.Fatalf("XAUUSD: %+v", xau)
+		t.Fatalf("XAU-USDT-SWAP: %+v", xau)
 	}
 	fake.SetBook("BTC-USDT", []okxfake.Level{{"50001", "1"}}, []okxfake.Level{{"50001.1", "0.5"}})
-	waitQuote(t, f, 3*time.Second, "updated BTCUSD price", func(q hubsim.Quote) bool {
-		return q.Symbol == "BTCUSD" && len(q.Bids) > 0 && q.Bids[0].Px == "50001.0"
+	waitQuote(t, f, 3*time.Second, "updated BTC-USDT price", func(q hubsim.Quote) bool {
+		return q.Symbol == "BTC-USDT" && len(q.Bids) > 0 && q.Bids[0].Px == "50001.0"
 	})
 	if err := f.SubscribeMD("quote", "md2", "1", 1, "EURUSD"); err != nil {
 		t.Fatal(err)
@@ -152,34 +151,34 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	}
 
 	// 3. Orders that fill: market buy and sell, IOC and FOK limits.
-	filled(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTCUSD", Side: "1", OrdType: "1", TIF: "3", Qty: "0.0001"}), "0.0001")
-	filled(order(hubsim.Order{ClOrdID: "m-sell", Symbol: "BTCUSD", Side: "2", OrdType: "1", TIF: "3", Qty: "0.0001"}), "0.0001")
-	filled(order(hubsim.Order{ClOrdID: "ioc", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "0.0001")
-	filled(order(hubsim.Order{ClOrdID: "fok", Symbol: "BTCUSD", Side: "2", OrdType: "2", TIF: "4", Qty: "0.0001", Price: "50001"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTC-USDT", Side: "1", OrdType: "1", TIF: "3", Qty: "0.0001"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "m-sell", Symbol: "BTC-USDT", Side: "2", OrdType: "1", TIF: "3", Qty: "0.0001"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "ioc", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "fok", Symbol: "BTC-USDT", Side: "2", OrdType: "2", TIF: "4", Qty: "0.0001", Price: "50001"}), "0.0001")
 
 	// 4. An IOC that cannot fill is canceled with OKX's reason.
-	xs := order(hubsim.Order{ClOrdID: "ioc-miss", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "49900"})
+	xs := order(hubsim.Order{ClOrdID: "ioc-miss", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "49900"})
 	if x := last(xs); x.OrdStatus != "4" || x.CumQty != "0" || x.Text == "" {
 		t.Fatalf("unfilled IOC: %+v", xs)
 	}
 
 	// 5. A resting limit: new, status, amend, cancel.
-	if err := f.SendOrder("trade", hubsim.Order{ClOrdID: "rest", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", Qty: "0.0001", Price: "49900", OnBehalfOf: client}); err != nil {
+	if err := f.SendOrder("trade", hubsim.Order{ClOrdID: "rest", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "1", Qty: "0.0001", Price: "49900", OnBehalfOf: client}); err != nil {
 		t.Fatal(err)
 	}
 	waitExec(t, f, "rest", "0")
-	if err := f.SendStatus("trade", "rest", "BTCUSD", "1"); err != nil {
+	if err := f.SendStatus("trade", "rest", "BTC-USDT", "1"); err != nil {
 		t.Fatal(err)
 	}
 	waitExec(t, f, "rest", "I")
-	if err := f.SendReplace("trade", hubsim.Replace{ClOrdID: "rest2", OrigClOrdID: "rest", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1",
+	if err := f.SendReplace("trade", hubsim.Replace{ClOrdID: "rest2", OrigClOrdID: "rest", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "1",
 		Qty: "0.0002", Price: "49910", OnBehalfOf: client}); err != nil {
 		t.Fatal(err)
 	}
 	if x := waitExec(t, f, "rest2", "5"); x.OrderQty != "0.0002" || x.Price != "49910" {
 		t.Fatalf("amend: %+v", x)
 	}
-	if err := f.SendCancel("trade", hubsim.Cancel{ClOrdID: "rest3", OrigClOrdID: "rest2", Symbol: "BTCUSD", Side: "1", Qty: "0.0002", OnBehalfOf: client}); err != nil {
+	if err := f.SendCancel("trade", hubsim.Cancel{ClOrdID: "rest3", OrigClOrdID: "rest2", Symbol: "BTC-USDT", Side: "1", Qty: "0.0002", OnBehalfOf: client}); err != nil {
 		t.Fatal(err)
 	}
 	waitExec(t, f, "rest3", "4")
@@ -199,7 +198,7 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	}
 	var mdq *marketdata.Quote
 	for _, q := range mon["quotes"].([]marketdata.Quote) {
-		if q.Symbol == "BTCUSD" {
+		if q.Symbol == "BTC-USDT" {
 			mdq = &q
 		}
 	}
@@ -207,32 +206,33 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 		t.Fatalf("price timing: %+v", mdq)
 	}
 	syms := (ConsoleBackend{B: br}).Symbols()
-	if len(syms) != 2 || syms[0].OKX == nil {
-		t.Fatalf("symbols: %+v", syms)
+	seenSym := map[string]bool{}
+	for _, sy := range syms {
+		seenSym[sy.Config.HubSymbol] = sy.OKX != nil && sy.Config.HubSymbol == sy.Config.InstID
 	}
-	if sp, err := (ConsoleBackend{B: br}).LookupInstrument(context.Background(), "BTC-USDT"); err != nil || sp.MinBase == "" {
-		t.Fatalf("lookup: %+v %v", sp, err)
+	if !seenSym["BTC-USDT"] || !seenSym["XAU-USDT-SWAP"] || !seenSym["BTC-USDT-SWAP"] {
+		t.Fatalf("every OKX market is offered under its OKX name: %+v", syms)
 	}
 
 	// 6. The live-test caps and kit settings reject, with the reason.
-	rejected(order(hubsim.Order{ClOrdID: "big", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.002", Price: "50001.1"}), "exceeds")
-	rejected(order(hubsim.Order{ClOrdID: "far", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "45000"}), "collar")
-	rejected(order(hubsim.Order{ClOrdID: "gold", Symbol: "XAUUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.01", Price: "2600.10"}), "trading disabled for XAUUSD")
-	rejected(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "duplicate ClOrdID")
+	rejected(order(hubsim.Order{ClOrdID: "big", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.002", Price: "50001.1"}), "exceeds")
+	rejected(order(hubsim.Order{ClOrdID: "far", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "45000"}), "collar")
+	rejected(order(hubsim.Order{ClOrdID: "gold", Symbol: "XAU-USDT-SWAP", Side: "1", OrdType: "2", TIF: "3", Qty: "0.01", Price: "2600.10"}), "trading disabled for XAU-USDT-SWAP")
+	rejected(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "duplicate ClOrdID")
 
 	// 7. A kill switch stops FXCubic's orders at once; prices keep flowing.
-	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTCUSD", On: true, Reason: "test", By: "test"}); err != nil {
+	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTC-USDT", On: true, Reason: "test", By: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	rejected(order(hubsim.Order{ClOrdID: "killed", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "kill switch")
+	rejected(order(hubsim.Order{ClOrdID: "killed", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "kill switch")
 	fake.SetBook("BTC-USDT", []okxfake.Level{{"50002", "1"}}, []okxfake.Level{{"50002.1", "0.5"}})
 	waitQuote(t, f, 3*time.Second, "prices during a kill switch", func(q hubsim.Quote) bool {
-		return q.Symbol == "BTCUSD" && len(q.Bids) > 0 && q.Bids[0].Px == "50002.0"
+		return q.Symbol == "BTC-USDT" && len(q.Bids) > 0 && q.Bids[0].Px == "50002.0"
 	})
-	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTCUSD", On: false, By: "test"}); err != nil {
+	if _, err := (ConsoleBackend{B: br}).SetKill(orders.KillSwitch{Scope: "symbol", Value: "BTC-USDT", On: false, By: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	filled(order(hubsim.Order{ClOrdID: "after-kill", Symbol: "BTCUSD", Side: "2", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50002"}), "0.0001")
+	filled(order(hubsim.Order{ClOrdID: "after-kill", Symbol: "BTC-USDT", Side: "2", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50002"}), "0.0001")
 
 	// 8. FXCubic disconnects and reconnects: logon works again and prices
 	// resume after it subscribes again.
@@ -242,10 +242,10 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 	if err := f2.WaitLogon(10*time.Second, "quote", "trade"); err != nil {
 		t.Fatalf("reconnect: %v", err)
 	}
-	if err := f2.SubscribeMD("quote", "md3", "1", 5, "BTCUSD"); err != nil {
+	if err := f2.SubscribeMD("quote", "md3", "1", 5, "BTC-USDT"); err != nil {
 		t.Fatal(err)
 	}
-	waitQuote(t, f2, 5*time.Second, "prices after reconnect", func(q hubsim.Quote) bool { return q.Symbol == "BTCUSD" && len(q.Bids) > 0 })
+	waitQuote(t, f2, 5*time.Second, "prices after reconnect", func(q hubsim.Quote) bool { return q.Symbol == "BTC-USDT" && len(q.Bids) > 0 })
 }
 
 // waitExec waits for a report with ExecType et for clOrdID.

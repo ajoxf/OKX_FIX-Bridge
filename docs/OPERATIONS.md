@@ -188,16 +188,17 @@ Audit: every login (also failed), action, refusal and approval is written
 to `console_audit` (time, user, role, action, target, outcome, details,
 address, node) and as an `AUDIT console` JSON log line.
 
-Symbols: the symbol map, Nexus symbol (what FXCubic maps its instruments
-to) → OKX instrument, with OKX's rules in FIX units (smallest order, step,
-price tick), prices and trading on/off, account and OKX state. An admin
-adds, edits (mapping only) or removes a symbol; **Check at OKX** looks the
-instrument up (public data, also in setup mode); inverse contracts and an
-OKX instrument already mapped are refused, and the whole config must stay
-valid. Saved in Postgres (`symbols` overlay) and applied when Nexus
-restarts, like accounts; a new symbol starts with trading off and its
-limits are then set on Risk & Limits. On a live-test node, symbols saved
-here join `live_test.symbols` (the per-order value cap still applies).
+Symbols: with `okx_markets` on, every OKX market of the listed types is
+offered over FIX under its OKX name (BTC-USDT, XAU-USDT-SWAP,
+BTC-USDT-250627; inverse contracts left out), with OKX's rules in FIX units
+(smallest order, step, price tick) and OKX state; the list follows OKX's
+hourly instrument refresh. FXCubic maps its instruments 1:1 to these names.
+Prices flow for any market FXCubic subscribes to. Orders are accepted only
+where an admin switched trading on (**Turn trading on…**: max order, max
+net position, price collar, optional max order value); saved in Postgres
+(`markets` overlay, on top of `risk.markets` in the file), applied at once
+and audited. Cancels always go through. Settings holds Risk & Limits and
+Users.
 
 Speed: Monitor > Prices from OKX shows per symbol **OKX → Nexus** (OKX's
 book time to receipt, corrected by the OKX clock offset) and **Nexus →

@@ -38,7 +38,7 @@ func main() {
 	brQ := flag.String("bridge-quote-compid", "OKXBridge_Q", "bridge CompID on the quote session")
 	brT := flag.String("bridge-trade-compid", "OKXBridge_T", "bridge CompID on the trade session")
 	dict := flag.String("dict", "spec/ONEZERO44.xml", "FIX data dictionary")
-	symbol := flag.String("symbol", "BTCUSD", "Hub symbol to test")
+	symbol := flag.String("symbol", "BTC-USDT", "symbol to test (OKX name with okx_markets)")
 	qty := flag.String("qty", "0.0001", "order quantity in Hub units (keep it at the instrument minimum)")
 	fill := flag.Bool("fill", false, "also run one real round trip (buy at ask, sell at bid): trades and pays fees")
 	flag.Parse()

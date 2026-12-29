@@ -248,3 +248,9 @@ tr.click:hover td { background: var(--hover); }
   main { padding: .7rem; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Sub-tabs inside a page (Settings) */
+.subtabs { display: flex; gap: 0; border-bottom: 1px solid var(--line); margin: 0 0 16px; }
+.subtabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 16px; color: var(--muted); font: inherit; cursor: pointer; margin-bottom: -1px; }
+.subtabs button:hover { color: var(--text); }
+.subtabs button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }

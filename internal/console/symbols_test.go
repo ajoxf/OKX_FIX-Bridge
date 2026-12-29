@@ -1,110 +1,135 @@
 package console
 
 import (
-	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/shopspring/decimal"
 
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 )
 
-func TestSymbolsTab(t *testing.T) {
-	e := newEnv(t)
+// marketsConfig writes the example config with okx_markets on.
+func marketsConfig(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(examplePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["okx_markets"] = map[string]any{"enabled": true, "types": []string{"SPOT", "SWAP", "FUTURES"}, "account": "OKX-UAT"}
+	// Relative paths in the example stay valid from the temp dir.
+	b, _ := json.MarshalIndent(m, "", " ")
+	p := filepath.Join(t.TempDir(), "bridge.json")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(p); err != nil {
+		t.Fatalf("markets config: %v", err)
+	}
+	return p
+}
+
+func TestSymbolsTradingSwitch(t *testing.T) {
+	path := marketsConfig(t)
+	e := newEnvOpts(t, func(o *Options) { o.ConfigPath = path })
+	e.be.cfgPath = path
 	_, as := e.onboard("ann", RoleAdmin)
 	_, ds := e.onboard("dan", RoleDealer)
 	admin, dealer := e.login("ann", as), e.login("dan", ds)
 
 	st, v := dealer.do("GET", "/api/symbols", nil)
-	if st != 200 || len(v["symbols"].([]any)) != 3 || v["accounts"].([]any)[0] != "OKX-UAT" {
+	if st != 200 {
 		t.Fatalf("list: %d %v", st, v)
 	}
-	if st, sp := dealer.do("POST", "/api/symbols/lookup", map[string]string{"inst_id": " eth-usdt-swap "}); st != 200 ||
-		sp["inst_type"] != "SWAP" || sp["min_base"] != "0.01" || sp["ct_val"] != "0.01" {
-		t.Fatalf("lookup: %d %v", st, sp)
+	rows := map[string]map[string]any{}
+	for _, r := range v["symbols"].([]any) {
+		m := r.(map[string]any)
+		rows[m["symbol"].(string)] = m
 	}
-	if st, _ := dealer.do("POST", "/api/symbols/lookup", map[string]string{"inst_id": "NOPE-USDT"}); st != 422 {
-		t.Fatalf("unknown lookup: %d", st)
+	eth := rows["SOL-USDT"]
+	if eth == nil || eth["limits"].(map[string]any)["trading"] != false || eth["prices"] != true {
+		t.Fatalf("SOL-USDT: %v", eth)
 	}
-
-	add := map[string]any{"action": "add", "reason": "gold", "base_version": 0, "symbol": map[string]any{
-		"hub_symbol": "ETHUSD.perp", "inst_id": "ETH-USDT-SWAP", "account": "OKX-UAT", "lot_multiplier": "1",
-		"market_data": true, "trading": true, "max_order_qty": "5", "max_net_position": "10"}}
-	if st, _ := dealer.do("POST", "/api/symbols/changes", add); st != 403 {
-		t.Fatalf("dealer changed symbols: %d", st)
-	}
-	st, out := admin.do("POST", "/api/symbols/changes", add)
-	if st != 200 || out["status"] != "applied" || !strings.Contains(out["result"].(string), "restart") {
-		t.Fatalf("add: %d %v", st, out)
-	}
-	_, v = admin.do("GET", "/api/symbols", nil)
-	w := v["waiting_restart"].([]any)
-	if len(w) != 1 {
-		t.Fatalf("waiting: %v", w)
-	}
-	cw := w[0].(map[string]any)["config"].(map[string]any)
-	if cw["inst_type"] != "SWAP" || cw["td_mode"] != "cross" || cw["trading"] != false || cw["price_collar_pct"] != "0.5" {
-		t.Fatalf("saved: %v", cw)
+	if sw := rows["XAU-USDT-SWAP"]["okx"].(map[string]any); sw["min_base"] != "0.01" || sw["ct_val"] != "0.01" {
+		t.Fatalf("swap rules in base units: %v", sw)
 	}
 
-	// Refused: same OKX instrument twice, an unusable instrument, bad
-	// symbol, missing limits, unknown account, stale version.
-	bad := []map[string]any{
-		{"action": "add", "reason": "x", "base_version": 1, "symbol": map[string]any{"hub_symbol": "ETH2", "inst_id": "ETH-USDT", "account": "OKX-UAT", "max_order_qty": "1", "max_net_position": "1"}},
-		{"action": "add", "reason": "x", "base_version": 1, "symbol": map[string]any{"hub_symbol": "INV", "inst_id": "BTC-USD-SWAP", "account": "OKX-UAT", "max_order_qty": "1", "max_net_position": "1"}},
-		{"action": "add", "reason": "x", "base_version": 1, "symbol": map[string]any{"hub_symbol": "SOLUSD", "inst_id": "SOL-USDT", "account": "OKX-UAT"}},
-		{"action": "add", "reason": "x", "base_version": 1, "symbol": map[string]any{"hub_symbol": "SOLUSD", "inst_id": "SOL-USDT", "account": "NOPE", "max_order_qty": "1", "max_net_position": "1"}},
-		{"action": "add", "reason": "x", "base_version": 0, "symbol": map[string]any{"hub_symbol": "SOLUSD", "inst_id": "SOL-USDT", "account": "OKX-UAT", "max_order_qty": "1", "max_net_position": "1"}},
-		{"action": "edit", "reason": "x", "base_version": 1, "symbol": map[string]any{"hub_symbol": "NOPE", "inst_id": "SOL-USDT", "account": "OKX-UAT"}},
+	on := map[string]any{"symbol": "SOL-USDT", "reason": "go", "base_version": 0,
+		"limits": map[string]any{"trading": true, "max_order_qty": "2", "max_net_position": "5", "price_collar_pct": "0.5", "max_order_notional": "0"}}
+	if st, _ := dealer.do("POST", "/api/symbols/trading", on); st != 403 {
+		t.Fatalf("dealer switched trading: %d", st)
 	}
-	for i, b := range bad {
-		if st, out := admin.do("POST", "/api/symbols/changes", b); st != 422 {
+	for i, bad := range []map[string]any{
+		{"symbol": "SOL-USDT", "reason": "", "limits": on["limits"]},
+		{"symbol": "NOPE-USDT", "reason": "x", "limits": on["limits"]},
+		{"symbol": "SOL-USDT", "reason": "x", "limits": map[string]any{"trading": true, "max_order_qty": "2"}},
+	} {
+		if st, out := admin.do("POST", "/api/symbols/trading", bad); st < 400 || st == 422 {
 			t.Errorf("bad %d accepted: %d %v", i, st, out)
 		}
 	}
-	if st, _ := admin.do("POST", "/api/symbols/changes", map[string]any{"action": "add", "reason": "x", "symbol": map[string]any{"hub_symbol": "bad sym"}}); st != 400 {
-		t.Fatalf("bad symbol name: %d", st)
+	st, out := admin.do("POST", "/api/symbols/trading", on)
+	if st != 200 || out["status"] != "applied" || !strings.Contains(out["result"].(string), "trading on now") {
+		t.Fatalf("on: %d %v", st, out)
 	}
-
-	// Edit keeps the limits; remove a file symbol.
-	edit := map[string]any{"action": "edit", "reason": "rename", "base_version": 1, "symbol": map[string]any{
-		"hub_symbol": "BTCUSD", "inst_id": "BTC-USDC", "account": "OKX-UAT", "lot_multiplier": "1", "market_data": false}}
-	if st, out := admin.do("POST", "/api/symbols/changes", edit); st != 200 {
-		t.Fatalf("edit: %d %v", st, out)
+	// Applied live on the node: risk.markets carries it.
+	if len(e.be.reloads) != 1 || !e.be.applied.Risk.Markets["SOL-USDT"].Trading ||
+		!e.be.applied.Risk.Markets["SOL-USDT"].MaxOrderQty.Equal(decimal.NewFromInt(2)) {
+		t.Fatalf("not applied: %v %+v", e.be.reloads, e.be.applied.Risk.Markets)
 	}
-	if st, out := admin.do("POST", "/api/symbols/changes", map[string]any{"action": "remove", "reason": "unused", "base_version": 2,
-		"symbol": map[string]any{"hub_symbol": "ETHUSD"}}); st != 200 {
-		t.Fatalf("remove: %d %v", st, out)
+	_, v = admin.do("GET", "/api/symbols", nil)
+	for _, r := range v["symbols"].([]any) {
+		m := r.(map[string]any)
+		if m["symbol"] == "SOL-USDT" && m["limits"].(map[string]any)["max_net_position"] != "5" {
+			t.Fatalf("shown limits: %v", m)
+		}
 	}
-
-	// The next start runs the new map.
-	start, err := LoadStart(context.Background(), e.st)
-	if err != nil {
-		t.Fatal(err)
+	// A stale page is refused; switching off returns to prices only.
+	if st, _ := admin.do("POST", "/api/symbols/trading", on); st != 422 {
+		t.Fatalf("stale version accepted: %d", st)
 	}
-	cfg, _ := config.Load(examplePath)
-	if err := ApplyConsoleSettings(e.st, start, cfg, nil); err != nil {
-		t.Fatal(err)
+	off := map[string]any{"symbol": "SOL-USDT", "reason": "done", "base_version": 1, "limits": map[string]any{"trading": false}}
+	if st, out := admin.do("POST", "/api/symbols/trading", off); st != 200 || !strings.Contains(out["result"].(string), "prices only") {
+		t.Fatalf("off: %d %v", st, out)
 	}
-	got := map[string]config.Instrument{}
-	for _, in := range cfg.Instruments {
-		got[in.HubSymbol] = in
+	if _, ok := e.be.applied.Risk.Markets["SOL-USDT"]; ok {
+		t.Fatalf("still set: %+v", e.be.applied.Risk.Markets)
 	}
-	if _, ok := got["ETHUSD"]; ok || len(got) != 3 {
-		t.Fatalf("instruments: %+v", got)
-	}
-	if b := got["BTCUSD"]; b.InstID != "BTC-USDC" || b.MarketData || !b.Trading || b.MaxOrderQty.IsZero() {
-		t.Fatalf("edited BTCUSD: %+v", b)
-	}
-	if a := e.audits("change.apply"); len(a) < 3 {
+	if a := e.audits("change.apply"); len(a) != 3 || a[1].Outcome != "failed" {
 		t.Fatalf("audit: %+v", a)
 	}
 }
 
-func TestApplySymbolsLiveTest(t *testing.T) {
-	cfg := &config.Config{LiveTest: config.LiveTest{Enabled: true, Symbols: []string{"BTCUSD", "OLD"}},
-		Instruments: []config.Instrument{{HubSymbol: "BTCUSD"}, {HubSymbol: "OLD"}}}
-	ApplySymbols(cfg, SymbolsOverlay{Symbols: map[string]*config.Instrument{"OLD": nil, "XAUUSD": {InstID: "XAU-USDT-SWAP"}}})
-	if len(cfg.Instruments) != 2 || cfg.Instruments[1].HubSymbol != "XAUUSD" || strings.Join(cfg.LiveTest.Symbols, ",") != "BTCUSD,XAUUSD" {
-		t.Fatalf("%+v %v", cfg.Instruments, cfg.LiveTest.Symbols)
+func TestSymbolsNeedMarketsOn(t *testing.T) {
+	e := newEnv(t)
+	_, as := e.onboard("ann", RoleAdmin)
+	admin := e.login("ann", as)
+	on := map[string]any{"symbol": "BTCUSD", "reason": "x", "base_version": 0,
+		"limits": map[string]any{"trading": true, "max_order_qty": "1", "max_net_position": "1", "price_collar_pct": "0.5"}}
+	if st, out := admin.do("POST", "/api/symbols/trading", on); st != 422 || !strings.Contains(out["error"].(string), "okx_markets") {
+		t.Fatalf("without okx_markets: %d %v", st, out)
+	}
+}
+
+func TestApplyMarkets(t *testing.T) {
+	l := config.MarketLimits{Trading: true, MaxOrderQty: decimal.NewFromInt(1)}
+	cfg := &config.Config{OKXMarkets: config.OKXMarkets{Enabled: true},
+		Instruments: []config.Instrument{{HubSymbol: "OWN"}},
+		Risk:        config.Risk{Markets: map[string]config.MarketLimits{"OLD-USDT": l}}}
+	ApplyMarkets(cfg, MarketsOverlay{Markets: map[string]*config.MarketLimits{"OLD-USDT": nil, "NEW-USDT": &l, "OWN": &l}})
+	if _, ok := cfg.Risk.Markets["OLD-USDT"]; ok || !cfg.Risk.Markets["NEW-USDT"].Trading || !cfg.Instruments[0].Trading {
+		t.Fatalf("%+v %+v", cfg.Risk.Markets, cfg.Instruments)
+	}
+	cfg = &config.Config{}
+	ApplyMarkets(cfg, MarketsOverlay{Markets: map[string]*config.MarketLimits{"NEW-USDT": &l}})
+	if len(cfg.Risk.Markets) != 0 {
+		t.Fatal("applied with okx_markets off")
 	}
 }
