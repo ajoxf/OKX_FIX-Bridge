@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -372,9 +373,11 @@ func (s *AWSStore) PutSecret(ctx context.Context, ref, value string) error {
 		}
 		return typ, err
 	}
-	typ, err := put("secretsmanager.PutSecretValue", map[string]string{"SecretId": name, "SecretString": value})
+	// AWS requires a ClientRequestToken on writes (the SDKs add one); the
+	// same token on a retry makes the retry idempotent.
+	typ, err := put("secretsmanager.PutSecretValue", map[string]string{"SecretId": name, "SecretString": value, "ClientRequestToken": newUUID()})
 	if typ == "ResourceNotFoundException" {
-		_, err = put("secretsmanager.CreateSecret", map[string]string{"Name": name, "SecretString": value,
+		_, err = put("secretsmanager.CreateSecret", map[string]string{"Name": name, "SecretString": value, "ClientRequestToken": newUUID(),
 			"Description": "Nexus FIX Bridge: FIX session password (set in the console)"})
 	}
 	if err != nil {
@@ -433,4 +436,13 @@ func (s *AWSStore) write(ctx context.Context, target, name string, payload map[s
 		// msg is AWS's text about the request, never the value.
 		return typ, false, fmt.Errorf("aws secrets: %s: %s %s: %s", name, resp.Status, typ, msg)
 	}
+}
+
+// newUUID returns a random (version 4) UUID.
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
