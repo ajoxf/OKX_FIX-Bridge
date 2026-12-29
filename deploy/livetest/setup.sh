@@ -31,20 +31,6 @@ ask() { # ask "question" default -> REPLY
 	fi
 	REPLY="$(printf '%s' "$REPLY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 }
-ask_secret() { # ask_secret "question" -> REPLY (not shown on screen)
-	while :; do
-		read -r -s -p "  $1 (hidden as you type): " REPLY
-		echo
-		REPLY="$(printf '%s' "$REPLY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-		if [ -z "$REPLY" ]; then
-			warn "Empty. Paste it again (right-click pastes)."
-		elif [[ "$REPLY" == *"'"* ]]; then
-			warn "It contains a ' character, which this file cannot hold. Make a new one on OKX without it."
-		else
-			return 0
-		fi
-	done
-}
 yesno() { # yesno "question" default(y/n)
 	local a
 	while :; do
@@ -157,12 +143,11 @@ if [ "$HAVE_CERT" = no ]; then
 fi
 
 # ---------------------------------------------------------------- 5. secrets
-bold "5. OKX API key"
-FRESH=yes
-if [ -f live.env ]; then
-	FRESH=no
-	echo "  Settings from an earlier run were found (live.env)."
-fi
+bold "5. OKX key, kept in AWS Secrets Manager"
+PREFIX="$(python3 -c 'import json;print(json.load(open("bridge.json"))["secrets"].get("prefix",""))')"
+REGION="$(python3 -c 'import json;print(json.load(open("bridge.json"))["secrets"].get("region",""))')"
+VAULTREF="$(python3 -c 'import json;print(json.load(open("bridge.json"))["accounts"][0]["vault_ref"])')"
+SECRET_NAME="$PREFIX$VAULTREF"
 envget() { python3 - "$1" <<'PY'
 import sys, re
 key = sys.argv[1]
@@ -179,28 +164,52 @@ except FileNotFoundError:
     pass
 PY
 }
-OLD_KEY="$(envget BRIDGE_SECRET_OKX_LIVE_TEST_API_KEY)"
-ASK_OKX=yes
-if [ -n "$OLD_KEY" ] && [ "$OLD_KEY" != CHANGE ]; then
-	echo "  An OKX key is already saved (it starts ${OLD_KEY:0:4}...)."
-	yesno "Keep it?" y && ASK_OKX=no
+TOKEN="$(curl -s --max-time 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)"
+ROLE=""
+[ -n "$TOKEN" ] && ROLE="$(curl -s --max-time 3 -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/iam/security-credentials/ || true)"
+if [ -z "$ROLE" ] || [[ "$ROLE" == *"<"* ]]; then
+	cat <<EOF2
+
+  This server has no AWS role yet, so Nexus cannot read the OKX key from AWS.
+  In the AWS website, once:
+
+  a) IAM > Roles > Create role > AWS service, EC2 > Next > Next >
+     name it nexus-livetest > Create role.
+  b) Open the role > Add permissions > Create inline policy > JSON, paste:
+
+     {"Version":"2012-10-17","Statement":[
+      {"Effect":"Allow","Action":"secretsmanager:GetSecretValue",
+       "Resource":"arn:aws:secretsmanager:$REGION:*:secret:${PREFIX}*"},
+      {"Effect":"Allow","Action":["secretsmanager:PutSecretValue","secretsmanager:CreateSecret"],
+       "Resource":"arn:aws:secretsmanager:$REGION:*:secret:${PREFIX}fix/*"}]}
+
+     Next > name it nexus-livetest-secrets > Create policy.
+  c) EC2 > Instances > this server > Actions > Security > Modify IAM role >
+     nexus-livetest > Update IAM role.
+EOF2
+	read -r -p "  Press Enter when done (or now, and fix it later: the console will say)..." _
+else
+	ok "AWS role: $ROLE"
 fi
-if [ "$ASK_OKX" = yes ]; then
-	if [ "$MODE" = demo ]; then
-		echo "  On okx.com switch to Demo Trading, then create an API key there"
-		echo "  (Read + Trade, no Withdraw). IP binding is optional on demo."
-	else
-		echo "  Use the live-test sub-account's key: Read + Trade, Withdraw OFF,"
-		echo "  bound to this server's IP ${PUBIP:-}. USDT only in the sub-account."
-	fi
-	ask_secret "API key"
-	OKX_KEY="$REPLY"
-	ask_secret "Secret key"
-	OKX_SECRET="$REPLY"
-	ask_secret "Passphrase"
-	OKX_PASS="$REPLY"
-	ok "OKX key received"
-fi
+cat <<EOF2
+
+  Also once: EC2 > Instances > this server > Actions > Instance settings >
+  Modify instance metadata options > Metadata response hop limit: 2 > Save.
+  (Nexus runs in a container and needs one extra hop to reach the role.)
+
+  Then put the OKX key in AWS, on the AWS website (region $REGION):
+  Secrets Manager > Store a new secret > Other type of secret, three rows:
+
+     api_key      the API key from OKX
+     secret_key   the secret key from OKX
+     passphrase   the passphrase you chose on OKX
+
+  Next > Secret name exactly:  $SECRET_NAME  > Next > Next > Store.
+  (To change the key later: open that secret > Retrieve secret value > Edit.)
+
+  The key must be: Read + Trade, Withdraw OFF, bound to IP ${PUBIP:-of this server}.
+EOF2
+read -r -p "  Press Enter to continue (Nexus will check the key when it starts)..." _
 
 # Values made here once and then kept: changing the console key or the
 # database password later would lock you out of what they protect.
@@ -223,8 +232,7 @@ CONFIRM=no
 
 umask 077
 NX_CONFIRM="$CONFIRM" NX_FXC_Q="$FXC_Q" NX_FXC_T="$FXC_T" NX_CHECK_Q="$CHECK_Q" NX_CHECK_T="$CHECK_T" \
-	NX_CONSOLE_KEY="$CONSOLE_KEY" NX_DBPW="$DBPW" NX_OKX_KEY="${OKX_KEY:-}" NX_OKX_SECRET="${OKX_SECRET:-}" \
-	NX_OKX_PASS="${OKX_PASS:-}" python3 - <<'PY'
+	NX_CONSOLE_KEY="$CONSOLE_KEY" NX_DBPW="$DBPW" python3 - <<'PY'
 import os
 e = os.environ
 vals = {
@@ -239,14 +247,12 @@ vals = {
     "POSTGRES_PASSWORD": e["NX_DBPW"],
     "BRIDGE_SECRET_DB_BRIDGE": "postgres://nexus:" + e["NX_DBPW"] + "@postgres:5432/nexus?sslmode=disable",
 }
-okx = {"BRIDGE_SECRET_OKX_LIVE_TEST_API_KEY": os.environ.get("NX_OKX_KEY"),
-       "BRIDGE_SECRET_OKX_LIVE_TEST_SECRET_KEY": os.environ.get("NX_OKX_SECRET"),
-       "BRIDGE_SECRET_OKX_LIVE_TEST_PASSPHRASE": os.environ.get("NX_OKX_PASS")}
-vals.update({k: v for k, v in okx.items() if v})
 src = "live.env" if os.path.exists("live.env") else "live.env.example"
 out, seen = [], set()
 for line in open(src):
     k = line.split("=", 1)[0].strip()
+    if k.startswith("BRIDGE_SECRET_OKX_"):
+        continue  # OKX keys live only in AWS Secrets Manager
     if "=" in line and not line.lstrip().startswith("#") and k in vals:
         out.append(f"{k}='{vals[k]}'\n")
         seen.add(k)
@@ -262,8 +268,7 @@ os.chmod(tmp, 0o600)
 os.replace(tmp, "live.env")
 PY
 umask 022
-ok "secrets saved in live.env (only you can read it)"
-unset OKX_KEY OKX_SECRET OKX_PASS
+ok "local secrets saved in live.env (only you can read it; no OKX key in it)"
 
 # ---------------------------------------------------------------- 6. settings
 python3 - "$MODE" <<'PY'
@@ -304,7 +309,11 @@ if [ "$UP" != yes ]; then
 	$DOCKER compose logs bridge --tail 15 || true
 	die "Nexus did not start. The lines above say why; send them (and this screen) to the developers."
 fi
-ok "Nexus is running"
+if $DOCKER compose logs bridge --since 5m 2>/dev/null | grep -q "setup mode"; then
+	warn "Nexus is up but NOT trading yet: the console's first page says why and what to do."
+else
+	ok "Nexus is running and trading is ready"
+fi
 
 # ---------------------------------------------------------------- 8. login
 bold "7. Your admin login"
@@ -328,6 +337,9 @@ cat <<EOF
   Console:  https://$NAME:8443
   Sign in with the username and one-time password above, then choose your
   own password and set up the authenticator app (guide, Step 6).
+
+  If the console shows "Nexus is not trading", it says why (for example
+  the OKX key) and has a Retry button: no more commands needed.
 
   Next: the checks in Step 7 of the guide, then FXCubic in Step 8 (the
   console's Counterparties page makes the FXCubic passwords).

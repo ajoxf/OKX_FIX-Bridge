@@ -14,6 +14,7 @@ import (
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/ha"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/orders"
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/secrets"
 )
 
 // ConsoleBackend gives the operations console access to a running bridge.
@@ -76,6 +77,9 @@ func (c ConsoleBackend) CancelAll(reason string) int { return c.B.Orders.CancelA
 
 // ReloadRisk re-reads the config file and the console's limits.
 func (c ConsoleBackend) ReloadRisk(by string) error { return c.B.ReloadRisk(by) }
+
+// OpenOrders implements console.Backend.
+func (c ConsoleBackend) OpenOrders() int { return int(c.B.Orders.Stats().Open) }
 
 // ReloadPasswords implements console.Backend.
 func (c ConsoleBackend) ReloadPasswords(by string) error { return c.B.ReloadPasswords(by) }
@@ -149,7 +153,7 @@ func (c ConsoleBackend) Exchanges() []console.ExchangeStatus {
 	}
 	var out []console.ExchangeStatus
 	for _, a := range b.cfg.Accounts {
-		e := console.ExchangeStatus{Name: a.Name, Exchange: "OKX", Environment: env, Domain: b.cfg.OKX.Domain, VaultRef: a.VaultRef,
+		e := console.ExchangeStatus{Name: a.Name, Exchange: "OKX", Environment: env, Domain: b.cfg.OKX.Domain, VaultRef: a.VaultRef, VaultName: b.cfg.Secrets.Prefix + a.VaultRef,
 			OrderLinks: a.OrderLinks, LinksUp: links[a.Name][0], MaxOrdersPer2s: a.MaxOrdersPer2s, CancelAllAfterS: a.CancelAllAfterS,
 			Enabled: a.Enabled, Disabled: killed[a.Name], FreeMarginFloor: a.FreeMarginFloor, Symbols: syms[a.Name]}
 		if e.Symbols == nil {
@@ -168,7 +172,11 @@ func (c ConsoleBackend) Exchanges() []console.ExchangeStatus {
 // TestAccount checks an OKX key: vault entry, private WebSocket login, key
 // permissions and IP binding, position mode, clock offset and balance.
 func (c ConsoleBackend) TestAccount(ctx context.Context, vaultRef string) console.TestReport {
-	b := c.B
+	return testAccount(ctx, c.B.sec, c.B.ep.WSPrivate, c.B.rest, c.B.Clock, vaultRef)
+}
+
+// testAccount runs the Exchanges page's connection test (also in setup mode).
+func testAccount(ctx context.Context, sec secrets.Store, wsPrivate string, rest *okx.RESTClient, clock *okx.Clock, vaultRef string) console.TestReport {
 	rep := console.TestReport{VaultRef: vaultRef, OK: true}
 	add := func(name string, ok bool, detail string) {
 		rep.Checks = append(rep.Checks, console.TestCheck{Name: name, OK: ok, Detail: detail})
@@ -176,26 +184,29 @@ func (c ConsoleBackend) TestAccount(ctx context.Context, vaultRef string) consol
 			rep.OK = false
 		}
 	}
-	if b.sec == nil {
+	if sec == nil {
 		add("vault entry found", false, "no secrets store")
 		return rep
 	}
-	sc, err := b.sec.OKX(vaultRef)
+	if r, ok := sec.(secrets.Refresher); ok {
+		r.Forget(vaultRef) // the key may just have been changed in the vault
+	}
+	sc, err := sec.OKX(vaultRef)
 	if err != nil {
-		add("vault entry found", false, err.Error())
+		add("vault entry found", false, withHint(err))
 		return rep
 	}
 	add("vault entry found", true, "key, secret and passphrase present")
 	cr := okx.Credentials{APIKey: sc.APIKey, SecretKey: sc.SecretKey, Passphrase: sc.Passphrase}
 
-	if err := okx.TestLogin(ctx, b.ep.WSPrivate, cr, b.Clock.Now(), nil); err != nil {
-		add("private WebSocket login", false, err.Error())
+	if err := okx.TestLogin(ctx, wsPrivate, cr, clock.Now(), nil); err != nil {
+		add("private WebSocket login", false, withHint(err))
 	} else {
 		add("private WebSocket login", true, "logged in")
 	}
-	info, err := b.rest.AccountInfo(ctx, cr)
+	info, err := rest.AccountInfo(ctx, cr)
 	if err != nil {
-		add("read account settings", false, err.Error())
+		add("read account settings", false, withHint(err))
 	} else {
 		add("trade permission on", info.Can("trade"), "key permissions: "+info.Perm)
 		add("withdraw permission off", !info.Can("withdraw"), "key permissions: "+info.Perm)
@@ -207,10 +218,10 @@ func (c ConsoleBackend) TestAccount(ctx context.Context, vaultRef string) consol
 		add("key bound to IP addresses", bound, detail)
 		add("position mode net", info.PosMode == okx.PosModeNet, "position mode: "+info.PosMode)
 	}
-	off := b.Clock.Offset()
+	off := clock.Offset()
 	okClock := off < 5*time.Second && off > -5*time.Second
-	add("clock offset to OKX", okClock, fmt.Sprintf("%d ms (last sync %s)", off.Milliseconds(), b.Clock.LastSync().UTC().Format(time.RFC3339)))
-	bal, err := b.rest.Balance(ctx, cr)
+	add("clock offset to OKX", okClock, fmt.Sprintf("%d ms (last sync %s)", off.Milliseconds(), clock.LastSync().UTC().Format(time.RFC3339)))
+	bal, err := rest.Balance(ctx, cr)
 	if err != nil {
 		add("free balance", false, err.Error())
 	} else {
@@ -218,6 +229,14 @@ func (c ConsoleBackend) TestAccount(ctx context.Context, vaultRef string) consol
 		add("free balance", fm.IsPositive(), "free margin (USD): "+fm.StringFixed(2))
 	}
 	return rep
+}
+
+// withHint is the error plus what to do, when there is a hint for it.
+func withHint(err error) string {
+	if h := Hint(err); h != "" {
+		return err.Error() + ". " + h
+	}
+	return err.Error()
 }
 
 // freeMargin is adjEq - imr, or totalEq in simple mode (as the poller).

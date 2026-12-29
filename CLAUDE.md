@@ -148,6 +148,15 @@ Done:
   (`Bridge.ReloadPasswords`, next Logon) and at takeover. Several
   oneZero-format counterparties allowed (unique `target_comp_id`);
   FXCubic connects with its ONEZERO provider (DEVIATIONS #43–44).
+- Setup mode and console restart (agreed: OKX keys typed on the AWS
+  website, never in Nexus): a start-up failure (key refused, secret
+  missing, position mode, AWS unreachable) runs only the console, which
+  shows the problem and a plain-words hint (`bridge.Hint`), tests the key
+  and offers Retry (also every 5 min); admin Restart on Monitor (refused
+  with working orders; exit 0, Docker restarts). Live-test kit on AWS
+  Secrets Manager with `secrets.env_fallback` (`secrets.Chain`), guided
+  `deploy/livetest/setup.sh` (DEVIATIONS #45–47). Next: an Update button
+  (host-side helper) and a `nexus` command.
 
 Still open: hot key rotation without a restart (today: update the
 secret, restart the standby, switch over); the 72 h soak on the business's server; run market data against the real

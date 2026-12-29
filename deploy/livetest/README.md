@@ -11,13 +11,32 @@ technical team is the "Starting Nexus on a live OKX account" document.
 git clone https://github.com/ajoxf/OKX_FIX-Bridge.git && bash OKX_FIX-Bridge/deploy/livetest/setup.sh
 ```
 
-`setup.sh` asks demo or live, the console's web name and the OKX key, then
-installs Docker, gets the console certificate (Let's Encrypt, or self-signed
-if port 80 is closed), writes `live.env` (made-up values for the console key,
+`setup.sh` asks demo or live and the console's web name, then installs
+Docker, gets the console certificate (Let's Encrypt, or self-signed if port
+80 is closed), writes `live.env` (made-up values for the console key,
 database and FIX passwords, kept on every later run), sets `bridge.json` for
 demo or live, starts Nexus and creates the first admin login. Run it again
 at any time, e.g. to switch from demo to live. To install a newer Nexus
 afterwards: `git stash && git pull && git stash pop`, then run it again.
+
+**The OKX key is kept in AWS Secrets Manager**, typed in on the AWS website,
+never in a file on the server (`secrets.provider: aws` with `env_fallback`:
+the database address and console key stay in `live.env`, FIX passwords come
+from AWS or else `live.env`). Once, on the AWS website: an IAM role for the
+server (policy printed by `setup.sh`: read `nexus/livetest/*`, write
+`nexus/livetest/fix/*`), attached to the instance, and the instance's
+metadata hop limit set to 2 (the container needs the extra hop). Then a
+secret named `nexus/livetest/okx/live-test` with three key/value rows
+`api_key`, `secret_key`, `passphrase`.
+
+**If Nexus cannot start trading** (key refused, secret missing, wrong
+position mode, ...) it no longer stops: it runs only the console, in setup
+mode. Every page says "Nexus is not trading" and why, in plain words;
+Exchanges shows the secret's exact name and a Test button; **Retry now**
+starts Nexus again (it also retries every 5 minutes). Nothing trades and no
+FIX port is open meanwhile. Admins also get **Restart** on the Monitor
+(refused while orders are working); Docker's restart policy starts Nexus
+again.
 
 The manual version:
 

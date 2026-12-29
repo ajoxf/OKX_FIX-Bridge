@@ -48,6 +48,14 @@ type Backend interface {
 	ReloadPasswords(by string) error
 	// LogonStatus is each FIX session's state, by TargetCompID.
 	LogonStatus() map[string]LinkLive
+	// OpenOrders is the number of orders working at OKX.
+	OpenOrders() int
+}
+
+// Setup is set when Nexus could not start trading and runs only the
+// console (setup mode): Problem says why, Hint what to do.
+type Setup interface {
+	Problem() (problem, hint string)
 }
 
 // HAStatus is the node's high-availability state.
@@ -67,6 +75,7 @@ type ExchangeStatus struct {
 	Environment     string           `json:"environment"` // live / demo
 	Domain          string           `json:"domain"`
 	VaultRef        string           `json:"vault_ref"`
+	VaultName       string           `json:"vault_name"` // the secret's full name in the vault
 	OrderLinks      int              `json:"order_links"`
 	LinksUp         int              `json:"links_up"`
 	MaxOrdersPer2s  int              `json:"max_orders_per_2s"`
@@ -77,6 +86,9 @@ type ExchangeStatus struct {
 	FreeMarginFloor decimal.Decimal  `json:"free_margin_floor"`
 	AccountAsOf     *time.Time       `json:"account_as_of,omitempty"`
 	Symbols         []string         `json:"symbols"`
+	// Problem: why this account is not trading (setup mode), Hint: what to do.
+	Problem string `json:"problem,omitempty"`
+	Hint    string `json:"hint,omitempty"`
 }
 
 // TestReport is the result of an account connection test.
@@ -120,6 +132,11 @@ type Options struct {
 	// passwords cannot be changed here). VaultName says where, for the page.
 	SecretWriter secrets.Writer
 	VaultName    string
+	// Setup is non-nil in setup mode (Nexus not trading; see Setup).
+	Setup Setup
+	// Restart stops Nexus cleanly so the container restarts it (nil: the
+	// console offers no restart).
+	Restart func(by string)
 }
 
 // EnvInfo names the environment for the page band.
@@ -338,6 +355,8 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /api/ha", c.authed(PermView, false, func(w http.ResponseWriter, _ *http.Request, _ *caller) {
 		writeJSON(w, 200, c.o.Backend.HA())
 	}))
+	mux.HandleFunc("GET /api/node", c.authed(PermView, false, c.node))
+	mux.HandleFunc("POST /api/node/restart", c.authed(PermHA, false, c.restart))
 	mux.HandleFunc("POST /api/ha/demote", c.authed(PermHA, false, c.demote))
 	mux.HandleFunc("POST /api/ha/promote", c.authed(PermHA, false, c.promote))
 
@@ -1375,4 +1394,47 @@ func (c *Console) userResetTOTP(w http.ResponseWriter, r *http.Request, who *cal
 	_ = c.o.Store.DeleteUserSessions(r.Context(), u.ID)
 	c.audit(r, who, "", "", "user.reset-authenticator", u.Username, "ok", nil)
 	writeJSON(w, 200, map[string]string{"status": "the user sets up a new authenticator at next login"})
+}
+
+// node is the node's state for every page: setup mode (and why), and
+// whether a restart is offered.
+func (c *Console) node(w http.ResponseWriter, _ *http.Request, _ *caller) {
+	out := map[string]any{"setup": false, "can_restart": c.o.Restart != nil, "open_orders": c.o.Backend.OpenOrders()}
+	if c.o.Setup != nil {
+		p, h := c.o.Setup.Problem()
+		out["setup"], out["problem"], out["hint"] = true, p, h
+	}
+	writeJSON(w, 200, out)
+}
+
+// restart stops Nexus cleanly; Docker starts it again (restart policy).
+// Refused while orders are working at OKX.
+func (c *Console) restart(w http.ResponseWriter, r *http.Request, who *caller) {
+	var in struct {
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &in); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if strings.TrimSpace(in.Reason) == "" {
+		fail(w, 400, "give a reason")
+		return
+	}
+	if c.o.Restart == nil {
+		fail(w, 400, "this Nexus cannot restart itself from the console")
+		return
+	}
+	if n := c.o.Backend.OpenOrders(); n > 0 {
+		c.audit(r, who, "", "", "node.restart", c.o.Node, "refused", map[string]any{"reason": in.Reason, "open_orders": n})
+		fail(w, 409, fmt.Sprintf("%d orders are working at OKX: cancel them first (Monitor > Cancel all orders), then restart", n))
+		return
+	}
+	c.audit(r, who, "", "", "node.restart", c.o.Node, "ok", map[string]any{"reason": in.Reason})
+	writeJSON(w, 200, map[string]string{"status": "restarting"})
+	by := who.user.Username
+	go func() {
+		time.Sleep(300 * time.Millisecond) // let the answer reach the browser
+		c.o.Restart(by)
+	}()
 }

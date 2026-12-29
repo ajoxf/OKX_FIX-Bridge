@@ -197,6 +197,10 @@ tr.click:hover td { background: var(--hover); }
 .banner.bad { background: rgba(239, 93, 85, .12); border-color: var(--bad); color: var(--bad-text); }
 .banner.warn { background: rgba(227, 166, 59, .12); border-color: var(--warn); color: var(--warn-text); }
 .banner.ok { background: rgba(63, 191, 136, .12); border-color: var(--ok); }
+.setupbar { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+.setupbar button { margin-left: auto; }
+.panel .lead { font-size: 15px; color: var(--text); margin: 0 0 .8rem; }
+.errtext { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); padding: .6rem .7rem; margin: 0; color: var(--muted); }
 .grid > .banner { grid-column: 1 / -1; margin: 0; }
 
 /* ---------- message log ---------- */
