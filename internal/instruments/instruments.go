@@ -74,6 +74,9 @@ func (s *Service) Load(ctx context.Context) error {
 		if sp.InstType != in.InstType {
 			return fmt.Errorf("instrument %s is %s on OKX, config says %s", in.InstID, sp.InstType, in.InstType)
 		}
+		if sp.Problem != "" {
+			return fmt.Errorf("instrument %s (%s) cannot be traded through Nexus: %s", in.InstID, in.HubSymbol, sp.Problem)
+		}
 		e := Entry{Config: in, Spec: sp}
 		byHub[in.HubSymbol] = e
 		byInst[in.InstID] = e

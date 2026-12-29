@@ -21,6 +21,11 @@ type InstrumentSpec struct {
 	CtVal    decimal.Decimal // SWAP/FUTURES: base units per contract
 	CtValCcy string
 	CtType   string // linear, inverse
+	// Problem says why Nexus cannot trade this instrument (e.g. an inverse
+	// contract, or a field OKX left empty); "" when it can. The list OKX
+	// returns covers every instrument of a type, most of them not
+	// configured, so one unusable instrument must not stop the others.
+	Problem string
 }
 
 type rawInstrument struct {
@@ -44,27 +49,33 @@ func ParseInstruments(data json.RawMessage) ([]InstrumentSpec, error) {
 	out := make([]InstrumentSpec, 0, len(raw))
 	for _, r := range raw {
 		s := InstrumentSpec{InstID: r.InstID, InstType: r.InstType, State: r.State, CtValCcy: r.CtValCcy, CtType: r.CtType}
-		var err error
-		if s.TickSz, err = decimal.NewFromString(r.TickSz); err != nil {
-			return nil, fmt.Errorf("%s tickSz: %w", r.InstID, err)
-		}
-		if s.LotSz, err = decimal.NewFromString(r.LotSz); err != nil {
-			return nil, fmt.Errorf("%s lotSz: %w", r.InstID, err)
-		}
-		if s.MinSz, err = decimal.NewFromString(r.MinSz); err != nil {
-			return nil, fmt.Errorf("%s minSz: %w", r.InstID, err)
-		}
-		if r.CtVal != "" {
-			if s.CtVal, err = decimal.NewFromString(r.CtVal); err != nil {
-				return nil, fmt.Errorf("%s ctVal: %w", r.InstID, err)
-			}
-		}
-		if err := s.Validate(); err != nil {
-			return nil, err
+		if err := s.parseNumbers(r); err != nil {
+			s.Problem = err.Error()
+		} else if err := s.Validate(); err != nil {
+			s.Problem = err.Error()
 		}
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+func (s *InstrumentSpec) parseNumbers(r rawInstrument) error {
+	var err error
+	if s.TickSz, err = decimal.NewFromString(r.TickSz); err != nil {
+		return fmt.Errorf("%s tickSz %q: %w", r.InstID, r.TickSz, err)
+	}
+	if s.LotSz, err = decimal.NewFromString(r.LotSz); err != nil {
+		return fmt.Errorf("%s lotSz %q: %w", r.InstID, r.LotSz, err)
+	}
+	if s.MinSz, err = decimal.NewFromString(r.MinSz); err != nil {
+		return fmt.Errorf("%s minSz %q: %w", r.InstID, r.MinSz, err)
+	}
+	if r.CtVal != "" {
+		if s.CtVal, err = decimal.NewFromString(r.CtVal); err != nil {
+			return fmt.Errorf("%s ctVal %q: %w", r.InstID, r.CtVal, err)
+		}
+	}
+	return nil
 }
 
 // Validate checks the spec is usable for conversion.

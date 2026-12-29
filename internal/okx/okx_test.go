@@ -29,10 +29,18 @@ func TestParseInstruments(t *testing.T) {
 	}
 }
 
-func TestParseInstrumentsRejectsInverse(t *testing.T) {
-	raw := json.RawMessage(`[{"instId":"BTC-USD-SWAP","instType":"SWAP","state":"live","tickSz":"0.1","lotSz":"1","minSz":"1","ctVal":"100","ctValCcy":"USD","ctType":"inverse"}]`)
-	if _, err := ParseInstruments(raw); err == nil {
-		t.Fatal("inverse contracts must be rejected")
+// OKX lists every instrument of a type; one Nexus cannot trade (inverse, or
+// a field left empty) is marked, not fatal, so the others still load.
+func TestParseInstrumentsMarksUnusable(t *testing.T) {
+	raw := json.RawMessage(`[{"instId":"BTC-USD-SWAP","instType":"SWAP","state":"live","tickSz":"0.1","lotSz":"1","minSz":"1","ctVal":"100","ctValCcy":"USD","ctType":"inverse"},
+	                         {"instId":"NEW-USDT-SWAP","instType":"SWAP","state":"preopen","tickSz":"","lotSz":"1","minSz":"1","ctVal":"1","ctValCcy":"NEW","ctType":"linear"},
+	                         {"instId":"BTC-USDT-SWAP","instType":"SWAP","state":"live","tickSz":"0.1","lotSz":"0.01","minSz":"0.01","ctVal":"0.01","ctValCcy":"BTC","ctType":"linear"}]`)
+	specs, err := ParseInstruments(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(specs) != 3 || !strings.Contains(specs[0].Problem, "inverse") || !strings.Contains(specs[1].Problem, "tickSz") || specs[2].Problem != "" {
+		t.Fatalf("specs: %+v", specs)
 	}
 }
 
