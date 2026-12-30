@@ -841,3 +841,51 @@ func TestOrderLog(t *testing.T) {
 		t.Fatalf("dup: %+v", dup)
 	}
 }
+
+func TestSpotBuyGrossedUpForFee(t *testing.T) {
+	f := newFixture(t)
+	f.r.d.SpotFee = func(string, okx.InstrumentSpec) (decimal.Decimal, bool) { return d("0.001"), true }
+	// Full fill: OKX buys 1/0.999 (on the lot); the client sees exactly 1.
+	f.submit(ioc("c1", "BTCUSD", "buy", "1", "50000"))
+	if a := f.gw.sent[0]; a.Sz != "1.00100101" {
+		t.Fatalf("sent sz %s, want 1.00100101", a.Sz)
+	}
+	id := f.okxID()
+	f.ack("1")
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "1", State: "filled", AccFillSz: "1.00100101", FillSz: "1.00100101", FillPx: "50000", AvgPx: "50000", TradeID: "t1"})
+	if r := f.rep.last(); r.OrdStatus != StatusFilled || r.CumQty != "1" || r.LastQty != "1" || r.LeavesQty != "0" {
+		t.Fatalf("full fill report %+v", r)
+	}
+
+	// Partial fill then cancel: scaled down, never more than the account holds.
+	f.submit(ioc("c2", "BTCUSD", "buy", "1", "50000"))
+	id = f.okxID()
+	f.ack("2")
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "2", State: "partially_filled", AccFillSz: "0.5", FillSz: "0.5", FillPx: "50000", AvgPx: "50000", TradeID: "t2"})
+	f.r.onUpdate(okx.OrderUpdate{ClOrdID: id, OrdID: "2", State: "canceled", AccFillSz: "0.5", AvgPx: "50000", CancelSource: "14"})
+	var cum decimal.Decimal
+	for _, r := range f.rep.got {
+		if r.ClOrdID == "c2" && r.CumQty != "" {
+			cum = d(r.CumQty)
+		}
+	}
+	held := d("0.5").Mul(d("0.999")) // what the account received after the fee
+	if !cum.IsPositive() || cum.GreaterThan(held) || f.rep.last().OrdStatus != StatusCanceled {
+		t.Fatalf("partial: reported %s, account holds %s; last %+v", cum, held, f.rep.last())
+	}
+
+	// Sells and swaps are not grossed up.
+	f.submit(ioc("c3", "BTCUSD", "sell", "1", "50000"))
+	f.submit(ioc("c4", "BTCUSD.perp", "buy", "1", "50000"))
+	if a, b := f.gw.sent[2], f.gw.sent[3]; a.Sz != "1.00000000" || b.Sz != "100.00" {
+		t.Fatalf("sell %s swap %s", a.Sz, b.Sz)
+	}
+
+	// Fee unknown: spot buys are refused, nothing sent.
+	f.r.d.SpotFee = func(string, okx.InstrumentSpec) (decimal.Decimal, bool) { return decimal.Zero, false }
+	n := len(f.gw.sent)
+	f.submit(ioc("c5", "BTCUSD", "buy", "1", "50000"))
+	if len(f.gw.sent) != n || !strings.Contains(f.rep.last().Text, "fee rate") {
+		t.Fatalf("unknown fee: %+v", f.rep.last())
+	}
+}

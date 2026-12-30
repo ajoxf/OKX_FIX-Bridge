@@ -19,14 +19,16 @@ type InstrumentSpec struct {
 	// requires it instead of instId on WebSocket order, amend and cancel
 	// requests; it can differ between live and demo trading.
 	InstIDCode int64
-	InstType   string // SPOT, SWAP, FUTURES
-	State      string // live, suspend, preopen, test
-	TickSz     decimal.Decimal
-	LotSz      decimal.Decimal // SPOT: base units; SWAP/FUTURES: contracts
-	MinSz      decimal.Decimal // same unit as LotSz
-	CtVal      decimal.Decimal // SWAP/FUTURES: base units per contract
-	CtValCcy   string
-	CtType     string // linear, inverse
+	// FeeGroup is OKX's fee group of the instrument (groupId), "" if none.
+	FeeGroup string
+	InstType string // SPOT, SWAP, FUTURES
+	State    string // live, suspend, preopen, test
+	TickSz   decimal.Decimal
+	LotSz    decimal.Decimal // SPOT: base units; SWAP/FUTURES: contracts
+	MinSz    decimal.Decimal // same unit as LotSz
+	CtVal    decimal.Decimal // SWAP/FUTURES: base units per contract
+	CtValCcy string
+	CtType   string // linear, inverse
 	// Problem says why Nexus cannot trade this instrument (e.g. an inverse
 	// contract, or a field OKX left empty); "" when it can. The list OKX
 	// returns covers every instrument of a type, most of them not
@@ -37,6 +39,7 @@ type InstrumentSpec struct {
 type rawInstrument struct {
 	InstID     string          `json:"instId"`
 	InstIDCode json.RawMessage `json:"instIdCode"`
+	GroupID    json.RawMessage `json:"groupId"`
 	InstType   string          `json:"instType"`
 	State      string          `json:"state"`
 	TickSz     string          `json:"tickSz"`
@@ -56,7 +59,10 @@ func ParseInstruments(data json.RawMessage) ([]InstrumentSpec, error) {
 	out := make([]InstrumentSpec, 0, len(raw))
 	for _, r := range raw {
 		s := InstrumentSpec{InstID: r.InstID, InstType: r.InstType, State: r.State, CtValCcy: r.CtValCcy, CtType: r.CtType,
-			InstIDCode: parseCode(r.InstIDCode)}
+			InstIDCode: parseCode(r.InstIDCode), FeeGroup: strings.Trim(strings.TrimSpace(string(r.GroupID)), `"`)}
+		if s.FeeGroup == "null" {
+			s.FeeGroup = ""
+		}
 		if err := s.parseNumbers(r); err != nil {
 			s.Problem = err.Error()
 		} else if err := s.Validate(); err != nil {

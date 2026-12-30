@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/console"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
@@ -224,7 +226,8 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 			h, err = (ConsoleBackend{B: br}).FillHistory(t.Context(), console.FillQuery{From: started.Add(-24 * time.Hour), To: time.Now().Add(time.Hour), Symbol: "BTC-USDT"})
 			n := 0
 			for _, r := range h.Rows {
-				if r.ClOrdID == "m-buy" && !r.Time.Before(started) && r.Liquidity == "taker" && r.FeeCcy == "BTC" && r.Qty == "0.0001" && r.Client == client {
+				if r.ClOrdID == "m-buy" && !r.Time.Before(started) && r.Liquidity == "taker" && r.FeeCcy == "BTC" && r.Client == client &&
+					decimal.RequireFromString(r.Qty).GreaterThan(decimal.RequireFromString("0.0001")) { // OKX's quantity: the client's plus the fee cover (DEVIATIONS #50)
 					n++
 				}
 			}

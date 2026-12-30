@@ -1002,3 +1002,15 @@ func noInstIDCode(id, op, clOrdID string) okx.OpResponse {
 	return okx.OpResponse{ID: id, Op: op, Code: "1", Msg: "Parameter instIdCode can not be empty.",
 		Data: []okx.OpResult{{ClOrdID: clOrdID, SCode: "50014", SMsg: "Parameter instIdCode can not be empty."}}}
 }
+
+// serveTradeFee answers GET /api/v5/account/trade-fee: the fake's spot
+// rates in OKX's form (negative = commission), one fee group.
+func (s *Server) serveTradeFee(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.signedOK(r); !ok {
+		unauthorized(w, r)
+		return
+	}
+	t, m := TakerRate.Neg().String(), MakerRate.Neg().String()
+	writeEnvelope(w, "0", "", []map[string]any{{"instType": r.URL.Query().Get("instType"), "level": "Lv1", "taker": t, "maker": m,
+		"feeGroup": []map[string]string{{"groupId": "1", "taker": t, "maker": m}}}})
+}

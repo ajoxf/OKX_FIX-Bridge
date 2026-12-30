@@ -64,6 +64,7 @@ type jNewRec struct {
 	OKXID   string
 	OKXType string
 	Base    decimal.Decimal
+	OKXBase decimal.Decimal `json:",omitempty"` // grossed-up spot buy sent to OKX
 	Sent    time.Time
 	Account string `json:",omitempty"` // OKX sub-account (route)
 }
@@ -76,6 +77,7 @@ type jPendRec struct {
 	NewQty  decimal.Decimal
 	NewPx   decimal.Decimal
 	NewBase decimal.Decimal
+	NewOKX  decimal.Decimal `json:",omitempty"`
 	HubKey  string
 }
 
@@ -325,6 +327,7 @@ type jOrderState struct {
 	OrdID   string
 	AvgPx   string
 	CumBase decimal.Decimal
+	OKXCum  decimal.Decimal `json:",omitempty"`
 	FillSum decimal.Decimal
 	Trades  []string
 	Status  byte
@@ -357,8 +360,8 @@ func (r *Router) snapshot() error {
 			recs = append(recs, jSnapRec{})
 			last = &recs[len(recs)-1]
 		}
-		st := jOrderState{New: jNewRec{N: o.in, OKXID: o.okxID, OKXType: o.okxType, Base: o.baseQty, Sent: o.sentAt, Account: o.account},
-			HubKeys: o.hubKeys, OrdID: o.ordID, AvgPx: o.avgPx, CumBase: o.cumBase, FillSum: o.fillSum,
+		st := jOrderState{New: jNewRec{N: o.in, OKXID: o.okxID, OKXType: o.okxType, Base: o.baseQty, OKXBase: o.okxBase, Sent: o.sentAt, Account: o.account},
+			HubKeys: o.hubKeys, OrdID: o.ordID, AvgPx: o.avgPx, CumBase: o.cumBase, OKXCum: o.okxCum, FillSum: o.fillSum,
 			Status: o.status, Acked: o.acked, SentNew: o.sentNew}
 		for t := range o.trades {
 			st.Trades = append(st.Trades, t)
@@ -394,7 +397,7 @@ func (r *Router) applySnapshot(v jSnapRec) {
 			if acct == "" {
 				acct = ent.Config.Account
 			}
-			o = &order{in: st.New.N, ent: ent, account: acct, okxID: st.New.OKXID, okxType: st.New.OKXType, baseQty: st.New.Base,
+			o = &order{in: st.New.N, ent: ent, account: acct, okxID: st.New.OKXID, okxType: st.New.OKXType, baseQty: st.New.Base, okxBase: st.New.OKXBase,
 				sentAt: st.New.Sent, ackDeadline: st.New.Sent.Add(r.cfg.AckTimeout)}
 			r.byOKX[o.okxID] = o
 		}
@@ -403,6 +406,7 @@ func (r *Router) applySnapshot(v jSnapRec) {
 			r.byHub[k] = o
 		}
 		o.ordID, o.avgPx, o.cumBase, o.fillSum = st.OrdID, st.AvgPx, st.CumBase, st.FillSum
+		o.okxBase, o.okxCum = st.New.OKXBase, st.OKXCum
 		o.status, o.acked, o.sentNew, o.final = st.Status, st.Acked, st.SentNew, false
 		o.trades = map[string]bool{}
 		for _, t := range st.Trades {
@@ -594,7 +598,7 @@ func (r *Router) replayOne(rec JournalRecord) (*Outbox, error) {
 		if acct == "" {
 			acct = ent.Config.Account
 		}
-		o := &order{in: v.N, ent: ent, account: acct, okxID: v.OKXID, okxType: v.OKXType, baseQty: v.Base, trades: map[string]bool{},
+		o := &order{in: v.N, ent: ent, account: acct, okxID: v.OKXID, okxType: v.OKXType, baseQty: v.Base, okxBase: v.OKXBase, trades: map[string]bool{},
 			sentAt: v.Sent, ackDeadline: v.Sent.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
 		r.byOKX[v.OKXID] = o
 		r.byHub[key] = o
@@ -627,7 +631,7 @@ func (r *Router) replayOne(rec JournalRecord) (*Outbox, error) {
 		if !ok {
 			return nil, nil
 		}
-		o.pend = &pending{kind: v.Kind[0], id: v.ID, clOrdID: v.ClOrdID, newQty: v.NewQty, newPx: v.NewPx, newBase: v.NewBase}
+		o.pend = &pending{kind: v.Kind[0], id: v.ID, clOrdID: v.ClOrdID, newQty: v.NewQty, newPx: v.NewPx, newBase: v.NewBase, newOKX: v.NewOKX}
 		r.reqs[v.ID] = o
 		if v.HubKey != "" {
 			r.byHub[v.HubKey] = o

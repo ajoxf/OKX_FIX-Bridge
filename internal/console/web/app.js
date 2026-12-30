@@ -588,7 +588,14 @@ function monitorPanels(m, msgs) {
   { wide: true }));
 
   const pos = (m.positions && m.positions.by_account) || [];
-  out.push(el("div", { class: "split wide" },
+  const bal = [];
+  for (const [acct, snap] of Object.entries(m.accounts || {})) {
+    for (const [ccy, v] of Object.entries(snap.Cash || {})) {
+      if (v && v !== "0") bal.push({ acct, ccy, v, at: snap.Time });
+    }
+  }
+  bal.sort((a, b) => (a.acct + a.ccy).localeCompare(b.acct + b.ccy));
+  out.push(el("div", { class: "row3" },
     panel("Risk controls", el("div", null,
       killPanel(kills),
       el("p", { class: "muted small", text: "A kill switch rejects new orders in its scope (symbol, client, account or all) and cancels its working orders at OKX. Cancel all orders cancels every working order but still accepts new ones." })),
@@ -600,7 +607,14 @@ function monitorPanels(m, msgs) {
       { label: "Working buy", num: true, get: (p) => p.WorkingBuy },
       { label: "Working sell", num: true, get: (p) => p.WorkingSell },
       { label: "Updated", get: (p) => ago(p.AsOf) },
-    ], pos, { empty: "No positions." }))));
+    ], pos, { empty: "No positions." })),
+    panel("OKX balances", el("div", null, table([
+      { label: "Account", get: (b) => b.acct },
+      { label: "Coin", get: (b) => b.ccy },
+      { label: "Balance", num: true, get: (b) => b.v },
+      { label: "Updated", get: (b) => ago(b.at) },
+    ], bal, { empty: "No balances read yet." }),
+    el("p", { class: "muted small", text: "Coins held on each OKX account, read every 5 seconds. Spot buys include OKX's fee, which OKX takes in the coin bought, so small amounts can remain after positions are closed." })))));
 
   out.push(panel("Working orders at OKX", table([
     { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/hubsim"
 )
 
@@ -83,10 +85,14 @@ func TestOrderIOCPartialThenCanceled(t *testing.T) {
 	if execTypes(xs) != "0F4" {
 		t.Fatalf("exec types = %s: %+v", execTypes(xs), xs)
 	}
-	if xs[1].LastQty != "0.75" || xs[1].OrdStatus != "1" || xs[1].LeavesQty != "0.25" {
+	// A spot buy goes to OKX with its fee added (DEVIATIONS #50): OKX's 0.75
+	// is reported scaled back to the client, never more than the account got.
+	part := decimal.RequireFromString(xs[1].LastQty)
+	if part.GreaterThan(decimal.RequireFromString("0.75").Mul(decimal.RequireFromString("0.999"))) || part.LessThan(decimal.RequireFromString("0.749")) ||
+		xs[1].OrdStatus != "1" || !part.Add(decimal.RequireFromString(xs[1].LeavesQty)).Equal(decimal.NewFromInt(1)) {
 		t.Fatalf("partial = %+v", xs[1])
 	}
-	if c := xs[2]; c.CumQty != "0.75" || c.LeavesQty != "0" || !strings.Contains(c.Text, "IOC") {
+	if c := xs[2]; c.CumQty != xs[1].LastQty || c.LeavesQty != "0" || !strings.Contains(c.Text, "IOC") {
 		t.Fatalf("cancel = %+v", c)
 	}
 }
