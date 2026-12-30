@@ -54,12 +54,67 @@ type orderView struct {
 	SlipBps string `json:"slip_bps,omitempty"`
 	SlipAmt string `json:"slip_amount,omitempty"`
 	SlipCcy string `json:"slip_ccy,omitempty"`
+	// OKX fees of the order's fills ("-0.000001 BTC"; negative = paid) and
+	// maker / taker / mixed.
+	Fee       string `json:"fee,omitempty"`
+	Liquidity string `json:"liquidity,omitempty"`
 }
 
-func viewOrders(rows []orders.OrderRow) []orderView {
+// orderFees totals the fees and liquidity of each order's fills, by ClOrdID.
+type orderFee struct {
+	fees         map[string]decimal.Decimal
+	maker, taker int
+}
+
+func feesByOrder(fills []FillRow) map[string]*orderFee {
+	m := map[string]*orderFee{}
+	for _, f := range fills {
+		if f.ClOrdID == "" {
+			continue
+		}
+		x := m[f.ClOrdID]
+		if x == nil {
+			x = &orderFee{fees: map[string]decimal.Decimal{}}
+			m[f.ClOrdID] = x
+		}
+		if v, err := decimal.NewFromString(f.Fee); err == nil && f.FeeCcy != "" {
+			x.fees[f.FeeCcy] = x.fees[f.FeeCcy].Add(v)
+		}
+		switch f.Liquidity {
+		case "maker":
+			x.maker++
+		case "taker":
+			x.taker++
+		}
+	}
+	return m
+}
+
+func (x *orderFee) text() (fee, liq string) {
+	var parts []string
+	for c, v := range x.fees {
+		parts = append(parts, v.String()+" "+c)
+	}
+	sort.Strings(parts)
+	fee = strings.Join(parts, ", ")
+	switch {
+	case x.maker > 0 && x.taker > 0:
+		liq = "mixed"
+	case x.maker > 0:
+		liq = "maker"
+	case x.taker > 0:
+		liq = "taker"
+	}
+	return fee, liq
+}
+
+func viewOrders(rows []orders.OrderRow, fees map[string]*orderFee) []orderView {
 	out := make([]orderView, len(rows))
 	for i, o := range rows {
 		out[i].OrderRow = o
+		if x := fees[o.ClOrdID]; x != nil && o.Filled != "0" && o.Filled != "" {
+			out[i].Fee, out[i].Liquidity = x.text()
+		}
 		if s, ok := slipOf(o); ok {
 			out[i].SlipBps, out[i].SlipAmt, out[i].SlipCcy = s.Bps.String(), s.Amount.Round(8).String(), s.Ccy
 		}
