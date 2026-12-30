@@ -89,7 +89,7 @@ const pill = (cls, text) => el("span", { class: "pill " + cls, text });
 const n = (v) => (v === undefined || v === null || v === "" ? "—" : String(v));
 
 function table(cols, rows, opts = {}) {
-  const head = el("tr", null, cols.map((c) => el("th", { class: c.num ? "num" : "", text: c.label, title: c.title || null })));
+  const head = el("tr", null, cols.map((c) => el("th", { class: ((c.num ? "num " : "") + (c.w ? "w-" + c.w : "")).trim(), text: c.label, title: c.title || null })));
   const cellClass = (c) => (c.num ? "num " : "") + (c.cls || "");
   const body = rows.length
     ? rows.map((r) => {
@@ -103,7 +103,7 @@ function table(cols, rows, opts = {}) {
         return tr;
       })
     : [el("tr", null, el("td", { class: "empty", colspan: cols.length, text: opts.empty || "Nothing to show." }))];
-  return el("div", { class: "scroll" }, el("table", null, el("thead", null, head), el("tbody", null, body)));
+  return el("div", { class: "scroll" }, el("table", opts.fixed ? { class: "fixed" } : null, el("thead", null, head), el("tbody", null, body)));
 }
 
 function panel(title, body, opts = {}) {
@@ -504,19 +504,21 @@ function monitorView(main) {
 
 // pricesTable renders the Monitor's price rows; refreshed every 300 ms.
 function pricesTable(m) {
+  // Fixed layout: every column keeps the width set on its header, whatever the cells hold.
   return table([
-    { label: "Symbol", get: (q) => q.symbol },
-    (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
-    { label: "Bid", num: true, cls: "bid", get: (q) => fmtPx(q.bid) },
-    { label: "Ask", num: true, cls: "ask", get: (q) => fmtPx(q.ask) },
-    { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
-    { label: "OKX → Nexus (ms)", num: true, title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
-    { label: "Nexus → FIX (ms)", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
-    { label: "From OKX / s", num: true, title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
-    { label: "To FIX / s", num: true, title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
-    { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
-    { label: "Subscribers", num: true, get: (q) => q.subscribers },
-  ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." });
+    { label: "Symbol", w: "sym", get: (q) => q.symbol },
+    (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", w: "sym", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
+    { label: "Bid", num: true, w: "px", cls: "bid", get: (q) => fmtPx(q.bid) },
+    { label: "Ask", num: true, w: "px", cls: "ask", get: (q) => fmtPx(q.ask) },
+    { label: "State", w: "state", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale") : pill("dim", "waiting")),
+      title: "live: streaming. stale: no OKX update for the stale limit, price withdrawn from counterparties until OKX updates it. waiting: no price yet." },
+    { label: "OKX → Nexus (ms)", num: true, w: "ms", title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
+    { label: "Nexus → FIX (ms)", num: true, w: "ms", title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
+    { label: "From OKX / s", num: true, w: "rate", title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
+    { label: "To FIX / s", num: true, w: "rate", title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
+    { label: "Last sent", w: "time", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
+    { label: "Subscribers", num: true, w: "rate", get: (q) => q.subscribers },
+  ].filter(Boolean), m.quotes || [], { fixed: true, empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." });
 }
 
 // pnl shows a profit or loss with its sign and colour.

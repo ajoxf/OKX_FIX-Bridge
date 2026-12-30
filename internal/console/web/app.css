@@ -286,3 +286,14 @@ pre.logtext { font-family: var(--mono); font-size: 12px; line-height: 1.5; backg
 
 td span.pos { color: var(--ok); }
 td span.neg { color: var(--bad); }
+
+/* Monitor prices: fixed table layout, so widths come from the header row only
+   and nothing moves when a price, a latency or the State pill changes. */
+table.fixed { table-layout: fixed; min-width: 72rem; }
+table.fixed td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+th.w-sym { width: auto; }
+th.w-px { width: 9rem; }
+th.w-state { width: 6.5rem; }
+th.w-ms { width: 9.5rem; }
+th.w-rate { width: 7rem; }
+th.w-time { width: 8rem; }
