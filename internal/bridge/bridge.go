@@ -232,6 +232,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	// Order entry: one pool of logged-in private WS links per OKX account.
 	creds := map[string]okx.Credentials{}
 	posModes := map[string]string{}
+	spotMargin := map[string]bool{}
 	gateways := map[string]orders.Gateway{}
 	b.Links = map[string]*okx.LinkPool{}
 	for _, a := range c.Accounts {
@@ -245,12 +246,17 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		}
 		creds[a.Name] = okx.Credentials{APIKey: cr.APIKey, SecretKey: cr.SecretKey, Passphrase: cr.Passphrase}
 		cfgCtx, cancelCfg := context.WithTimeout(ctx, 15*time.Second)
-		pm, err := rest.AccountConfig(cfgCtx, creds[a.Name])
+		info, err := rest.AccountInfo(cfgCtx, creds[a.Name])
 		cancelCfg()
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("account %s: read OKX account config: %w", a.Name, err)
 		}
+		pm := info.PosMode
+		// Multi-currency and portfolio margin refuse spot orders in cash
+		// mode: spot goes as cross margin there (sells borrow the coin).
+		spotMargin[a.Name] = info.AcctLv == "3" || info.AcctLv == "4"
+		o.Logger.Info("okx account mode", "account", a.Name, "acct_lv", info.AcctLv, "pos_mode", pm, "spot_margin", spotMargin[a.Name])
 		if pm != okx.PosModeNet {
 			cancel()
 			return nil, fmt.Errorf("account %s is in OKX position mode %q; the bridge requires net_mode", a.Name, pm)
@@ -297,9 +303,10 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		Retain: c.Orders.Retain.Duration, FillsLookback: c.Orders.FillsLookback.Duration,
 	}, orders.Deps{
 		Instruments: inst, Prices: eng, Gateways: gateways,
-		PosMode: func(acct string) string { return posModes[acct] },
-		SpotFee: b.fees.get,
-		Lookup:  lk, RESTCancel: lk,
+		PosMode:    func(acct string) string { return posModes[acct] },
+		SpotFee:    b.fees.get,
+		SpotMargin: func(acct string) bool { return spotMargin[acct] },
+		Lookup:     lk, RESTCancel: lk,
 		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
 		AccountLimit: acctLimits, Observe: b.metrics.observe, RequireAccountState: true,
 		NoOKXRateLimits: o.LoadTestNoRateLimits, OKXNow: clock.Now,

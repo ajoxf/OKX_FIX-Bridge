@@ -418,6 +418,22 @@ func (s *Server) placeOrder(acct, id string, a okx.OrderArgs, write func([]byte)
 		_ = write(b)
 		return
 	}
+	if spot := len(strings.Split(a.InstID, "-")) == 2; spot && (s.AcctLv == "3" || s.AcctLv == "4") {
+		var bad string
+		switch {
+		case a.TdMode == "cash":
+			bad = "Parameter tdMode  error" // OKX: cash is not a trade mode in multi-currency / portfolio margin
+		case a.OrdType == okx.OrdMarket && a.Side == okx.Buy:
+			bad = "fake: margin market buy sizes are in the quote currency" // Nexus must not send these
+		case a.TgtCcy != "":
+			bad = "Parameter tgtCcy error"
+		}
+		if bad != "" {
+			b, _ := json.Marshal(okx.OpResponse{ID: id, Op: "order", Code: "1", Data: []okx.OpResult{{ClOrdID: a.ClOrdID, SCode: "51000", SMsg: bad}}})
+			_ = write(b)
+			return
+		}
+	}
 	sz, err1 := decimal.NewFromString(a.Sz)
 	if err1 != nil || !sz.IsPositive() {
 		b, _ := json.Marshal(okx.OpResponse{ID: id, Op: "order", Code: "1", Data: []okx.OpResult{{ClOrdID: a.ClOrdID, SCode: "51000", SMsg: "Parameter sz error"}}})
@@ -678,8 +694,12 @@ func (s *Server) serveAccountConfig(w http.ResponseWriter, r *http.Request) {
 		unauthorized(w, r)
 		return
 	}
+	lv := s.AcctLv
+	if lv == "" {
+		lv = "2"
+	}
 	writeEnvelope(w, "0", "", []map[string]string{{"posMode": okx.PosModeNet, "uid": "100000001",
-		"label": "nexus-fake", "perm": "read_only,trade", "ip": "203.0.113.10", "acctLv": "2"}})
+		"label": "nexus-fake", "perm": "read_only,trade", "ip": "203.0.113.10", "acctLv": lv}})
 }
 
 func opResp(id, op, clOrdID string, res okx.OpResult) okx.OpResponse {

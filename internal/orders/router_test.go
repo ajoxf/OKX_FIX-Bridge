@@ -889,3 +889,30 @@ func TestSpotBuyGrossedUpForFee(t *testing.T) {
 		t.Fatalf("unknown fee: %+v", f.rep.last())
 	}
 }
+
+func TestSpotInMarginAccount(t *testing.T) {
+	f := newFixture(t)
+	f.r.d.SpotMargin = func(string) bool { return true }
+	// Market sell: cross margin, size in the coin (OKX borrows it if needed).
+	f.submit(NewOrder{ClOrdID: "s1", Symbol: "BTCUSD", Side: SideSell, OrdType: '1', TIF: '1', Qty: d("0.5"), Price: d("50000")})
+	if a := f.gw.sent[0]; a.TdMode != "cross" || a.OrdType != "market" || a.TgtCcy != "" || a.Sz != "0.50000000" || a.Ccy != "USDT" {
+		t.Fatalf("sell args %+v", a)
+	}
+	// Market buy: an IOC limited to mid + collar (1%), size exact in the coin.
+	f.submit(NewOrder{ClOrdID: "b1", Symbol: "BTCUSD", Side: SideBuy, OrdType: '1', TIF: '1', Qty: d("0.5"), Price: d("50000")})
+	if a := f.gw.sent[1]; a.TdMode != "cross" || a.OrdType != "ioc" || a.Px != "50500.0" || a.TgtCcy != "" || a.Sz != "0.50000000" {
+		t.Fatalf("buy args %+v", a)
+	}
+	// Limit orders keep their own price; swaps are unchanged.
+	f.submit(gtc("g1", "0.1", "49990"))
+	f.submit(ioc("p1", "BTCUSD.perp", "buy", "1", "50000"))
+	if a, b := f.gw.sent[2], f.gw.sent[3]; a.TdMode != "cross" || a.OrdType != "limit" || a.Px != "49990.0" || b.TdMode != "cross" || b.OrdType != "ioc" {
+		t.Fatalf("limit %+v swap %+v", a, b)
+	}
+	// Cash accounts are unchanged.
+	f.r.d.SpotMargin = func(string) bool { return false }
+	f.submit(NewOrder{ClOrdID: "b2", Symbol: "BTCUSD", Side: SideBuy, OrdType: '1', TIF: '1', Qty: d("0.5"), Price: d("50000")})
+	if a := f.gw.sent[4]; a.TdMode != "cash" || a.OrdType != "market" || a.TgtCcy != "base_ccy" {
+		t.Fatalf("cash buy %+v", a)
+	}
+}
