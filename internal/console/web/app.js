@@ -1274,6 +1274,13 @@ async function fillsView(main) {
 
 const ROLE_NAME = { quote: "Price", trade: "Trade", dropcopy: "Drop copy" };
 
+// counterpartyOf groups a counterparty's sessions (same rule as the server):
+// the TargetCompID without a trailing _Q, _T, _D or _DC.
+function counterpartyOf(t) {
+  const m = /^(.+?)[_-](DC|Q|T|D)$/i.exec(t);
+  return m ? m[1] : t;
+}
+
 async function counterpartiesView(main) {
   let r;
   try { r = await api("GET", "/api/counterparties"); } catch (x) { main.append(el("p", { class: "banner bad", text: x.message })); return; }
@@ -1309,6 +1316,7 @@ async function counterpartiesView(main) {
       el("p", { class: "muted", text: "Enter these in the counterparty's LP settings (in FXCubic: the ONEZERO provider). SenderCompID and TargetCompID are from the counterparty's side." }),
       table([
         editable ? { label: "Generate", get: (s) => pick[s.target_comp_id] } : null,
+        { label: "Counterparty", get: (s) => counterpartyOf(s.target_comp_id) },
         { label: "Session", get: (s) => el("b", { text: ROLE_NAME[s.role] || s.role }) },
         { label: "Host", get: () => el("span", { class: "mono", text: location.hostname }) },
         { label: "Port", num: true, get: (s) => s.port },
@@ -1321,8 +1329,9 @@ async function counterpartiesView(main) {
         r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". FIX traffic is not encrypted; access is restricted by the server firewall to the counterparty's IP addresses."),
       el("p", { class: "muted" }, "Logon timeout: 10 s. Instruments map 1:1 to the OKX market names listed on ", el("a", { href: "#", text: "Symbols", onclick: (e) => { e.preventDefault(); showTab("symbols"); } }), ".")),
       { wide: true, actions: el("span", { class: "row" },
-        el("button", { class: "small", text: "Download connection details (PDF)", title: "Host, ports, CompIDs, session settings and markets open for trading. Passwords are never included.",
-          onclick: () => { window.location.href = "/api/counterparties/details.pdf"; } }),
+        [...new Set(rows.map((s) => counterpartyOf(s.target_comp_id)))].sort().map((cp) =>
+          el("button", { class: "small", text: "PDF: " + cp, title: "Download the connection details for " + cp + " only: host, ports, CompIDs, session settings and markets open for trading. Passwords are never included.",
+            onclick: () => { window.location.href = "/api/counterparties/details.pdf?counterparty=" + encodeURIComponent(cp); } })),
         editable ? reason : null, editable ? el("button", { class: "small primary", text: "Generate passwords", onclick: request }) : null) }),
     panel("Passwords", el("div", null,
       el("p", { class: "muted", text: r.can_set_passwords
