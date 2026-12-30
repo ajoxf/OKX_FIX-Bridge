@@ -1107,7 +1107,7 @@ func (r *Router) sendCancel(ctx context.Context, o *order, p *pending) bool {
 	}
 	o.pend = p
 	r.reqs[p.id] = o
-	args := okx.CancelArgs{InstID: o.ent.Config.InstID, ClOrdID: o.okxID}
+	args := okx.CancelArgs{InstID: o.ent.Config.InstID, InstIDCode: o.ent.Spec.InstIDCode, ClOrdID: o.okxID}
 	gw := r.d.Gateways[o.account]
 	err := okx.ErrNotReady
 	if gw != nil {
@@ -1210,7 +1210,7 @@ func (r *Router) onReplace(q ReplaceRequest) {
 		fail(CxlOther, err.Error())
 		return
 	}
-	args := okx.AmendArgs{InstID: ent.Config.InstID, ClOrdID: o.okxID}
+	args := okx.AmendArgs{InstID: ent.Config.InstID, InstIDCode: ent.Spec.InstIDCode, ClOrdID: o.okxID}
 	if !base.Equal(o.baseQty) {
 		args.NewSz = ent.Spec.FormatSz(sz)
 	}
