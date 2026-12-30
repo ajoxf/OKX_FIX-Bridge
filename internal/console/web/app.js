@@ -614,7 +614,7 @@ function monitorPanels(m, msgs) {
       { label: "Balance", num: true, get: (b) => b.v },
       { label: "Updated", get: (b) => ago(b.at) },
     ], bal, { empty: "No balances read yet." }),
-    el("p", { class: "muted small", text: "Coins held on each OKX account, read every 5 seconds. Spot buys include OKX's fee, which OKX takes in the coin bought, so small amounts can remain after positions are closed." })))));
+    el("p", { class: "muted small", text: "Coins held on each OKX account, read every 5 seconds. A negative balance is a borrowed coin (a spot short in a margin account). Spot buys include OKX's fee, which OKX takes in the coin bought, so small amounts can remain after positions are closed." })))));
 
   out.push(panel("Working orders at OKX", table([
     { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },

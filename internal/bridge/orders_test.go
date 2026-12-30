@@ -224,3 +224,29 @@ func TestOrderRejectsBeforeOKX(t *testing.T) {
 		t.Fatalf("duplicate: %+v", xs)
 	}
 }
+
+// In OKX multi-currency margin, spot goes as cross margin: market buys as an
+// IOC at mid + collar, market sells as market in the coin. Cash spot orders
+// would be refused there (51000 tdMode).
+func TestSpotOrdersInMultiCurrencyAccount(t *testing.T) {
+	fake, ep := newFake(t)
+	fake.AcctLv = "3"
+	cfg := testConfig(t)
+	br := startBridge(t, cfg, ep)
+	e := &env{fake: fake, br: br, cfg: cfg}
+	waitLinks(t, br)
+	e.hub = startHub(t, cfg)
+	if err := e.hub.SubscribeMD("quote", "md", "1", 5, "BTCUSD"); err != nil {
+		t.Fatal(err)
+	}
+	waitQuote(t, e.hub, 5*time.Second, "live BTCUSD", func(q hubsim.Quote) bool { return q.Symbol == "BTCUSD" && len(q.Bids) > 0 })
+
+	buy := send(t, e, hubsim.Order{ClOrdID: "mb", Symbol: "BTCUSD", Side: "1", OrdType: "1", TIF: "1", Qty: "0.1", Price: "50000.1"})
+	if x := buy[len(buy)-1]; x.OrdStatus != "2" || x.CumQty != "0.1" {
+		t.Fatalf("market buy: %+v", buy)
+	}
+	sell := send(t, e, hubsim.Order{ClOrdID: "ms", Symbol: "BTCUSD", Side: "2", OrdType: "1", TIF: "1", Qty: "0.1", Price: "50000"})
+	if x := sell[len(sell)-1]; x.OrdStatus != "2" || x.CumQty != "0.1" {
+		t.Fatalf("market sell: %+v", sell)
+	}
+}

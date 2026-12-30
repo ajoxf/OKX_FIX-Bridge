@@ -28,6 +28,10 @@ type Level [2]string
 
 // Server is the fake. Create with New, mount Handler() on an httptest server.
 type Server struct {
+	// AcctLv is the account mode reported by /account/config: "2"
+	// (single-currency margin, default), "3" multi-currency, "4" portfolio.
+	// In 3 and 4, spot orders in cash mode are refused as OKX does.
+	AcctLv   string
 	Interval time.Duration // push interval (books5 pushes every 100 ms on OKX)
 
 	mu          sync.Mutex

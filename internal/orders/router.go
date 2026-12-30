@@ -47,7 +47,12 @@ type Deps struct {
 	// charged); ok=false while unknown. OKX takes a spot buy's fee in the
 	// coin bought, so Nexus buys that much more (DEVIATIONS #50). Nil: no
 	// gross-up.
-	SpotFee    func(account string, spec okx.InstrumentSpec) (fee decimal.Decimal, ok bool)
+	SpotFee func(account string, spec okx.InstrumentSpec) (fee decimal.Decimal, ok bool)
+	// SpotMargin reports whether an account trades spot in margin mode
+	// (OKX multi-currency or portfolio margin, which refuse tdMode cash):
+	// spot orders then go as cross, so sells borrow the coin when the
+	// account does not hold it (DEVIATIONS #51).
+	SpotMargin func(account string) bool
 	Lookup     Lookup
 	RESTCancel RESTCanceler // optional: cancel fallback when no WS link is ready
 	Reporter   Reporter
@@ -776,6 +781,17 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decim
 	return "", true
 }
 
+// protectiveBuyPx is the highest price a market buy sent as IOC may pay:
+// the OKX mid plus the price collar, rounded down to the tick.
+func (r *Router) protectiveBuyPx(ent instruments.Entry, symbol string) decimal.Decimal {
+	mid, _ := r.d.Prices.Mid(symbol)
+	px := mid.Mul(decimal.NewFromInt(100).Add(r.lim(ent).PriceCollarPct)).Div(decimal.NewFromInt(100))
+	if tick := ent.Spec.TickSz; tick.IsPositive() {
+		px = px.Div(tick).Floor().Mul(tick)
+	}
+	return px
+}
+
 func (r *Router) onNew(n NewOrder) {
 	r.stats.Received++
 	if r.fenced.Load() {
@@ -882,9 +898,19 @@ func (r *Router) onNew(n NewOrder) {
 		return
 	}
 	okxID := r.d.IDs.Next()
+	tdMode, px := ent.Config.TdMode, limitPx(ordType, n.Price)
+	if !ent.Spec.IsDerivative() && tdMode == "cash" && r.d.SpotMargin != nil && r.d.SpotMargin(acct) {
+		tdMode = "cross"
+		if ordType == okx.OrdMarket && side == okx.Buy {
+			// OKX reads a margin market buy's size in the quote currency, so
+			// the coin quantity could not be exact: send it as an immediate
+			// (IOC) buy, limited to the price collar above the OKX mid.
+			ordType, px = okx.OrdIOC, r.protectiveBuyPx(ent, n.Symbol)
+		}
+	}
 	args, err := okx.BuildOrderArgs(okx.OrderInput{
-		Spec: ent.Spec, TdMode: ent.Config.TdMode, PosMode: r.d.PosMode(acct),
-		ClOrdID: okxID, Side: side, OrdType: ordType, BaseQty: okxBase, LimitPx: limitPx(ordType, n.Price),
+		Spec: ent.Spec, TdMode: tdMode, PosMode: r.d.PosMode(acct),
+		ClOrdID: okxID, Side: side, OrdType: ordType, BaseQty: okxBase, LimitPx: px,
 		QuoteCcy: quoteCcy(ent.Config.InstID),
 	})
 	if err != nil {
