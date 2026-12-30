@@ -225,3 +225,25 @@ func TestHotReloadInstrumentLimits(t *testing.T) {
 		t.Fatalf("got %q", text)
 	}
 }
+
+func TestPositionsShowOKXFiguresAndDust(t *testing.T) {
+	f := newFixture(t)
+	f.r.risk.snaps["A"] = AccountSnapshot{Account: "A", Time: *f.now, FreeMargin: d("1000"),
+		Cash:      map[string]decimal.Decimal{"BTC": d("0.5"), "ETH": d("0.00001")},
+		Contracts: map[string]decimal.Decimal{"BTC-USDT-SWAP": d("-20")},
+		SpotAvgPx: map[string]decimal.Decimal{"BTC": d("48631.2")}, SpotUpl: map[string]decimal.Decimal{"BTC": d("12.5")},
+		PosAvgPx: map[string]decimal.Decimal{"BTC-USDT-SWAP": d("48650.1")}, PosUpl: map[string]decimal.Decimal{"BTC-USDT-SWAP": d("-3.1")}}
+	got := map[string]PositionView{}
+	for _, e := range f.r.d.Instruments.All() {
+		got[e.Config.HubSymbol] = f.r.position("A", e)
+	}
+	if p := got["BTCUSD"]; p.Type != "Spot" || !p.Position.Equal(d("0.5")) || !p.AvgPx.Equal(d("48631.2")) || !p.UPL.Equal(d("12.5")) || p.Dust {
+		t.Fatalf("spot %+v", p)
+	}
+	if p := got["BTCUSD.perp"]; p.Type != "Perp" || !p.Position.Equal(d("-0.2")) || !p.AvgPx.Equal(d("48650.1")) || !p.UPL.Equal(d("-3.1")) {
+		t.Fatalf("perp %+v", p)
+	}
+	if p := got["ETHUSD"]; !p.Dust {
+		t.Fatalf("eth below the minimum not dust: %+v", p)
+	}
+}

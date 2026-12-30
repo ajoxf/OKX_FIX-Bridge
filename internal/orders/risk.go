@@ -73,6 +73,11 @@ type AccountSnapshot struct {
 	FreeMargin decimal.Decimal            // USD: adjEq - imr, or totalEq in simple mode
 	Cash       map[string]decimal.Decimal // ccy -> cash balance (spot positions)
 	Contracts  map[string]decimal.Decimal // instId -> net contracts (derivatives)
+	// OKX's own figures, shown with positions (not used for risk):
+	// spot average cost and unrealized PnL by coin (USD), derivatives
+	// average open price and unrealized PnL by instId.
+	SpotAvgPx, SpotUpl map[string]decimal.Decimal
+	PosAvgPx, PosUpl   map[string]decimal.Decimal
 }
 
 // KillSwitch blocks new orders (and amends) in its scope and cancels the
@@ -118,6 +123,14 @@ type PositionView struct {
 	WorkingBuy, WorkingSell decimal.Decimal
 	AsOf                    time.Time
 	Known                   bool
+	// Type is Spot, Perp or Future.
+	Type string
+	// AvgPx and UPL are OKX's average price and unrealized PnL of the
+	// position (spot: average cost and PnL in USD), when OKX gives them.
+	AvgPx, UPL decimal.Decimal
+	// Dust: a non-zero position smaller than OKX's minimum order size (a
+	// leftover after closing, e.g. the spot fee cover); counts as closed.
+	Dust bool
 }
 
 // riskState is owned by the Run goroutine.
@@ -367,13 +380,16 @@ func (r *Router) cancelScope(k KillSwitch) int {
 
 // position returns the account's position in the instrument, in base units.
 func (r *Router) position(acct string, e instruments.Entry) PositionView {
-	pv := PositionView{Account: acct, Symbol: e.Config.HubSymbol, InstID: e.Config.InstID}
+	pv := PositionView{Account: acct, Symbol: e.Config.HubSymbol, InstID: e.Config.InstID, Type: productType(e.Spec.InstType)}
 	if s, ok := r.risk.snaps[acct]; ok {
 		pv.Known, pv.AsOf = true, s.Time
 		if e.Spec.IsDerivative() {
 			pv.Position = e.Spec.SzToBase(s.Contracts[e.Config.InstID])
+			pv.AvgPx, pv.UPL = s.PosAvgPx[e.Config.InstID], s.PosUpl[e.Config.InstID]
 		} else {
-			pv.Position = s.Cash[strings.SplitN(e.Config.InstID, "-", 2)[0]]
+			coin := strings.SplitN(e.Config.InstID, "-", 2)[0]
+			pv.Position = s.Cash[coin]
+			pv.AvgPx, pv.UPL = s.SpotAvgPx[coin], s.SpotUpl[coin]
 		}
 		if sr := r.risk.fills[acct+"|"+e.Config.InstID]; sr != nil {
 			pv.Position = pv.Position.Add(sr.sumAfter(s.Time))
@@ -382,7 +398,21 @@ func (r *Router) position(acct string, e instruments.Entry) PositionView {
 	if w := r.risk.working[acct+"|"+e.Config.InstID]; w != nil {
 		pv.WorkingBuy, pv.WorkingSell = w[0], w[1]
 	}
+	if min := e.Spec.SzToBase(e.Spec.MinSz); !pv.Position.IsZero() && min.IsPositive() && pv.Position.Abs().LessThan(min) {
+		pv.Dust = true
+	}
 	return pv
+}
+
+func productType(instType string) string {
+	switch instType {
+	case "SWAP":
+		return "Perp"
+	case "FUTURES":
+		return "Future"
+	default:
+		return "Spot"
+	}
 }
 
 // pruneClients drops per-client state that no longer matters: rate

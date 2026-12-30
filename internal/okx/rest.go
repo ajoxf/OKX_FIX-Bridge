@@ -346,6 +346,9 @@ type BalanceDetail struct {
 	CashBal  string `json:"cashBal"`
 	Eq       string `json:"eq"`
 	AvailBal string `json:"availBal"`
+	// Spot average cost (USD) and unrealized PnL (USD) OKX keeps per coin.
+	OpenAvgPx string `json:"openAvgPx"`
+	SpotUpl   string `json:"spotUpl"`
 }
 
 // Position is one entry of GET /api/v5/account/positions (net mode: pos is
@@ -356,6 +359,8 @@ type Position struct {
 	Pos      string `json:"pos"`
 	PosSide  string `json:"posSide"`
 	UTime    string `json:"uTime"`
+	AvgPx    string `json:"avgPx"` // average open price
+	Upl      string `json:"upl"`   // unrealized PnL (margin currency, e.g. USDT)
 }
 
 // Balance reads the account balance.
