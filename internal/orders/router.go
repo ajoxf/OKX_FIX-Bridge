@@ -43,12 +43,17 @@ type Deps struct {
 	Prices      Prices
 	Gateways    map[string]Gateway // by OKX account name
 	PosMode     func(account string) string
-	Lookup      Lookup
-	RESTCancel  RESTCanceler // optional: cancel fallback when no WS link is ready
-	Reporter    Reporter
-	IDs         *okx.ClOrdIDGen
-	Log         *slog.Logger
-	Now         func() time.Time
+	// SpotFee is an account's spot taker fee for an instrument (fraction
+	// charged); ok=false while unknown. OKX takes a spot buy's fee in the
+	// coin bought, so Nexus buys that much more (DEVIATIONS #50). Nil: no
+	// gross-up.
+	SpotFee    func(account string, spec okx.InstrumentSpec) (fee decimal.Decimal, ok bool)
+	Lookup     Lookup
+	RESTCancel RESTCanceler // optional: cancel fallback when no WS link is ready
+	Reporter   Reporter
+	IDs        *okx.ClOrdIDGen
+	Log        *slog.Logger
+	Now        func() time.Time
 	// LiveTest, when set, caps orders on a LIVE OKX account used for testing.
 	LiveTest *LiveTestCap
 	// AccountLimit is max new orders + amends per 2 s per OKX account
@@ -95,18 +100,24 @@ type pending struct {
 	newQty   decimal.Decimal
 	newPx    decimal.Decimal
 	newBase  decimal.Decimal
+	newOKX   decimal.Decimal // grossed-up spot buy: the new size at OKX (zero = newBase)
 	deadline time.Time
 	looked   bool
 }
 
 type order struct {
-	in       NewOrder
-	ent      instruments.Entry
-	account  string // OKX sub-account (route)
-	okxID    string // OKX clOrdId
-	ordID    string // OKX ordId
-	okxType  string // OKX ordType
-	baseQty  decimal.Decimal
+	in      NewOrder
+	ent     instruments.Entry
+	account string          // OKX sub-account (route)
+	okxID   string          // OKX clOrdId
+	ordID   string          // OKX ordId
+	okxType string          // OKX ordType
+	baseQty decimal.Decimal // base units the client asked for
+	// okxBase is what was sent to OKX: baseQty, or more for a spot buy
+	// grossed up for OKX's fee (zero = same as baseQty). okxCum is filled at
+	// OKX in those units; cumBase is okxCum scaled back to the client.
+	okxBase  decimal.Decimal
+	okxCum   decimal.Decimal
 	hubKeys  []string
 	finished time.Time
 
@@ -854,6 +865,17 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "%s", text)
 		return
 	}
+	// Spot buy: OKX keeps its fee out of the coin bought, so buy that much
+	// more for the account to receive the quantity the client asked for.
+	okxBase := base
+	if ent.Spec.InstType == "SPOT" && side == okx.Buy && r.d.SpotFee != nil {
+		fee, ok := r.d.SpotFee(acct, ent.Spec)
+		if !ok {
+			r.reject(n, "OKX spot fee rate for account %s is not known yet; order not sent", acct)
+			return
+		}
+		okxBase = okx.GrossUpBuy(ent.Spec, base, fee)
+	}
 	if text, ok := r.takeLimit('o', acct, ent.Config.InstID); !ok {
 		r.stats.RateLimited++
 		r.reject(n, "%s; order not sent", text)
@@ -862,7 +884,7 @@ func (r *Router) onNew(n NewOrder) {
 	okxID := r.d.IDs.Next()
 	args, err := okx.BuildOrderArgs(okx.OrderInput{
 		Spec: ent.Spec, TdMode: ent.Config.TdMode, PosMode: r.d.PosMode(acct),
-		ClOrdID: okxID, Side: side, OrdType: ordType, BaseQty: base, LimitPx: limitPx(ordType, n.Price),
+		ClOrdID: okxID, Side: side, OrdType: ordType, BaseQty: okxBase, LimitPx: limitPx(ordType, n.Price),
 		QuoteCcy: quoteCcy(ent.Config.InstID),
 	})
 	if err != nil {
@@ -872,7 +894,7 @@ func (r *Router) onNew(n NewOrder) {
 
 	now := r.d.Now()
 	key := hubKey(n.Session, n.ClOrdID)
-	o := &order{in: n, ent: ent, account: acct, okxID: okxID, okxType: ordType, baseQty: base, trades: map[string]bool{},
+	o := &order{in: n, ent: ent, account: acct, okxID: okxID, okxType: ordType, baseQty: base, okxBase: grossOrZero(okxBase, base), trades: map[string]bool{},
 		sentAt: now, ackDeadline: now.Add(r.cfg.AckTimeout), status: StatusNew, hubKeys: []string{key}}
 	// The order is recorded (and journaled) before it is sent, so any reply
 	// can be matched.
@@ -887,7 +909,7 @@ func (r *Router) onNew(n NewOrder) {
 		r.syncWorking(o)
 		r.unrecordNotional(n.OnBehalfOf, recAt, notional)
 	}
-	jerr := r.journal(jHubNew, jNewRec{N: n, OKXID: okxID, OKXType: ordType, Base: base, Sent: now, Account: acct})
+	jerr := r.journal(jHubNew, jNewRec{N: n, OKXID: okxID, OKXType: ordType, Base: base, OKXBase: o.okxBase, Sent: now, Account: acct})
 	r.after(func() {
 		err := okx.ErrNotReady
 		if !r.fenced.Load() { // fencing wins even mid-request
@@ -1196,6 +1218,25 @@ func (r *Router) onReplace(q ReplaceRequest) {
 		fail(CxlOther, fmt.Sprintf("new quantity %s must exceed the filled quantity %s", q.Qty, r.toHub(o, o.cumBase)))
 		return
 	}
+	// A spot buy sent with OKX's fee added keeps it on its new size.
+	okxNew := base
+	if !o.okxBase.IsZero() && !base.Equal(o.baseQty) {
+		fee, ok := decimal.Zero, false
+		if r.d.SpotFee != nil {
+			fee, ok = r.d.SpotFee(o.account, ent.Spec)
+		}
+		if !ok {
+			fail(CxlOther, "OKX spot fee rate for account "+o.account+" is not known yet; amend not sent")
+			return
+		}
+		okxNew = okx.GrossUpBuy(ent.Spec, base, fee)
+		if !okxNew.GreaterThan(o.okxCum) {
+			fail(CxlOther, fmt.Sprintf("new quantity %s must exceed the filled quantity %s", q.Qty, r.toHub(o, o.cumBase)))
+			return
+		}
+	} else if !o.okxBase.IsZero() {
+		okxNew = o.okxBase
+	}
 	if text, ok := r.checkPrice(ent, q.Symbol, base, q.Price, false); !ok {
 		fail(CxlOther, text)
 		return
@@ -1205,13 +1246,13 @@ func (r *Router) onReplace(q ReplaceRequest) {
 		fail(CxlOther, err.Error())
 		return
 	}
-	sz, err := ent.Spec.BaseToSz(base)
+	sz, err := ent.Spec.BaseToSz(okxNew)
 	if err != nil {
 		fail(CxlOther, err.Error())
 		return
 	}
 	args := okx.AmendArgs{InstID: ent.Config.InstID, InstIDCode: ent.Spec.InstIDCode, ClOrdID: o.okxID}
-	if !base.Equal(o.baseQty) {
+	if !okxNew.Equal(o.sentToOKX()) {
 		args.NewSz = ent.Spec.FormatSz(sz)
 	}
 	if !q.Price.Equal(o.in.Price) {
@@ -1231,12 +1272,12 @@ func (r *Router) onReplace(q ReplaceRequest) {
 		return
 	}
 	gw := r.d.Gateways[o.account]
-	p := &pending{kind: 'r', clOrdID: q.ClOrdID, newQty: q.Qty, newPx: q.Price, newBase: base}
+	p := &pending{kind: 'r', clOrdID: q.ClOrdID, newQty: q.Qty, newPx: q.Price, newBase: base, newOKX: grossOrZero(okxNew, base)}
 	p.id = r.nextReqID()
 	args.ReqID = p.id
 	key := hubKey(q.Session, q.ClOrdID)
 	if jerr := r.journalNow(jPending, jPendRec{OKXID: o.okxID, Kind: "r", ID: p.id, ClOrdID: q.ClOrdID,
-		NewQty: q.Qty, NewPx: q.Price, NewBase: base, HubKey: key}); jerr != nil {
+		NewQty: q.Qty, NewPx: q.Price, NewBase: base, NewOKX: p.newOKX, HubKey: key}); jerr != nil {
 		fail(CxlOther, "journal unavailable; amend not sent")
 		return
 	}
@@ -1419,26 +1460,32 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 	// Filled quantity only ever moves forward. Each report's LastQty is the
 	// increase in CumQty, so the LastQty values always add up to CumQty even
 	// when pushes from several links arrive out of order or twice.
-	newCum := o.cumBase
+	// In OKX units first (more than the client's for a grossed-up spot
+	// buy), then scaled back to the client's quantity.
+	okxCum := o.filledAtOKX()
 	execID := ""
 	if u.TradeID != "" && !o.trades[u.TradeID] {
 		o.trades[u.TradeID] = true
 		r.noteFill(o, u)
 		fill, _ := decimal.NewFromString(orZero(u.FillSz))
 		o.fillSum = o.fillSum.Add(o.ent.Spec.SzToBase(fill))
-		newCum = decimal.Max(newCum, o.fillSum)
+		okxCum = decimal.Max(okxCum, o.fillSum)
 		execID = "T-" + o.okxID + "-" + u.TradeID
 	}
-	if accBase.GreaterThan(newCum) {
-		newCum = accBase
+	if accBase.GreaterThan(okxCum) {
+		okxCum = accBase
 		if execID == "" {
 			execID = "T-" + o.okxID + "-acc" + acc.String()
 		}
 	}
+	if okxCum.GreaterThan(o.sentToOKX()) {
+		r.d.Log.Error("okx reported more filled than ordered", "clOrdId", o.okxID, "cum", okxCum, "qty", o.sentToOKX())
+	}
+	if !o.okxBase.IsZero() {
+		o.okxCum = decimal.Max(o.okxCum, okxCum)
+	}
+	newCum := o.toClient(okxCum)
 	if delta := newCum.Sub(o.cumBase); delta.IsPositive() {
-		if newCum.GreaterThan(o.baseQty) {
-			r.d.Log.Error("okx reported more filled than ordered", "clOrdId", o.okxID, "cum", newCum, "qty", o.baseQty)
-		}
 		o.cumBase = newCum
 		r.syncWorking(o)
 		r.recordFill(o, delta)
@@ -1494,6 +1541,12 @@ func (r *Router) apply(o *order, u okx.OrderUpdate) {
 			r.stats.Replaced++
 			orig := o.in.ClOrdID
 			o.in.ClOrdID, o.in.Qty, o.in.Price, o.baseQty = p.clOrdID, p.newQty, p.newPx, p.newBase
+			if !o.okxBase.IsZero() {
+				o.okxBase = p.newOKX
+				if o.okxBase.IsZero() {
+					o.okxBase = p.newBase
+				}
+			}
 			r.syncWorking(o)
 			rep := r.report(o, ExecReplaced, o.status, "A-"+o.okxID+"-"+p.id, "")
 			rep.OrigClOrdID = orig
@@ -1594,6 +1647,57 @@ func (r *Router) finishRejected(o *order, text string) {
 	rep.LeavesQty = "0"
 	r.emit(rep)
 	r.finish(o)
+}
+
+// newSentToOKX is an amend's new size at OKX.
+func (p *pending) newSentToOKX() decimal.Decimal {
+	if p.newOKX.IsZero() {
+		return p.newBase
+	}
+	return p.newOKX
+}
+
+// grossOrZero is the grossed-up OKX quantity, or zero when it is the
+// client's own.
+func grossOrZero(okxBase, base decimal.Decimal) decimal.Decimal {
+	if okxBase.Equal(base) {
+		return decimal.Zero
+	}
+	return okxBase
+}
+
+// sentToOKX is the quantity sent to OKX, in base units.
+func (o *order) sentToOKX() decimal.Decimal {
+	if o.okxBase.IsZero() {
+		return o.baseQty
+	}
+	return o.okxBase
+}
+
+// filledAtOKX is the quantity filled at OKX so far, in base units.
+func (o *order) filledAtOKX() decimal.Decimal {
+	if o.okxBase.IsZero() {
+		return o.cumBase
+	}
+	return o.okxCum
+}
+
+// toClient scales a quantity filled at OKX to the client's: unchanged unless
+// grossed up; then in proportion, rounded down to the lot (the account
+// always holds at least what is reported), and exactly the client's
+// quantity once OKX has filled everything sent.
+func (o *order) toClient(okxFilled decimal.Decimal) decimal.Decimal {
+	if o.okxBase.IsZero() {
+		return okxFilled
+	}
+	if okxFilled.GreaterThanOrEqual(o.okxBase) {
+		return o.baseQty
+	}
+	q := okxFilled.Mul(o.baseQty).Div(o.okxBase)
+	if lot := o.ent.Spec.LotSz; lot.IsPositive() {
+		q = q.Div(lot).Floor().Mul(lot)
+	}
+	return decimal.Min(q, o.baseQty)
 }
 
 func (r *Router) toHub(o *order, base decimal.Decimal) decimal.Decimal {
@@ -1752,7 +1856,7 @@ func (r *Router) resolveStalePending(o *order, u okx.OrderUpdate) {
 	case 'r':
 		sz, _ := decimal.NewFromString(orZero(u.Sz))
 		px, _ := decimal.NewFromString(orZero(u.Px))
-		if o.ent.Spec.SzToBase(sz).Equal(p.newBase) && px.Equal(p.newPx) {
+		if o.ent.Spec.SzToBase(sz).Equal(p.newSentToOKX()) && px.Equal(p.newPx) {
 			// OKX shows the amended values: the push was lost, the amend held.
 			u := okx.OrderUpdate{ClOrdID: o.okxID, ReqID: p.id, AmendResult: "0"}
 			_ = r.journal(jOKXUpdate, jUpdateRec{U: u})

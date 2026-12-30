@@ -117,6 +117,7 @@ type Bridge struct {
 	Trades      *fixserver.TradeHandler
 
 	rest     *okx.RESTClient
+	fees     spotFees
 	creds    map[string]okx.Credentials
 	accounts []config.Account
 	recon    map[string]chan struct{} // reconciliation triggers by account
@@ -297,6 +298,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}, orders.Deps{
 		Instruments: inst, Prices: eng, Gateways: gateways,
 		PosMode: func(acct string) string { return posModes[acct] },
+		SpotFee: b.fees.get,
 		Lookup:  lk, RESTCancel: lk,
 		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
 		AccountLimit: acctLimits, Observe: b.metrics.observe, RequireAccountState: true,
@@ -431,6 +433,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 	for _, a := range b.accounts {
 		b.goRun(func() { b.accountLoop(runCtx, a.Name, poll) })
+		b.goRun(func() { b.spotFeeLoop(runCtx, a.Name) })
 		b.goRun(func() { b.cancelAllAfterLoop(runCtx, a, caaEvery) })
 		b.goRun(func() { b.reconcileLoop(runCtx, a.Name, c.Orders.ReconcileEvery.Duration) })
 	}

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 )
 
@@ -149,4 +151,45 @@ func TestPossDupResendIgnored(t *testing.T) {
 	if len(f.rep.got) != n || len(f.gw.sent) != 1 {
 		t.Fatalf("PossDup resend produced %+v", f.rep.got[n:])
 	}
+}
+
+// A grossed-up spot buy survives failover: the promoted node reports the
+// client's quantity, not OKX's larger one.
+func TestReplayKeepsSpotFeeCover(t *testing.T) {
+	a := newFixture(t)
+	j := &memJournal{}
+	a.r.d.Journal = j
+	a.r.d.SpotFee = func(string, okx.InstrumentSpec) (decimal.Decimal, bool) { return d("0.001"), true }
+	a.submit(gtc("o1", "1", "49990"))
+	a.ack("500")
+	id := a.okxID()
+	if a.gw.sent[0].Sz != "1.00100101" {
+		t.Fatalf("sent %s", a.gw.sent[0].Sz)
+	}
+
+	b, _ := replayInto(t, j.recs)
+	done := make(chan struct{})
+	go func() {
+		b.r.OnOrder("x", okx.OrderUpdate{ClOrdID: id, OrdID: "500", State: "filled", AccFillSz: "1.00100101", FillSz: "1.00100101",
+			FillPx: "49990", AvgPx: "49990", TradeID: "t9"})
+		close(done)
+	}()
+	<-done
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var last ExecReport
+		ok := b.r.do(func() {
+			if n := len(b.rep.got); n > 0 {
+				last = b.rep.got[n-1]
+			}
+		})
+		if ok && last.OrdStatus == StatusFilled {
+			if last.CumQty != "1" || last.LastQty != "1" {
+				t.Fatalf("after failover: %+v", last)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no fill report after failover")
 }
