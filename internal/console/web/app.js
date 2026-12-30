@@ -1265,6 +1265,7 @@ async function ordersView(main) {
         { label: "Reason", get: (x) => x.text.replace(/#(\.#)?/g, "…") },
         { label: "Orders", num: true, get: (x) => x.count },
       ], s.reasons) : el("p", { class: "muted", text: "Every order in this period filled." }), { w2: true }),
+      slippagePanel(s.slippage || {}),
       panel("Orders" + (r.total_rows > r.rows.length ? " (newest " + r.rows.length.toLocaleString() + " of " + r.total_rows.toLocaleString() + "; the CSV has all)" : ""), table([
         { label: "Received (UTC)", get: (o) => el("span", { class: "nowrap", text: shortTime(o.first) }) },
         { label: "ClOrdID", get: (o) => el("span", { class: "mono nowrap", text: o.cl_ord_id }) },
@@ -1277,6 +1278,8 @@ async function ordersView(main) {
         { label: "State", get: (o) => pill(STATUS_PILL[o.status] || "dim", o.status) },
         { label: "Filled", num: true, get: (o) => o.filled },
         { label: "Avg price", num: true, get: (o) => (o.avg_px && o.avg_px !== "0" ? o.avg_px : "—") },
+        { label: "Slippage", num: true, title: "OKX average fill price against the order's price: + better for the client, − worse.",
+          get: (o) => (o.slip_bps ? slipCell(o.slip_bps, o.slip_amount, o.slip_ccy) : "—") },
         { label: "Reason", get: (o) => (o.status === "filled" ? "" : el("span", { class: "muted", text: o.text })) },
       ], r.rows, { click: (o) => orderLogModal(o.cl_ord_id), empty: "No orders in this period." }), { wide: true }));
   };
@@ -1320,6 +1323,31 @@ async function orderLogModal(clOrdID) {
     text = "Nexus order log: " + clOrdID + "\n" + lines.join("\n");
     pre.textContent = text;
   } catch (x) { pre.textContent = x.message; }
+}
+
+// slipCell shows an order's slippage: basis points, then the amount.
+function slipCell(bps, amt, ccy) {
+  const b = Number(bps);
+  const cls = b > 0 ? "pos" : b < 0 ? "neg" : "";
+  const sign = (v) => (Number(v) > 0 ? "+" : "");
+  return el("span", { class: cls + " nowrap", title: sign(amt) + amt + " " + ccy },
+    sign(bps) + b.toFixed(2) + " bps · " + sign(amt) + Number(amt).toFixed(4) + " " + ccy);
+}
+
+// slippagePanel summarizes slippage over the selected period.
+function slippagePanel(sl) {
+  if (!sl.measured) {
+    return panel("Slippage", el("p", { class: "muted", text: "No filled orders with an order price in this period." }));
+  }
+  const fmt = (v) => (v === undefined || v === "" ? "—" : (Number(v) > 0 ? "+" : "") + Number(v).toFixed(2) + " bps");
+  return panel("Slippage", el("div", null,
+    el("div", { class: "stats" },
+      stat("Filled orders measured", String(sl.measured)),
+      stat("Better / same / worse", sl.better + " / " + sl.same + " / " + sl.worse),
+      stat("Average", fmt(sl.avg_bps), Number(sl.avg_bps) < 0 ? "warn" : "", "weighted by order value"),
+      stat("Worst order", fmt(sl.worst_bps), Number(sl.worst_bps) < 0 ? "warn" : ""),
+      stat("Net amount", (sl.net || []).map((n) => (Number(n.amount) > 0 ? "+" : "") + Number(n.amount).toFixed(4) + " " + n.ccy).join("\n") || "0", "small")),
+    el("p", { class: "muted small", text: "OKX's average fill price compared with each order's own price: for an MT5 market order, the price the trader saw; for a limit order, its limit. + means the client got a better price, − a worse one. Fees are not included (see the Fills tab)." })), { wide: true });
 }
 
 // ---------- fills ----------
