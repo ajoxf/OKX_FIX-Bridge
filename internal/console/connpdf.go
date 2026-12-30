@@ -24,18 +24,58 @@ func (c *Console) connectionPDF(w http.ResponseWriter, r *http.Request, who *cal
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	cp := r.URL.Query().Get("counterparty")
+	var sess []config.FIXSession
+	for _, s := range cfg.FIX.Sessions {
+		if cp == "" || counterpartyOf(s.TargetCompID) == cp {
+			sess = append(sess, s)
+		}
+	}
+	if len(sess) == 0 {
+		fail(w, 404, "Counterparty not found: "+cp)
+		return
+	}
+	cfg.FIX.Sessions = sess
 	now := time.Now().UTC()
-	b := connectionDoc(cfg, host, now, who.user.Username)
-	c.audit(r, who, "", "", "fix.details.download", "connection details", "ok", nil)
+	b := connectionDoc(cfg, host, now, who.user.Username, cp)
+	c.audit(r, who, "", "", "fix.details.download", "connection details "+cp, "ok", nil)
+	name := "Nexus FIX connection details"
+	if cp != "" {
+		name += " " + safeFileName(cp)
+	}
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", `attachment; filename="Nexus FIX connection details `+now.Format("2006-01-02")+`.pdf"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+" "+now.Format("2006-01-02")+`.pdf"`)
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(b)
 }
 
-func connectionDoc(cfg *config.Config, host string, now time.Time, by string) []byte {
-	d := newPDF("Nexus FIX Bridge - FIX connection details - Confidential")
-	d.title("FIX connection details",
+// counterpartyOf groups a counterparty's sessions: its TargetCompID without
+// a trailing _Q, _T, _D or _DC (FXCUBIC_Q and FXCUBIC_T -> FXCUBIC).
+func counterpartyOf(target string) string {
+	for _, suf := range []string{"_DC", "_Q", "_T", "_D", "-DC", "-Q", "-T", "-D"} {
+		if len(target) > len(suf) && strings.HasSuffix(strings.ToUpper(target), suf) {
+			return target[:len(target)-len(suf)]
+		}
+	}
+	return target
+}
+
+func safeFileName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == ' ' {
+			return r
+		}
+		return '_'
+	}, s)
+}
+
+func connectionDoc(cfg *config.Config, host string, now time.Time, by, counterparty string) []byte {
+	title := "FIX connection details"
+	if counterparty != "" {
+		title += ": " + counterparty
+	}
+	d := newPDF("Nexus FIX Bridge - " + title + " - Confidential")
+	d.title(title,
 		"OKX liquidity through Nexus FIX Bridge. Generated "+now.Format("2 January 2006, 15:04")+" UTC by "+by+
 			". The settings below are current at the time of generation.")
 
