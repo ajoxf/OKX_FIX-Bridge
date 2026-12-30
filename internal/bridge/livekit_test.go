@@ -243,7 +243,7 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 			mdq = &q
 		}
 	}
-	if mdq == nil || mdq.NexusToFIXMs <= 0 || mdq.LastSent.IsZero() {
+	if mdq == nil || mdq.NexusToFIXMs < 0 || mdq.NexusToFIXMs >= 100 || mdq.LastSent.IsZero() {
 		t.Fatalf("price timing: %+v", mdq)
 	}
 	syms := (ConsoleBackend{B: br}).Symbols()
