@@ -22,7 +22,7 @@
   ],
   "instruments": [],
   "okx_markets": { "enabled": true, "types": ["SPOT", "SWAP", "FUTURES"], "account": "OKX-LIVE-TEST", "td_mode": "cross" },
-  "market_data": { "channel": "books5", "depth": 5, "throttle": "100ms", "stale_after": "2s", "feeds_per_shard": 2 },
+  "market_data": { "channel": "bbo-tbt", "depth": 1, "throttle": "20ms", "stale_after": "2s", "feeds_per_shard": 2 },
   "orders": { "exp_time": "1s", "ack_timeout": "500ms", "lookup_window": "5s", "clordid_prefix": "LT", "queue_size": 1000, "reconcile_every": "5m" },
   "routes": [],
   "risk": {
