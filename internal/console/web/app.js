@@ -509,12 +509,13 @@ function pricesTable(m) {
     (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
     { label: "Bid", num: true, cls: "bid", get: (q) => fmtPx(q.bid) },
     { label: "Ask", num: true, cls: "ask", get: (q) => fmtPx(q.ask) },
-    { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
-    { label: "OKX → Nexus (ms)", num: true, title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
-    { label: "Nexus → FIX (ms)", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
+    { label: "State", cls: "fixw-state", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale") : pill("dim", "waiting")),
+      title: "live: streaming. stale: no OKX update for the stale limit, price withdrawn from counterparties until OKX updates it. waiting: no price yet." },
+    { label: "OKX → Nexus (ms)", num: true, cls: "fixw-ms", title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
+    { label: "Nexus → FIX (ms)", num: true, cls: "fixw-ms", title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
     { label: "From OKX / s", num: true, title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
     { label: "To FIX / s", num: true, title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
-    { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
+    { label: "Last sent", cls: "fixw-time", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
     { label: "Subscribers", num: true, get: (q) => q.subscribers },
   ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." });
 }

@@ -286,3 +286,9 @@ pre.logtext { font-family: var(--mono); font-size: 12px; line-height: 1.5; backg
 
 td span.pos { color: var(--ok); }
 td span.neg { color: var(--bad); }
+
+/* Monitor prices: fixed widths so the table does not shift as values change. */
+td.fixw-state { width: 5.5rem; min-width: 5.5rem; white-space: nowrap; }
+td.fixw-ms { width: 9rem; min-width: 9rem; white-space: nowrap; }
+td.fixw-time { width: 7.5rem; min-width: 7.5rem; white-space: nowrap; }
+td.bid, td.ask { white-space: nowrap; }
