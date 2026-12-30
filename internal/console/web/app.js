@@ -148,12 +148,12 @@ function band() {
   return el("div", { class: "band " + e.kind, role: "status" }, e.label, S.me ? el("span", { class: "node", text: "node " + S.me.node }) : null);
 }
 
-function modal(title, body, actions) {
+function modal(title, body, actions, opts = {}) {
   const back = el("div", { class: "modal-back" });
   const close = () => back.remove();
-  const box = el("div", { class: "modal", role: "dialog", "aria-modal": "true" },
+  const box = el("div", { class: "modal" + (opts.wide ? " wide" : ""), role: "dialog", "aria-modal": "true" },
     el("h3", { text: title }), el("div", { class: "mbody" }, body),
-    el("div", { class: "actions" }, (() => { const a = actions(close); return [el("button", { text: a.length ? "Cancel" : "Close", onclick: close }), ...a]; })()));
+    el("div", { class: "actions" }, (() => { const a = actions(close); return [el("button", { text: opts.closeText || (a.length ? "Cancel" : "Close"), onclick: close }), ...a]; })()));
   back.append(box);
   back.addEventListener("click", (e) => { if (e.target === back) close(); });
   document.body.append(back);
@@ -1235,7 +1235,7 @@ async function ordersView(main) {
       panel("Summary", el("div", null,
         el("dl", { class: "kv" }, el("dt", { text: "Orders" }), el("dd", { text: s.orders.toLocaleString() }),
           ...by.flatMap(([k, n]) => [el("dt", { text: k[0].toUpperCase() + k.slice(1) }), el("dd", { text: n.toLocaleString() })])),
-        el("p", { class: "muted", text: r.source === "database" ? "Every order, from the Nexus database." : "Orders this node saw since it started (no database is connected)." }))),
+        el("p", { class: "muted", text: (r.source === "database" ? "Every order, from the Nexus database." : "Orders this node saw since it started (no database is connected).") + " Select an order to see its full message log." }))),
       panel("Why orders did not fill", (s.reasons || []).length ? table([
         { label: "Reason", get: (x) => x.text.replace(/#(\.#)?/g, "…") },
         { label: "Orders", num: true, get: (x) => x.count },
@@ -1253,13 +1253,48 @@ async function ordersView(main) {
         { label: "Filled", num: true, get: (o) => o.filled },
         { label: "Avg price", num: true, get: (o) => (o.avg_px && o.avg_px !== "0" ? o.avg_px : "—") },
         { label: "Reason", get: (o) => (o.status === "filled" ? "" : el("span", { class: "muted", text: o.text })) },
-      ], r.rows, { click: (o) => traceInLog([o.cl_ord_id]), empty: "No orders in this period." }), { wide: true }));
+      ], r.rows, { click: (o) => orderLogModal(o.cl_ord_id), empty: "No orders in this period." }), { wide: true }));
   };
   main.append(el("div", { class: "row filters" },
     field("From", from), field("To", to), field("Symbol", sym), field("State", st),
     el("button", { class: "primary", text: "Show", onclick: load }),
     el("button", { text: "Download CSV", onclick: () => { window.location.href = "/api/orders.csv?" + qs(); } })), box);
   load();
+}
+
+// orderLogModal shows every message of one order in the plain log format
+// counterparties use ([time] IN/OUT raw FIX), ready to copy and send.
+// IN = received by Nexus, OUT = sent by Nexus. OKX requests and answers for
+// the order follow the FIX lines' times.
+async function orderLogModal(clOrdID) {
+  const pre = el("pre", { class: "logtext", text: "Loading…" });
+  let text = "";
+  modal("Order log: " + clOrdID, el("div", null,
+    el("p", { class: "muted", text: "Every message for this order, in time order (UTC). IN = received by Nexus, OUT = sent by Nexus. Passwords are masked." }),
+    pre),
+  (close) => [
+    el("button", { text: "Open in Message Log", onclick: () => { close(); traceInLog([clOrdID]); } }),
+    el("button", { class: "primary", text: "Copy log", onclick: async () => {
+      toast(text && (await copyText(text)) ? "Order log copied." : "Copy failed. Select and copy manually.", !text);
+    } }),
+  ], { wide: true, closeText: "Close" });
+  try {
+    const ids = await relatedIDs([clOrdID]);
+    const r = await api("GET", "/api/messages?" + new URLSearchParams({ before: "9007199254740991", limit: "2000", q: ids.join(",") }));
+    const es = (r.entries || []).slice().sort((a, b) => a.seq - b.seq);
+    if (!es.length) {
+      pre.textContent = "No messages found. The Message Log keeps the most recent messages since Nexus last started; older orders are in the Orders and Fills history only.";
+      return;
+    }
+    const lines = es.map((e) => {
+      const t = "[" + e.time.slice(11, 23) + "]";
+      const dir = e.dir === "in" ? "IN" : "OUT";
+      if (e.source === "FIX") return [t, dir, ...e.text.split("\x01").filter(Boolean)].join("\t");
+      return [t, dir, "OKX " + e.channel + " " + e.kind, e.text].join("\t");
+    });
+    text = "Nexus order log: " + clOrdID + "\n" + lines.join("\n");
+    pre.textContent = text;
+  } catch (x) { pre.textContent = x.message; }
 }
 
 // ---------- fills ----------
