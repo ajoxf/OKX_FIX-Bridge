@@ -263,17 +263,17 @@ async function totpView() {
 // ---------- shell ----------
 
 const TABS = [
-  { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live state of this node: sessions, OKX links, prices, orders. Refreshes every 2 seconds." },
+  { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live status of this node: FIX sessions, OKX connections, prices and orders. Refreshed every 2 seconds." },
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
-  { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, under the name FXCubic maps to. Prices for all markets; trading where enabled." },
-  { id: "orders", label: "Orders", perm: "view", view: ordersView, desc: "Every order FXCubic sent, with its final state and the reason when it did not fill." },
+  { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, listed under the name counterparties map to. Prices for all markets; trading where enabled." },
+  { id: "orders", label: "Orders", perm: "view", view: ordersView, desc: "Every order received from counterparties, with its final state and, where not filled, the reason." },
   { id: "fills", label: "Fills", perm: "view", view: fillsView, desc: "Every fill Nexus received from OKX, with maker or taker and the OKX fee." },
-  { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "The FIX details FXCubic (or another platform) types in to connect to Nexus, and the session passwords." },
+  { id: "counterparties", label: "FIX Connections", perm: "view", view: counterpartiesView, desc: "FIX session details for counterparties, connection document and session passwords." },
   // Approvals tab shown only while a change from before is still waiting.
   { id: "changes", label: "Approvals", perm: "view", view: changesView, desc: "Changes requested in an earlier version, waiting for a decision.", hidden: () => !S.pending },
   { id: "audit", label: "Audit Log", perm: "audit", view: auditView, desc: "Every sign-in and action, newest first." },
-  { id: "settings", label: "Settings", perm: "view", view: settingsView, desc: "Risk limits, kill switches and console users. Changes apply at once and are recorded." },
+  { id: "settings", label: "Settings", perm: "view", view: settingsView, desc: "Risk limits, kill switches and console users. Changes apply immediately and are recorded in the audit log." },
 ];
 
 function appView() {
@@ -1305,7 +1305,7 @@ async function counterpartiesView(main) {
       } })]);
   };
   main.append(el("div", { class: "grid" },
-    panel("Details to give the counterparty", el("div", null,
+    panel("Connection details", el("div", null,
       el("p", { class: "muted", text: "Enter these in the counterparty's LP settings (in FXCubic: the ONEZERO provider). SenderCompID and TargetCompID are from the counterparty's side." }),
       table([
         editable ? { label: "Generate", get: (s) => pick[s.target_comp_id] } : null,
@@ -1318,9 +1318,12 @@ async function counterpartiesView(main) {
         { label: "Status", get: status },
       ].filter(Boolean), rows),
       el("p", { class: "muted" }, "Enable SSL: ", el("b", { text: r.ssl ? "Yes" : "No" }),
-        r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". Nexus does not encrypt FIX yet, so FXCubic must set Enable SSL to No; the server firewall allows only FXCubic's addresses."),
-      el("p", { class: "muted" }, "Logon timeout 10 s. FXCubic maps its instruments 1:1 to the OKX names listed on ", el("a", { href: "#", text: "Symbols", onclick: (e) => { e.preventDefault(); showTab("symbols"); } }), ".")),
-      { wide: true, actions: editable ? el("span", { class: "row" }, reason, el("button", { class: "small primary", text: "Generate passwords", onclick: request })) : null }),
+        r.ssl ? " (SSL Validate Certificates: No, unless your certificate is from a public authority)." : ". FIX traffic is not encrypted; access is restricted by the server firewall to the counterparty's IP addresses."),
+      el("p", { class: "muted" }, "Logon timeout: 10 s. Instruments map 1:1 to the OKX market names listed on ", el("a", { href: "#", text: "Symbols", onclick: (e) => { e.preventDefault(); showTab("symbols"); } }), ".")),
+      { wide: true, actions: el("span", { class: "row" },
+        el("button", { class: "small", text: "Download connection details (PDF)", title: "Host, ports, CompIDs, session settings and markets open for trading. Passwords are never included.",
+          onclick: () => { window.location.href = "/api/counterparties/details.pdf"; } }),
+        editable ? reason : null, editable ? el("button", { class: "small primary", text: "Generate passwords", onclick: request }) : null) }),
     panel("Passwords", el("div", null,
       el("p", { class: "muted", text: r.can_set_passwords
         ? "Nexus generates each password. It is shown once, to the administrator who generates it, to be given to the counterparty by phone. It is then stored only in " + r.vault + ". Every change is recorded in the audit log."

@@ -372,6 +372,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /api/orders.csv", c.authed(PermView, false, c.ordersCSV))
 
 	mux.HandleFunc("GET /api/counterparties", c.authed(PermView, false, c.counterparties))
+	mux.HandleFunc("GET /api/counterparties/details.pdf", c.authed(PermView, false, c.connectionPDF))
 	mux.HandleFunc("POST /api/counterparties/passwords", c.authed(PermCounterparties, false, c.passwordRequest))
 
 	mux.HandleFunc("GET /api/ha", c.authed(PermView, false, func(w http.ResponseWriter, _ *http.Request, _ *caller) {
