@@ -170,6 +170,7 @@ func TestRejects(t *testing.T) {
 		"trading off":     {ioc("c2", "ETHUSD", "buy", "1", "3000"), "trading disabled"},
 		"too big":         {ioc("c3", "BTCUSD", "buy", "6", "50000"), "exceeds the limit"},
 		"collar":          {ioc("c4", "BTCUSD", "buy", "1", "51000"), "from the OKX mid"},
+		"collar (sell)":   {ioc("c4s", "BTCUSD", "sell", "1", "49000"), "from the OKX mid"},
 		"zero qty":        {ioc("c5", "BTCUSD", "buy", "0", "50000"), "must be > 0"},
 		"off lot (perp)":  {ioc("c6", "BTCUSD.perp", "buy", "0.000105", "50000"), "lot size"},
 		"off tick":        {ioc("c7", "BTCUSD", "buy", "1", "50000.05"), "tick size"},
@@ -185,6 +186,24 @@ func TestRejects(t *testing.T) {
 		}
 		if len(f.gw.sent) != 0 {
 			t.Errorf("%s: order was sent to OKX", name)
+		}
+	}
+}
+
+// TestCollarLetsPassiveOrdersRest: a buy below the mid or a sell above it
+// is a working order, not a fat finger; the collar does not reject it at any
+// distance. Marketable prices stay inside the collar (TestRejects).
+func TestCollarLetsPassiveOrdersRest(t *testing.T) {
+	for _, c := range []struct{ side, px string }{{"buy", "45000"}, {"sell", "56000"}} {
+		f := newFixture(t)
+		n := ioc("p1", "BTCUSD", c.side, "1", c.px)
+		n.TIF = '1' // GTC: a working order
+		f.submit(n)
+		if len(f.gw.sent) != 1 {
+			t.Fatalf("%s at %s: not sent to OKX; reports %+v", c.side, c.px, f.rep.got)
+		}
+		if a := f.gw.sent[0]; a.OrdType != "limit" || a.Px != c.px+".0" {
+			t.Fatalf("%s at %s: args = %+v", c.side, c.px, a)
 		}
 	}
 }

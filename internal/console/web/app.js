@@ -1224,7 +1224,7 @@ function tradingModal(x, r) {
     el("div", null,
       el("label", { class: "inline" }, tr, " Accept orders on " + x.symbol),
       el("div", { class: "row" }, field("Max order (" + unit + ")", qty), field("Max net position (" + unit + ")", pos)),
-      el("div", { class: "row" }, field("Price collar (% from OKX mid)", collar), field("Max order value (" + (x.symbol.split("-")[1] || "quote") + ")", value)),
+      el("div", { class: "row" }, field("Price collar (% from OKX mid, marketable prices)", collar), field("Max order value (" + (x.symbol.split("-")[1] || "quote") + ")", value)),
       x.okx ? el("p", { class: "muted", text: "OKX minimum order size: " + x.okx.min_base + " " + unit + ", in increments of " + x.okx.step_base + "." }) : null,
       field("Reason", reason)),
     (close) => [el("button", { class: "primary", text: "Save", onclick: async () => {

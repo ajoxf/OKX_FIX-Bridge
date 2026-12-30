@@ -754,8 +754,15 @@ func priceStr(p decimal.Decimal) string {
 }
 
 // checkPrice applies the fresh-price, collar and live-test checks shared by
-// new orders and amends. px is the limit price (zero for market orders).
-func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decimal.Decimal, market bool) (string, bool) {
+// new orders and amends. px is the limit price (zero for market orders);
+// side is the FIX side (54).
+//
+// The collar guards against paying away: it applies only to a marketable
+// limit price (a buy above the OKX mid, a sell below it). A passive price (a
+// buy below the mid, a sell above it) rests on the book at any distance, so
+// a counterparty's working orders are not rejected for being away from the
+// market (agreed with the business).
+func (r *Router) checkPrice(ent instruments.Entry, symbol string, side byte, base, px decimal.Decimal, market bool) (string, bool) {
 	mid, fresh := r.d.Prices.Mid(symbol)
 	if !fresh {
 		return fmt.Sprintf("no fresh OKX price for %s; order not sent", symbol), false
@@ -764,8 +771,9 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decim
 		if !px.IsPositive() {
 			return "limit price must be > 0", false
 		}
+		marketable := (side == SideBuy && px.GreaterThan(mid)) || (side == SideSell && px.LessThan(mid))
 		dev := px.Sub(mid).Abs().Div(mid).Mul(decimal.NewFromInt(100))
-		if collar := r.lim(ent).PriceCollarPct; dev.GreaterThan(collar) {
+		if collar := r.lim(ent).PriceCollarPct; marketable && dev.GreaterThan(collar) {
 			return fmt.Sprintf("price %s is %s%% from the OKX mid %s (collar %s%%)", px, dev.StringFixed(2), mid, collar), false
 		}
 	}
@@ -871,7 +879,7 @@ func (r *Router) onNew(n NewOrder) {
 		r.reject(n, "%v", err)
 		return
 	}
-	if text, ok := r.checkPrice(ent, n.Symbol, base, n.Price, ordType == okx.OrdMarket); !ok {
+	if text, ok := r.checkPrice(ent, n.Symbol, n.Side, base, n.Price, ordType == okx.OrdMarket); !ok {
 		r.reject(n, "%s", text)
 		return
 	}
@@ -1272,7 +1280,7 @@ func (r *Router) onReplace(q ReplaceRequest) {
 	} else if !o.okxBase.IsZero() {
 		okxNew = o.okxBase
 	}
-	if text, ok := r.checkPrice(ent, q.Symbol, base, q.Price, false); !ok {
+	if text, ok := r.checkPrice(ent, q.Symbol, o.in.Side, base, q.Price, false); !ok {
 		fail(CxlOther, text)
 		return
 	}
