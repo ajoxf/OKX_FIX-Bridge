@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/config"
 	"github.com/ajoxf/OKX_FIX-Bridge/internal/okx"
 )
@@ -24,6 +26,9 @@ const OverlayMarkets = "markets"
 // null entry removes one (back to prices only).
 type MarketsOverlay struct {
 	Markets map[string]*config.MarketLimits `json:"markets,omitempty"`
+	// LiveTestMaxNotional replaces live_test.max_order_notional (per-order
+	// value cap of a live-test node), set on the Symbols tab.
+	LiveTestMaxNotional *decimal.Decimal `json:"live_test_max_order_notional,omitempty"`
 }
 
 // StartSettings are the console settings a node applies only at start.
@@ -41,6 +46,9 @@ func LoadStart(ctx context.Context, st Store) (StartSettings, error) {
 // instruments list go to that instrument, the others to risk.markets.
 // Nothing applies when okx_markets is off.
 func ApplyMarkets(c *config.Config, ov MarketsOverlay) {
+	if c.LiveTest.Enabled && ov.LiveTestMaxNotional != nil && ov.LiveTestMaxNotional.IsPositive() {
+		c.LiveTest.MaxOrderNotional = *ov.LiveTestMaxNotional
+	}
 	if !c.OKXMarkets.Enabled || len(ov.Markets) == 0 {
 		return
 	}
@@ -277,6 +285,81 @@ func (c *Console) applyMarket(ctx context.Context, ch Change, by string) (string
 			l.MaxOrderQty, l.MaxNetPosition, l.PriceCollarPct), nil
 	}
 	return req.Symbol + ": trading off now, prices only", nil
+}
+
+// LiveTestRequest is the payload of a "live_test" change: the per-order
+// value cap of a live-test node.
+type LiveTestRequest struct {
+	MaxOrderNotional decimal.Decimal `json:"max_order_notional"`
+}
+
+func (c *Console) liveTestRequest(w http.ResponseWriter, r *http.Request, who *caller) {
+	var in struct {
+		LiveTestRequest
+		Reason      string
+		BaseVersion int64 `json:"base_version"`
+	}
+	if err := decode(r, &in); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if strings.TrimSpace(in.Reason) == "" {
+		fail(w, 400, "Enter a reason for the change")
+		return
+	}
+	if !in.MaxOrderNotional.IsPositive() {
+		fail(w, 400, "Enter a maximum order value greater than 0")
+		return
+	}
+	payload, _ := json.Marshal(in.LiveTestRequest)
+	ch, err := c.o.Store.CreateChange(r.Context(), Change{Kind: "live_test", Target: "live-test cap " + in.MaxOrderNotional.String(), Payload: payload,
+		BaseVersion: in.BaseVersion, Status: ChangePending, RequestedBy: who.user.Username, RequestedAt: c.o.Now().UTC(), Reason: in.Reason})
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	c.applyNow(w, r, who, ch)
+}
+
+func (c *Console) applyLiveTest(ctx context.Context, ch Change, by string) (string, error) {
+	var req LiveTestRequest
+	if err := json.Unmarshal(ch.Payload, &req); err != nil {
+		return "", err
+	}
+	if !req.MaxOrderNotional.IsPositive() {
+		return "", errors.New("the maximum order value must be greater than 0")
+	}
+	old, ov, err := loadMarkets(ctx, c.o.Store)
+	if err != nil {
+		return "", err
+	}
+	if old.Version != ch.BaseVersion {
+		return "", errors.New("Symbols were changed by another user. Reload and try again")
+	}
+	check, err := c.effectiveConfig(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !check.LiveTest.Enabled {
+		return "", errors.New("live-test mode is off on this node; there is no cap to change")
+	}
+	v := req.MaxOrderNotional
+	ov.LiveTestMaxNotional = &v
+	ApplyMarkets(check, ov)
+	if err := check.Validate(); err != nil {
+		return "", err
+	}
+	doc, _ := json.Marshal(ov)
+	if _, err := c.o.Store.PutOverlay(ctx, OverlayMarkets, doc, old.Version, by, c.o.Now().UTC()); err != nil {
+		return "", err
+	}
+	if err := c.o.Backend.ReloadRisk(fmt.Sprintf("console change #%d by %s", ch.ID, by)); err != nil {
+		if _, rerr := c.o.Store.PutOverlay(ctx, OverlayMarkets, old.Doc, old.Version+1, by+" (rollback)", c.o.Now().UTC()); rerr != nil {
+			c.o.Log.Error("rollback of market settings failed", "err", rerr)
+		}
+		return "", fmt.Errorf("the node refused the change: %w", err)
+	}
+	return fmt.Sprintf("Live-test cap now %s per order", v), nil
 }
 
 // symbolsCSV lists every market with OKX's rules and the trading limits.

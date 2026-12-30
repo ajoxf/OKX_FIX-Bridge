@@ -785,8 +785,12 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, side byte, bas
 		if !market {
 			p = px
 		}
-		if notional := base.Mul(p); notional.GreaterThan(lt.MaxNotional) {
-			return fmt.Sprintf("live test: order value %s exceeds live_test.max_order_notional %s", notional.StringFixed(2), lt.MaxNotional), false
+		max := lt.MaxNotional
+		if v := r.risk.cfg.LiveTestMaxNotional; v.IsPositive() {
+			max = v // as changed on the Symbols tab
+		}
+		if notional := base.Mul(p); notional.GreaterThan(max) {
+			return fmt.Sprintf("live test: order value %s exceeds the live-test cap of %s per order", notional.StringFixed(2), max), false
 		}
 	}
 	return "", true

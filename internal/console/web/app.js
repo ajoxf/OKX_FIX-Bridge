@@ -1199,6 +1199,10 @@ async function symbolsView(main) {
   [only, liveOnly, size].forEach((c) => c.addEventListener("change", () => { SYM.page = 0; draw(); }));
   draw();
   main.append(el("div", { class: "grid" },
+    r.live_test.enabled ? el("div", { class: "banner warn panel wide row spread" },
+      el("span", null, "Live test: every order is capped at ", el("b", { text: r.live_test.max_order_notional + " USDT" }),
+        " of value, on top of each market's limits. Orders above it are rejected."),
+      admin ? el("button", { class: "small", text: "Change cap…", onclick: () => liveTestModal(r) }) : null) : null,
     panel("OKX markets over FIX", el("div", null,
       el("p", { class: "muted" }, "Every OKX market is offered to FXCubic under its OKX name. In FXCubic's ONEZERO provider, map each instrument 1:1 to the name in the first column. Prices flow for every market FXCubic asks for. Orders are accepted only where trading is on: ",
         el("b", { text: on + (on === 1 ? " market" : " markets") }), " now."),
@@ -1210,7 +1214,24 @@ async function symbolsView(main) {
       el("li", { text: "Quantities are in coins or ounces, never OKX contracts. FXCubic sets contract size 1." }),
       el("li", { text: "Dated futures carry their expiry date in the name (BTC-USDT-250627): FXCubic remaps when one expires. Perpetual swaps never change name." }),
       el("li", { text: "Trading on, off and the limits apply at once. The list of markets is refreshed from OKX every hour." }),
-      r.live_test.enabled ? el("li", { text: "Live test: every order is also capped at " + r.live_test.max_order_notional + " USD of value." }) : null))));
+      r.live_test.enabled ? el("li", { text: "Live test: every order is also capped at " + r.live_test.max_order_notional + " USDT of value (Change cap… above)." }) : null))));
+}
+
+// liveTestModal changes the live-test per-order value cap; applied at once.
+function liveTestModal(r) {
+  const cap = el("input", { class: "num", value: r.live_test.max_order_notional, placeholder: "USDT" });
+  const reason = el("input", { placeholder: "Reason (recorded in the audit log)" });
+  modal("Live-test order cap",
+    el("div", null,
+      el("p", { class: "muted", text: "The largest value one order may have while Nexus is in live-test mode, in USDT (quantity × price). It applies to every market, on top of each market's own limits, and takes effect at once." }),
+      field("Max order value (USDT)", cap),
+      field("Reason", reason)),
+    (close) => [el("button", { class: "primary", text: "Save", onclick: async () => {
+      try {
+        const out = await api("POST", "/api/symbols/live-test", { max_order_notional: cap.value.trim() || "0", reason: reason.value, base_version: r.version });
+        close(); toast(out.result || "Live-test cap saved."); showTab("symbols");
+      } catch (e) { toast(e.message, true); }
+    } })]);
 }
 
 function tradingModal(x, r) {
