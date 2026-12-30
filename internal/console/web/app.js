@@ -507,8 +507,8 @@ function pricesTable(m) {
   return table([
     { label: "Symbol", get: (q) => q.symbol },
     (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
-    { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
-    { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
+    { label: "Bid", num: true, cls: "bid", get: (q) => fmtPx(q.bid) },
+    { label: "Ask", num: true, cls: "ask", get: (q) => fmtPx(q.ask) },
     { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
     { label: "OKX → Nexus (ms)", num: true, title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
     { label: "Nexus → FIX (ms)", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
@@ -634,6 +634,14 @@ function monitorPanels(m, msgs) {
 // OKX reports fees negative when charged: show the charge as a plain
 // amount and a rebate with "+".
 const feeText = (v) => { const n = Number(v); if (!isFinite(n)) return v; return n <= 0 ? String(v).replace(/^-/, "") : "+" + v; };
+// fmtPx shows a decimal price string with 4 decimals, so digits stay in place
+// as prices update. Prices finer than 4 decimals keep all their digits (never
+// rounded). Works on the string: no floating point.
+const fmtPx = (v) => {
+  if (v === undefined || v === null || v === "") return "—";
+  const [i, f = ""] = String(v).split(".");
+  return i + "." + (f.length >= 4 ? f : f + "0".repeat(4 - f.length));
+};
 const fmtMs = (v) => (!v ? "—" : v < 1 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v).toLocaleString());
 const msPair = (last, avg) => (last || avg ? fmtMs(last) + " / " + fmtMs(avg) : "—");
 

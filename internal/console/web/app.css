@@ -175,8 +175,8 @@ td { border-bottom: 1px solid var(--line-soft); padding: .38rem .7rem; vertical-
 tbody tr:last-child td { border-bottom: 0; }
 th.num { text-align: right; }
 td.num { text-align: right; font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-td.bid { color: var(--bid); }
-td.ask { color: var(--ask); }
+td.bid { color: var(--bid); min-width: 8.5rem; }
+td.ask { color: var(--ask); min-width: 8.5rem; }
 tr.click { cursor: pointer; }
 tr.click:hover td { background: var(--hover); }
 .empty { color: var(--muted); padding: .8rem .7rem; }
