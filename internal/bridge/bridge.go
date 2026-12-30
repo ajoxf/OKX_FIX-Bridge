@@ -118,6 +118,8 @@ type Bridge struct {
 
 	rest     *okx.RESTClient
 	fees     spotFees
+	bands    priceBands
+	liveCfg  *config.Config // latest config applied by ReloadRisk (guarded by mu)
 	creds    map[string]okx.Credentials
 	accounts []config.Account
 	recon    map[string]chan struct{} // reconciliation triggers by account
@@ -306,6 +308,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 		PosMode:    func(acct string) string { return posModes[acct] },
 		SpotFee:    b.fees.get,
 		SpotMargin: func(acct string) bool { return spotMargin[acct] },
+		BuyLimit:   b.bands.buyLimit,
 		Lookup:     lk, RESTCancel: lk,
 		Reporter: reporter{trade: trades, dc: dropCopy}, IDs: ids, Log: o.Logger, LiveTest: liveCap,
 		AccountLimit: acctLimits, Observe: b.metrics.observe, RequireAccountState: true,
@@ -427,6 +430,7 @@ func Start(ctx context.Context, o Options) (*Bridge, error) {
 	}
 	b.goRun(func() { inst.Refresh(runCtx, every) })
 	b.goRun(func() { b.clockLoop(runCtx, 5*time.Minute) })
+	b.goRun(func() { b.priceBandLoop(runCtx) })
 	if c.HA.Mode == "lease" {
 		b.goRun(func() { b.snapshotLoop(runCtx, c.Orders.SnapshotEvery.Duration) })
 	}
@@ -1247,6 +1251,9 @@ func (b *Bridge) ReloadRisk(by string) error {
 		return errors.New("router busy")
 	}
 	b.MarketData.Watch(tradingMarkets(nc)...)
+	b.mu.Lock()
+	b.liveCfg = nc
+	b.mu.Unlock()
 	b.log.Warn("AUDIT risk settings reloaded", "by", by, "file", b.cfgPath)
 	if b.journal != nil {
 		if _, err := b.journal.Append("audit.risk", map[string]any{"by": by, "risk": nc.Risk, "routes": nc.Routes,

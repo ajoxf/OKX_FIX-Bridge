@@ -903,6 +903,14 @@ func TestSpotInMarginAccount(t *testing.T) {
 	if a := f.gw.sent[1]; a.TdMode != "cross" || a.OrdType != "ioc" || a.Px != "50500.0" || a.TgtCcy != "" || a.Sz != "0.50000000" {
 		t.Fatalf("buy args %+v", a)
 	}
+	// OKX's own band below the collar: the IOC is capped at it.
+	f.r.d.BuyLimit = func(string) (decimal.Decimal, bool) { return d("50200.3"), true }
+	f.submit(NewOrder{ClOrdID: "b9", Symbol: "BTCUSD", Side: SideBuy, OrdType: '1', TIF: '1', Qty: d("0.1"), Price: d("50000")})
+	if a := f.gw.sent[len(f.gw.sent)-1]; a.Px != "50200.3" {
+		t.Fatalf("band cap: %+v", a)
+	}
+	f.gw.sent = f.gw.sent[:len(f.gw.sent)-1]
+	f.r.d.BuyLimit = nil
 	// Limit orders keep their own price; swaps are unchanged.
 	f.submit(gtc("g1", "0.1", "49990"))
 	f.submit(ioc("p1", "BTCUSD.perp", "buy", "1", "50000"))

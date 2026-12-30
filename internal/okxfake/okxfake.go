@@ -31,8 +31,12 @@ type Server struct {
 	// AcctLv is the account mode reported by /account/config: "2"
 	// (single-currency margin, default), "3" multi-currency, "4" portfolio.
 	// In 3 and 4, spot orders in cash mode are refused as OKX does.
-	AcctLv   string
-	Interval time.Duration // push interval (books5 pushes every 100 ms on OKX)
+	AcctLv string
+	// PriceBandPct, when set, enables an OKX price band of ± that percent
+	// around the book's mid (public/price-limit); buys above it are refused
+	// with 51137 as OKX does.
+	PriceBandPct string
+	Interval     time.Duration // push interval (books5 pushes every 100 ms on OKX)
 
 	mu          sync.Mutex
 	instruments []Instrument
@@ -103,6 +107,7 @@ func (s *Server) Subscribes() int {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v5/public/instruments", s.serveInstruments)
+	mux.HandleFunc("/api/v5/public/price-limit", s.servePriceLimit)
 	mux.HandleFunc("/api/v5/public/time", s.serveTime)
 	mux.HandleFunc("/ws/v5/public", s.serveWS)
 	mux.HandleFunc("/ws/v5/private", s.servePrivateWS)

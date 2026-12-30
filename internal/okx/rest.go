@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/ajoxf/OKX_FIX-Bridge/internal/msglog"
 )
 
 // RESTClient is a minimal OKX REST client. This milestone needs only public
@@ -378,4 +382,50 @@ func (c *RESTClient) Positions(ctx context.Context, cr Credentials) ([]Position,
 	}
 	var out []Position
 	return out, json.Unmarshal(data, &out)
+}
+
+// PriceLimit is OKX's price band for an instrument: orders priced outside
+// it are refused (sCode 51137 / 51138).
+type PriceLimit struct {
+	BuyLmt, SellLmt decimal.Decimal
+	Enabled         bool
+	Ts              time.Time
+}
+
+// PriceLimit reads GET /api/v5/public/price-limit for one instrument.
+func (c *RESTClient) PriceLimit(ctx context.Context, instID string) (PriceLimit, error) {
+	data, err := c.getPublic(ctx, "/api/v5/public/price-limit", url.Values{"instId": {instID}})
+	if err != nil {
+		return PriceLimit{}, err
+	}
+	return ParsePriceLimit(data)
+}
+
+// ParsePriceLimit decodes the data of a price-limit response.
+func ParsePriceLimit(data json.RawMessage) (PriceLimit, error) {
+	var raw []struct {
+		BuyLmt  string `json:"buyLmt"`
+		SellLmt string `json:"sellLmt"`
+		Ts      string `json:"ts"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil || len(raw) == 0 {
+		return PriceLimit{}, fmt.Errorf("decode price limit: %v", err)
+	}
+	r := raw[0]
+	var pl PriceLimit
+	pl.Enabled = r.Enabled == nil || *r.Enabled
+	if !pl.Enabled {
+		return pl, nil
+	}
+	b, err1 := decimal.NewFromString(r.BuyLmt)
+	s, err2 := decimal.NewFromString(r.SellLmt)
+	if err1 != nil || err2 != nil || !b.IsPositive() || !s.IsPositive() {
+		return PriceLimit{}, fmt.Errorf("price limit %q/%q unreadable", r.BuyLmt, r.SellLmt)
+	}
+	pl.BuyLmt, pl.SellLmt = b, s
+	if ms, err := strconv.ParseInt(r.Ts, 10, 64); err == nil {
+		pl.Ts = time.UnixMilli(ms)
+	}
+	return pl, nil
 }

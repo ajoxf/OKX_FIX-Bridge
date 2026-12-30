@@ -231,10 +231,12 @@ func TestOrderRejectsBeforeOKX(t *testing.T) {
 func TestSpotOrdersInMultiCurrencyAccount(t *testing.T) {
 	fake, ep := newFake(t)
 	fake.AcctLv = "3"
+	fake.PriceBandPct = "0.2" // OKX's band, tighter than the 1% collar: buys above it are refused (51137)
 	cfg := testConfig(t)
 	br := startBridge(t, cfg, ep)
 	e := &env{fake: fake, br: br, cfg: cfg}
 	waitLinks(t, br)
+	waitFor(t, "OKX price band read", func() bool { _, ok := br.bands.buyLimit("BTC-USDT"); return ok })
 	e.hub = startHub(t, cfg)
 	if err := e.hub.SubscribeMD("quote", "md", "1", 5, "BTCUSD"); err != nil {
 		t.Fatal(err)
