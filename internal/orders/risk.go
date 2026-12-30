@@ -268,28 +268,40 @@ func (r *Router) EnforceKillSwitches() int {
 func (r *Router) Positions() []PositionView {
 	var out []PositionView
 	r.do(func() {
+		// One row per account and position: a spot coin once (the coin held
+		// is shared by every market quoting it), a derivative per contract.
+		// Only what is open: a position of at least OKX's minimum order size,
+		// or working orders.
 		seen := map[string]bool{}
-		for _, o := range r.byOKX {
-			k := o.account + "|" + o.in.Symbol
-			if !seen[k] {
-				seen[k] = true
-				out = append(out, r.position(o.account, o.ent))
-			}
-		}
-		for _, e := range r.d.Instruments.All() {
-			acct := r.route("", e.Config.HubSymbol, e.Config.Account)
-			k := acct + "|" + e.Config.HubSymbol
+		add := func(acct string, e instruments.Entry) {
+			k := acct + "|" + positionKey(e)
 			if seen[k] {
-				continue
+				return
+			}
+			pv := r.position(acct, e)
+			if (pv.Position.IsZero() || pv.Dust) && pv.WorkingBuy.IsZero() && pv.WorkingSell.IsZero() {
+				return
 			}
 			seen[k] = true
-			pv := r.position(acct, e)
-			// Of the OKX markets offered under their own name (hundreds),
-			// list only those switched on or with a position.
-			if _, set := r.risk.cfg.Instruments[e.Config.HubSymbol]; !set && pv.Position.IsZero() && pv.WorkingBuy.IsZero() && pv.WorkingSell.IsZero() {
-				continue
-			}
 			out = append(out, pv)
+		}
+		for _, o := range r.byOKX { // markets with working orders first
+			if !o.final {
+				add(o.account, o.ent)
+			}
+		}
+		// Every account a symbol can be routed to: its own, and the accounts
+		// of the routing rules naming it or no symbol.
+		for _, e := range r.d.Instruments.All() {
+			if !r.lim(e).Trading && !e.Spec.IsDerivative() {
+				continue // spot coins show on the markets switched on
+			}
+			add(r.route("", e.Config.HubSymbol, e.Config.Account), e)
+			for _, rt := range r.risk.cfg.Routes {
+				if rt.Symbol == "" || rt.Symbol == e.Config.HubSymbol {
+					add(rt.Account, e)
+				}
+			}
 		}
 	})
 	sort.Slice(out, func(i, j int) bool {
@@ -401,7 +413,19 @@ func (r *Router) position(acct string, e instruments.Entry) PositionView {
 	if min := e.Spec.SzToBase(e.Spec.MinSz); !pv.Position.IsZero() && min.IsPositive() && pv.Position.Abs().LessThan(min) {
 		pv.Dust = true
 	}
+	if tick := e.Spec.TickSz; tick.IsPositive() && !pv.AvgPx.IsZero() {
+		pv.AvgPx = pv.AvgPx.Round(-tick.Exponent()) // OKX's average to the market's price step
+	}
 	return pv
+}
+
+// positionKey: a spot position is the base coin held, a derivative its
+// contract.
+func positionKey(e instruments.Entry) string {
+	if e.Spec.IsDerivative() {
+		return e.Config.InstID
+	}
+	return "coin:" + strings.SplitN(e.Config.InstID, "-", 2)[0]
 }
 
 func productType(instType string) string {
