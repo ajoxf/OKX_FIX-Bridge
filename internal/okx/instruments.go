@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/shopspring/decimal"
 )
@@ -12,15 +14,19 @@ import (
 // uses. All numbers stay decimals parsed from OKX's own strings, so nothing
 // is ever printed from a float (no "1e-08").
 type InstrumentSpec struct {
-	InstID   string
-	InstType string // SPOT, SWAP, FUTURES
-	State    string // live, suspend, preopen, test
-	TickSz   decimal.Decimal
-	LotSz    decimal.Decimal // SPOT: base units; SWAP/FUTURES: contracts
-	MinSz    decimal.Decimal // same unit as LotSz
-	CtVal    decimal.Decimal // SWAP/FUTURES: base units per contract
-	CtValCcy string
-	CtType   string // linear, inverse
+	InstID string
+	// InstIDCode is OKX's numeric instrument code (0 when OKX has none). OKX
+	// requires it instead of instId on WebSocket order, amend and cancel
+	// requests; it can differ between live and demo trading.
+	InstIDCode int64
+	InstType   string // SPOT, SWAP, FUTURES
+	State      string // live, suspend, preopen, test
+	TickSz     decimal.Decimal
+	LotSz      decimal.Decimal // SPOT: base units; SWAP/FUTURES: contracts
+	MinSz      decimal.Decimal // same unit as LotSz
+	CtVal      decimal.Decimal // SWAP/FUTURES: base units per contract
+	CtValCcy   string
+	CtType     string // linear, inverse
 	// Problem says why Nexus cannot trade this instrument (e.g. an inverse
 	// contract, or a field OKX left empty); "" when it can. The list OKX
 	// returns covers every instrument of a type, most of them not
@@ -29,15 +35,16 @@ type InstrumentSpec struct {
 }
 
 type rawInstrument struct {
-	InstID   string `json:"instId"`
-	InstType string `json:"instType"`
-	State    string `json:"state"`
-	TickSz   string `json:"tickSz"`
-	LotSz    string `json:"lotSz"`
-	MinSz    string `json:"minSz"`
-	CtVal    string `json:"ctVal"`
-	CtValCcy string `json:"ctValCcy"`
-	CtType   string `json:"ctType"`
+	InstID     string          `json:"instId"`
+	InstIDCode json.RawMessage `json:"instIdCode"`
+	InstType   string          `json:"instType"`
+	State      string          `json:"state"`
+	TickSz     string          `json:"tickSz"`
+	LotSz      string          `json:"lotSz"`
+	MinSz      string          `json:"minSz"`
+	CtVal      string          `json:"ctVal"`
+	CtValCcy   string          `json:"ctValCcy"`
+	CtType     string          `json:"ctType"`
 }
 
 // ParseInstruments decodes the data array of a public/instruments response.
@@ -48,7 +55,8 @@ func ParseInstruments(data json.RawMessage) ([]InstrumentSpec, error) {
 	}
 	out := make([]InstrumentSpec, 0, len(raw))
 	for _, r := range raw {
-		s := InstrumentSpec{InstID: r.InstID, InstType: r.InstType, State: r.State, CtValCcy: r.CtValCcy, CtType: r.CtType}
+		s := InstrumentSpec{InstID: r.InstID, InstType: r.InstType, State: r.State, CtValCcy: r.CtValCcy, CtType: r.CtType,
+			InstIDCode: parseCode(r.InstIDCode)}
 		if err := s.parseNumbers(r); err != nil {
 			s.Problem = err.Error()
 		} else if err := s.Validate(); err != nil {
@@ -57,6 +65,20 @@ func ParseInstruments(data json.RawMessage) ([]InstrumentSpec, error) {
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// parseCode reads instIdCode, sent as a JSON number (or a string); null,
+// missing or unreadable gives 0 (none).
+func parseCode(raw json.RawMessage) int64 {
+	t := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	if t == "" || t == "null" {
+		return 0
+	}
+	n, err := strconv.ParseInt(t, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 func (s *InstrumentSpec) parseNumbers(r rawInstrument) error {

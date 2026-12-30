@@ -243,6 +243,7 @@ func (c *RESTClient) AccountConfig(ctx context.Context, cr Credentials) (posMode
 
 // CancelOrder cancels over REST (fallback when no order link is ready).
 func (c *RESTClient) CancelOrder(ctx context.Context, cr Credentials, a CancelArgs) error {
+	a.InstIDCode = 0 // REST identifies the instrument by instId
 	_, err := c.postSigned(ctx, cr, "/api/v5/trade/cancel-order", a)
 	return err
 }

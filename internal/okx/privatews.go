@@ -151,6 +151,9 @@ type wsOp struct {
 // PlaceOrder sends an "order" op. id correlates the response (use the
 // clOrdId). expTime is the absolute deadline after which OKX must drop it.
 func (p *PrivateWS) PlaceOrder(id string, args OrderArgs, expTime time.Time) error {
+	if args.InstIDCode != 0 {
+		args.InstID = "" // OKX WebSocket order ops identify the instrument by instIdCode
+	}
 	op := wsOp{ID: id, Op: "order", Args: []OrderArgs{args}}
 	if !expTime.IsZero() {
 		op.ExpTime = strconv.FormatInt(expTime.UnixMilli(), 10)
@@ -160,31 +163,39 @@ func (p *PrivateWS) PlaceOrder(id string, args OrderArgs, expTime time.Time) err
 
 // CancelArgs identifies an order to cancel.
 type CancelArgs struct {
-	InstID  string `json:"instId"`
-	ClOrdID string `json:"clOrdId,omitempty"`
-	OrdID   string `json:"ordId,omitempty"`
+	InstID     string `json:"instId,omitempty"`
+	InstIDCode int64  `json:"instIdCode,omitempty"` // WebSocket only; REST uses instId
+	ClOrdID    string `json:"clOrdId,omitempty"`
+	OrdID      string `json:"ordId,omitempty"`
 }
 
 // CancelOrder sends a "cancel-order" op.
 func (p *PrivateWS) CancelOrder(id string, args CancelArgs) error {
+	if args.InstIDCode != 0 {
+		args.InstID = ""
+	}
 	return p.sendReady(wsOp{ID: id, Op: "cancel-order", Args: []CancelArgs{args}})
 }
 
 // AmendArgs amends a live order. NewSz is the new total size in OKX units
 // (including any filled part); ReqID is echoed on the orders push.
 type AmendArgs struct {
-	InstID  string `json:"instId"`
-	ClOrdID string `json:"clOrdId,omitempty"`
-	OrdID   string `json:"ordId,omitempty"`
-	ReqID   string `json:"reqId"`
-	NewSz   string `json:"newSz,omitempty"`
-	NewPx   string `json:"newPx,omitempty"`
+	InstID     string `json:"instId,omitempty"`
+	InstIDCode int64  `json:"instIdCode,omitempty"` // WebSocket only
+	ClOrdID    string `json:"clOrdId,omitempty"`
+	OrdID      string `json:"ordId,omitempty"`
+	ReqID      string `json:"reqId"`
+	NewSz      string `json:"newSz,omitempty"`
+	NewPx      string `json:"newPx,omitempty"`
 	// CxlOnFail: never; a failed amend leaves the order as it was and the
 	// Hub decides what to do.
 }
 
 // AmendOrder sends an "amend-order" op.
 func (p *PrivateWS) AmendOrder(id string, args AmendArgs) error {
+	if args.InstIDCode != 0 {
+		args.InstID = ""
+	}
 	return p.sendReady(wsOp{ID: id, Op: "amend-order", Args: []AmendArgs{args}})
 }
 

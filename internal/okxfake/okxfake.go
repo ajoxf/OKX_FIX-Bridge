@@ -125,12 +125,13 @@ func (s *Server) serveInstruments(w http.ResponseWriter, r *http.Request) {
 		CtVal    string `json:"ctVal"`
 		CtValCcy string `json:"ctValCcy"`
 		CtType   string `json:"ctType"`
+		Code     int64  `json:"instIdCode"`
 	}
 	out := []rawInst{}
 	s.mu.Lock()
-	for _, in := range s.instruments {
+	for i, in := range s.instruments {
 		if in.InstType == t {
-			out = append(out, rawInst{in.InstID, in.InstType, in.State, in.TickSz, in.LotSz, in.MinSz, in.CtVal, in.CtValCcy, in.CtType})
+			out = append(out, rawInst{in.InstID, in.InstType, in.State, in.TickSz, in.LotSz, in.MinSz, in.CtVal, in.CtValCcy, in.CtType, instCode(i)})
 		}
 	}
 	s.mu.Unlock()
@@ -267,4 +268,19 @@ func (s *Server) DropOnePublic() bool {
 		}
 	}
 	return false
+}
+
+// instCode is the fake's instIdCode for the i-th instrument.
+func instCode(i int) int64 { return int64(10001 + i) }
+
+// instByCode resolves an instIdCode to its instId ("" if unknown).
+func (s *Server) instByCode(code int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, in := range s.instruments {
+		if instCode(i) == code {
+			return in.InstID
+		}
+	}
+	return ""
 }

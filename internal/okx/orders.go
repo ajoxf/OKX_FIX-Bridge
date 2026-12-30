@@ -93,7 +93,8 @@ const (
 // OrderArgs is one "args" entry of a private WS "order" op (identical fields
 // to REST POST /api/v5/trade/order).
 type OrderArgs struct {
-	InstID     string `json:"instId"`
+	InstID     string `json:"instId,omitempty"`
+	InstIDCode int64  `json:"instIdCode,omitempty"` // WebSocket ops: required by OKX instead of instId
 	TdMode     string `json:"tdMode"`
 	Ccy        string `json:"ccy,omitempty"`
 	ClOrdID    string `json:"clOrdId"`
@@ -146,12 +147,13 @@ func BuildOrderArgs(in OrderInput) (OrderArgs, error) {
 		return OrderArgs{}, err
 	}
 	a := OrderArgs{
-		InstID:  in.Spec.InstID,
-		TdMode:  in.TdMode,
-		ClOrdID: in.ClOrdID,
-		Side:    in.Side,
-		OrdType: in.OrdType,
-		Sz:      in.Spec.FormatSz(sz),
+		InstID:     in.Spec.InstID,
+		InstIDCode: in.Spec.InstIDCode,
+		TdMode:     in.TdMode,
+		ClOrdID:    in.ClOrdID,
+		Side:       in.Side,
+		OrdType:    in.OrdType,
+		Sz:         in.Spec.FormatSz(sz),
 	}
 	switch in.OrdType {
 	case OrdMarket:

@@ -359,6 +359,12 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			}
 			var a okx.OrderArgs
 			_ = json.Unmarshal(req.Args[0], &a)
+			// Like OKX: WebSocket order ops identify the instrument by instIdCode.
+			if a.InstID = s.instByCode(a.InstIDCode); a.InstID == "" {
+				b, _ := json.Marshal(noInstIDCode(req.ID, "order", a.ClOrdID))
+				_ = write(b)
+				continue
+			}
 			if ms, err := strconv.ParseInt(req.ExpTime, 10, 64); err == nil && s.Now().After(time.UnixMilli(ms)) {
 				// OKX drops a request whose expTime has passed on its clock.
 				b, _ := json.Marshal(okx.OpResponse{ID: req.ID, Op: "order", Code: "1", Msg: "",
@@ -374,6 +380,11 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			}
 			var a okx.CancelArgs
 			_ = json.Unmarshal(req.Args[0], &a)
+			if s.instByCode(a.InstIDCode) == "" {
+				b, _ := json.Marshal(noInstIDCode(req.ID, "cancel-order", a.ClOrdID))
+				_ = write(b)
+				continue
+			}
 			res := s.cancelFor(acct, a.ClOrdID, "1", "")
 			b, _ := json.Marshal(opResp(req.ID, "cancel-order", a.ClOrdID, res))
 			_ = write(b)
@@ -383,6 +394,11 @@ func (s *Server) servePrivateWS(w http.ResponseWriter, r *http.Request) {
 			}
 			var a okx.AmendArgs
 			_ = json.Unmarshal(req.Args[0], &a)
+			if a.InstID = s.instByCode(a.InstIDCode); a.InstID == "" {
+				b, _ := json.Marshal(noInstIDCode(req.ID, "amend-order", a.ClOrdID))
+				_ = write(b)
+				continue
+			}
 			s.amend(acct, req.ID, a, write)
 		}
 	}
@@ -979,4 +995,10 @@ func (s *Server) Prune(age time.Duration) {
 func msOr0(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n
+}
+
+// noInstIDCode is OKX's answer to a WebSocket order op without instIdCode.
+func noInstIDCode(id, op, clOrdID string) okx.OpResponse {
+	return okx.OpResponse{ID: id, Op: op, Code: "1", Msg: "Parameter instIdCode can not be empty.",
+		Data: []okx.OpResult{{ClOrdID: clOrdID, SCode: "50014", SMsg: "Parameter instIdCode can not be empty."}}}
 }
