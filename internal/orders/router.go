@@ -53,6 +53,9 @@ type Deps struct {
 	// spot orders then go as cross, so sells borrow the coin when the
 	// account does not hold it (DEVIATIONS #51).
 	SpotMargin func(account string) bool
+	// BuyLimit is OKX's highest allowed buy price for an instrument, read
+	// from OKX's price band and recent enough to use; ok=false otherwise.
+	BuyLimit   func(instID string) (px decimal.Decimal, ok bool)
 	Lookup     Lookup
 	RESTCancel RESTCanceler // optional: cancel fallback when no WS link is ready
 	Reporter   Reporter
@@ -782,10 +785,16 @@ func (r *Router) checkPrice(ent instruments.Entry, symbol string, base, px decim
 }
 
 // protectiveBuyPx is the highest price a market buy sent as IOC may pay:
-// the OKX mid plus the price collar, rounded down to the tick.
+// the OKX mid plus the price collar, but never above OKX's own price band
+// (OKX refuses those, sCode 51137), rounded down to the tick.
 func (r *Router) protectiveBuyPx(ent instruments.Entry, symbol string) decimal.Decimal {
 	mid, _ := r.d.Prices.Mid(symbol)
 	px := mid.Mul(decimal.NewFromInt(100).Add(r.lim(ent).PriceCollarPct)).Div(decimal.NewFromInt(100))
+	if r.d.BuyLimit != nil {
+		if lmt, ok := r.d.BuyLimit(ent.Config.InstID); ok && lmt.LessThan(px) {
+			px = lmt
+		}
+	}
 	if tick := ent.Spec.TickSz; tick.IsPositive() {
 		px = px.Div(tick).Floor().Mul(tick)
 	}

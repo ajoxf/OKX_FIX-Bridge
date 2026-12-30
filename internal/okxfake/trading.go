@@ -434,6 +434,14 @@ func (s *Server) placeOrder(acct, id string, a okx.OrderArgs, write func([]byte)
 			return
 		}
 	}
+	if buyLmt, _, ok := s.band(a.InstID); ok && a.Side == okx.Buy && a.Px != "" {
+		if px, err := decimal.NewFromString(a.Px); err == nil && px.GreaterThan(buyLmt) {
+			b, _ := json.Marshal(okx.OpResponse{ID: id, Op: "order", Code: "1", Data: []okx.OpResult{{ClOrdID: a.ClOrdID, SCode: "51137",
+				SMsg: "The highest price limit for buy orders is " + buyLmt.String() + "."}}})
+			_ = write(b)
+			return
+		}
+	}
 	sz, err1 := decimal.NewFromString(a.Sz)
 	if err1 != nil || !sz.IsPositive() {
 		b, _ := json.Marshal(okx.OpResponse{ID: id, Op: "order", Code: "1", Data: []okx.OpResult{{ClOrdID: a.ClOrdID, SCode: "51000", SMsg: "Parameter sz error"}}})
@@ -1033,4 +1041,37 @@ func (s *Server) serveTradeFee(w http.ResponseWriter, r *http.Request) {
 	t, m := TakerRate.Neg().String(), MakerRate.Neg().String()
 	writeEnvelope(w, "0", "", []map[string]any{{"instType": r.URL.Query().Get("instType"), "level": "Lv1", "taker": t, "maker": m,
 		"feeGroup": []map[string]string{{"groupId": "1", "taker": t, "maker": m}}}})
+}
+
+// band is the fake's price band of an instrument; ok=false when disabled
+// or the book is empty.
+func (s *Server) band(instID string) (buy, sell decimal.Decimal, ok bool) {
+	if s.PriceBandPct == "" {
+		return decimal.Zero, decimal.Zero, false
+	}
+	s.mu.Lock()
+	bk := s.books[instID]
+	s.mu.Unlock()
+	if len(bk[0]) == 0 || len(bk[1]) == 0 {
+		return decimal.Zero, decimal.Zero, false
+	}
+	bid, _ := decimal.NewFromString(bk[0][0][0])
+	ask, _ := decimal.NewFromString(bk[1][0][0])
+	mid := bid.Add(ask).Div(decimal.NewFromInt(2))
+	pct := decimal.RequireFromString(s.PriceBandPct).Div(decimal.NewFromInt(100))
+	one := decimal.NewFromInt(1)
+	return mid.Mul(one.Add(pct)).Round(1), mid.Mul(one.Sub(pct)).Round(1), true
+}
+
+func (s *Server) servePriceLimit(w http.ResponseWriter, r *http.Request) {
+	inst := r.URL.Query().Get("instId")
+	buy, sell, ok := s.band(inst)
+	row := map[string]any{"instType": "SPOT", "instId": inst, "enabled": ok, "ts": strconv.FormatInt(time.Now().UnixMilli(), 10)}
+	if ok {
+		row["buyLmt"], row["sellLmt"] = buy.String(), sell.String()
+	} else {
+		row["buyLmt"], row["sellLmt"] = "", ""
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": "0", "msg": "", "data": []any{row}})
 }
