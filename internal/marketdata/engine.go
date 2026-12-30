@@ -65,6 +65,7 @@ type Config struct {
 }
 
 type symState struct {
+	hub      string // Hub symbol
 	inst     string
 	lastSeq  int64
 	lastTs   time.Time
@@ -76,6 +77,7 @@ type symState struct {
 	lat      latency
 	subs     map[string]Subscription // key: session|MDReqID
 	watched  bool                    // followed with no subscriber (Watch)
+	lastPub  time.Time               // last fresh snapshot sent to subscribers
 }
 
 // Engine is safe for concurrent use.
@@ -95,6 +97,9 @@ type Engine struct {
 	// the OKX → Nexus delay is not distorted by the server's clock.
 	Offset func() time.Duration
 
+	// pubMu keeps snapshots of a symbol in order: it is held from building
+	// a snapshot until it is handed to the sink (taken before mu).
+	pubMu sync.Mutex
 	mu    sync.Mutex
 	syms  map[string]*symState // by Hub symbol
 	byIns map[string]*symState // by instId
@@ -137,6 +142,8 @@ func (e *Engine) Subscribe(sub Subscription) error {
 	if sub.Depth <= 0 || sub.Depth > e.cfg.Depth {
 		sub.Depth = e.cfg.Depth
 	}
+	e.pubMu.Lock()
+	defer e.pubMu.Unlock()
 	e.mu.Lock()
 	for _, st := range e.syms {
 		if _, dup := st.subs[subKey(sub)]; dup {
@@ -147,7 +154,7 @@ func (e *Engine) Subscribe(sub Subscription) error {
 	st, ok := e.syms[sub.HubSymbol]
 	first := !ok
 	if first {
-		st = &symState{inst: ent.Config.InstID, subs: map[string]Subscription{}}
+		st = &symState{hub: sub.HubSymbol, inst: ent.Config.InstID, subs: map[string]Subscription{}}
 		e.syms[sub.HubSymbol] = st
 		e.byIns[ent.Config.InstID] = st
 	}
@@ -204,7 +211,7 @@ func (e *Engine) Watch(symbols ...string) {
 	for sym, inst := range want {
 		st, ok := e.syms[sym]
 		if !ok {
-			st = &symState{inst: inst, subs: map[string]Subscription{}}
+			st = &symState{hub: sym, inst: inst, subs: map[string]Subscription{}}
 			e.syms[sym] = st
 			e.byIns[inst] = st
 			start = append(start, inst)
@@ -252,13 +259,28 @@ func (e *Engine) DropSession(session string) {
 
 // OnBook ingests a book from feed A or B. Safe to call from WS goroutines.
 func (e *Engine) OnBook(feed string, b okx.Book) {
+	e.pubMu.Lock()
+	defer e.pubMu.Unlock()
 	now := e.now()
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	out, ok := e.onBookLocked(feed, b, now)
+	e.mu.Unlock()
+	if ok {
+		for _, p := range out {
+			e.sink.Publish(p.sub, p.snap)
+		}
+	}
+}
+
+// onBookLocked takes a book update. When nothing was sent for the symbol in
+// the last throttle interval the snapshot goes out at once (returned);
+// otherwise it waits for flush, so a symbol never gets more than one
+// snapshot per interval.
+func (e *Engine) onBookLocked(feed string, b okx.Book, now time.Time) ([]pub, bool) {
 	e.stats.BooksIn++
 	st, ok := e.byIns[b.InstID]
 	if !ok {
-		return
+		return nil, false
 	}
 	// Arbitration across feeds A and B: keep only strictly newer data. The
 	// exchange timestamp orders updates; seqId breaks ties within the same
@@ -266,15 +288,15 @@ func (e *Engine) OnBook(feed string, b okx.Book) {
 	switch {
 	case b.Ts.Before(st.lastTs):
 		e.stats.Duplicates++
-		return
+		return nil, false
 	case b.Ts.Equal(st.lastTs) && (b.SeqID == 0 || b.SeqID <= st.lastSeq):
 		e.stats.Duplicates++
-		return
+		return nil, false
 	}
 	if b.Crossed() {
 		e.stats.Crossed++
 		e.log.Warn("crossed book from okx ignored", "inst", b.InstID, "feed", feed)
-		return
+		return nil, false
 	}
 	st.lastSeq, st.lastTs = b.SeqID, b.Ts
 	st.book, st.have, st.dirty, st.lastRecv = b, true, true, now
@@ -286,13 +308,25 @@ func (e *Engine) OnBook(feed string, b okx.Book) {
 		st.lat.feed(now.Add(off).Sub(b.Ts))
 	}
 	st.lat.in.add(now)
+	if len(st.subs) == 0 || now.Sub(st.lastPub) < e.interval() {
+		return nil, false
+	}
+	return e.publishLocked(st.hub, st, now), true
 }
 
-// Run publishes snapshots on the throttle tick until ctx ends.
+func (e *Engine) interval() time.Duration {
+	if e.cfg.Throttle <= 0 {
+		return 100 * time.Millisecond
+	}
+	return e.cfg.Throttle
+}
+
+// Run sends held-back snapshots once their symbol's interval is up, and
+// pulls stale prices, until ctx ends. It checks four times per interval.
 func (e *Engine) Run(ctx context.Context) {
-	tick := e.cfg.Throttle
-	if tick <= 0 {
-		tick = 100 * time.Millisecond
+	tick := e.interval() / 4
+	if tick < time.Millisecond {
+		tick = time.Millisecond
 	}
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -311,8 +345,10 @@ type pub struct {
 	snap Snapshot
 }
 
-// flush publishes every dirty symbol and pulls stale ones.
+// flush publishes every dirty symbol whose interval is up and pulls stale ones.
 func (e *Engine) flush() {
+	e.pubMu.Lock()
+	defer e.pubMu.Unlock()
 	now := e.now()
 	var out []pub
 	e.mu.Lock()
@@ -328,20 +364,39 @@ func (e *Engine) flush() {
 			e.log.Warn("price pulled: okx feed stale", "symbol", sym, "inst", st.inst, "silence", now.Sub(st.lastRecv).String())
 		case stale, !st.dirty:
 			continue
+		case len(st.subs) > 0 && now.Sub(st.lastPub) < e.interval():
+			continue // sent recently: wait for the interval
 		}
-		if !stale && len(st.subs) > 0 {
-			st.lat.sent(now, now.Sub(st.lastRecv))
-		}
-		snap := e.snapshotLocked(sym, st, ent, now)
-		for _, s := range st.subs {
-			out = append(out, pub{s, trim(snap, s.Depth)})
-		}
-		e.stats.Published++
+		out = append(out, e.snapshotPubsLocked(sym, st, ent, now, stale)...)
 	}
 	e.mu.Unlock()
 	for _, p := range out {
 		e.sink.Publish(p.sub, p.snap)
 	}
+}
+
+// publishLocked builds a fresh snapshot of st for its subscribers.
+func (e *Engine) publishLocked(sym string, st *symState, now time.Time) []pub {
+	ent, ok := e.inst.ByHub(sym)
+	if !ok {
+		return nil
+	}
+	return e.snapshotPubsLocked(sym, st, ent, now, false)
+}
+
+func (e *Engine) snapshotPubsLocked(sym string, st *symState, ent instruments.Entry, now time.Time, stale bool) []pub {
+	var out []pub
+	if !stale && len(st.subs) > 0 {
+		sent := e.now() // the moment of sending: includes Nexus's own processing
+		st.lat.sent(sent, sent.Sub(st.lastRecv))
+		st.lastPub = now
+	}
+	snap := e.snapshotLocked(sym, st, ent, now)
+	for _, s := range st.subs {
+		out = append(out, pub{s, trim(snap, s.Depth)})
+	}
+	e.stats.Published++
+	return out
 }
 
 // snapshotLocked builds the Hub view of a symbol and updates publish flags.

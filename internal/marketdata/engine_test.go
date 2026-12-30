@@ -128,6 +128,7 @@ func TestDualFeedArbitration(t *testing.T) {
 	if st := e.Stats(); st.Duplicates != 2 {
 		t.Fatalf("duplicates = %d", st.Duplicates)
 	}
+	*now = now.Add(100 * time.Millisecond)
 	e.flush()
 	if s := sk.last(); s.Bids[0].Px != "1.1" {
 		t.Fatalf("expected newest book, got %+v", s)
@@ -153,10 +154,20 @@ func TestThrottleLatestValueWins(t *testing.T) {
 		e.OnBook("A", book("BTC-USDT", now.UnixMilli()+i, i, "100", "1", "100.1", "1"))
 	}
 	e.OnBook("A", book("BTC-USDT", now.UnixMilli()+99, 99, "101", "1", "101.1", "1"))
+	// The first update went out at once; the rest wait for the interval.
+	if got := len(sk.all()) - n0; got != 1 || sk.last().Bids[0].Px != "100.0" {
+		t.Fatalf("leading update: %d snapshots, last %+v", got, sk.last())
+	}
+	*now = now.Add(50 * time.Millisecond)
+	e.flush() // interval not up: held
+	if got := len(sk.all()) - n0; got != 1 {
+		t.Fatalf("sent before the interval: %d", got)
+	}
+	*now = now.Add(50 * time.Millisecond)
 	e.flush()
 	e.flush() // nothing new: no extra publish
-	if got := len(sk.all()) - n0; got != 1 {
-		t.Fatalf("published %d snapshots for one tick, want 1", got)
+	if got := len(sk.all()) - n0; got != 2 {
+		t.Fatalf("published %d snapshots, want 2 (leading + latest)", got)
 	}
 	if sk.last().Bids[0].Px != "101.0" {
 		t.Fatalf("latest value lost: %+v", sk.last())
@@ -238,18 +249,19 @@ func TestQuoteLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 	// OKX stamped the book 20 ms before it arrived (local now + 5 ms offset).
+	// Nothing sent recently: it goes out at once.
 	e.OnBook("A", book("BTC-USDT", now.Add(5*time.Millisecond-20*time.Millisecond).UnixMilli(), 1, "100", "1", "101", "1"))
-	*now = now.Add(40 * time.Millisecond)
-	e.flush()
 	q := e.Quotes()[0]
-	if q.OKXToNexusMs != 20 || q.NexusToFIXMs != 40 || q.LastSent.IsZero() {
+	if q.OKXToNexusMs != 20 || q.NexusToFIXMs != 0 || q.LastSent.IsZero() {
 		t.Fatalf("latency: %+v", q)
 	}
+	// The next one, 10 ms later, waits for the 100 ms interval: 90 ms.
+	*now = now.Add(10 * time.Millisecond)
 	e.OnBook("A", book("BTC-USDT", now.Add(5*time.Millisecond).UnixMilli(), 2, "100", "1", "101.5", "1"))
-	*now = now.Add(time.Second)
+	*now = now.Add(90 * time.Millisecond)
 	e.flush()
-	if q := e.Quotes()[0]; q.UpdatesPerSec < 1.9 || q.UpdatesPerSec > 2.1 || q.NexusToFIXAvgMs <= 40 {
-		t.Fatalf("rate / average: %+v", q)
+	if q := e.Quotes()[0]; q.NexusToFIXMs != 90 || q.NexusToFIXAvgMs <= 0 || q.UpdatesPerSec <= 0 {
+		t.Fatalf("held update: %+v", q)
 	}
 	// A clock behind OKX's book time shows 0, never negative.
 	e.OnBook("A", book("BTC-USDT", now.Add(time.Second).UnixMilli(), 3, "100", "1", "101", "1"))
@@ -307,5 +319,31 @@ func TestWatchFollowsPricesWithoutSubscriber(t *testing.T) {
 	e.Watch()
 	if len(stopped) != 2 {
 		t.Fatalf("unwatched with no subscriber not stopped: %v", stopped)
+	}
+}
+
+func TestLeadingEdgeAfterQuietPeriod(t *testing.T) {
+	e, sk, now := newTestEngine(t)
+	_ = e.Subscribe(Subscription{Session: "s", MDReqID: "1", HubSymbol: "BTCUSD"})
+	for i := int64(1); i <= 5; i++ {
+		*now = now.Add(200 * time.Millisecond) // slower than the 100 ms cap
+		n := len(sk.all())
+		e.OnBook("A", book("BTC-USDT", now.UnixMilli(), i, "100", "1", "100.1", "1"))
+		if len(sk.all()) != n+1 {
+			t.Fatalf("update %d not sent at once", i)
+		}
+	}
+	if q := e.Quotes()[0]; q.NexusToFIXMs != 0 {
+		t.Fatalf("delay on quiet market: %v", q.NexusToFIXMs)
+	}
+	// Watched symbols without a subscriber send nothing.
+	e.DropSession("s")
+	e.Watch("BTCUSD")
+	n := len(sk.all())
+	*now = now.Add(time.Second)
+	e.OnBook("A", book("BTC-USDT", now.UnixMilli(), 9, "100", "1", "100.1", "1"))
+	e.flush()
+	if len(sk.all()) != n {
+		t.Fatal("published with no subscriber")
 	}
 }
