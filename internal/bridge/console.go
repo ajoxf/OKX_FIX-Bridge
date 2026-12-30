@@ -53,6 +53,14 @@ func (c ConsoleBackend) Monitor() any {
 	}
 }
 
+// Quotes returns the price table alone (polled every 300 ms by the Monitor).
+func (c ConsoleBackend) Quotes() any {
+	return map[string]any{
+		"quotes":      c.B.MarketData.Quotes(),
+		"throttle_ms": c.B.cfg.MarketData.Throttle.Duration.Milliseconds(),
+	}
+}
+
 func nonNilOpen(o []orders.OpenOrder) []orders.OpenOrder {
 	if o == nil {
 		return []orders.OpenOrder{}

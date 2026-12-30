@@ -60,6 +60,7 @@ func (b *fakeBackend) path() string {
 }
 
 func (b *fakeBackend) Monitor() any { return map[string]string{"status": "fine"} }
+func (b *fakeBackend) Quotes() any  { return map[string]any{"quotes": []any{}} }
 func (b *fakeBackend) KillSwitches() []orders.KillSwitch {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -317,6 +318,9 @@ func (e *env) audits(action string) []AuditEntry {
 func TestFirstLoginSetupAndLogin(t *testing.T) {
 	e := newEnv(t)
 	admin, secret := e.onboard("alice", RoleAdmin)
+	if st, out := admin.do("GET", "/api/quotes", nil); st != 200 || out["quotes"] == nil {
+		t.Fatalf("quotes: %d %v", st, out)
+	}
 	if st, out := admin.do("GET", "/api/monitor", nil); st != 200 || out["status"] != "fine" {
 		t.Fatalf("monitor: %d %v", st, out)
 	}

@@ -32,6 +32,8 @@ var webFS embed.FS
 type Backend interface {
 	// Monitor returns the live status shown on the Monitor tab.
 	Monitor() any
+	// Quotes is the price table alone, polled often by the Monitor.
+	Quotes() any
 	KillSwitches() []orders.KillSwitch
 	SetKill(k orders.KillSwitch) (int, error)
 	CancelAll(reason string) int
@@ -347,6 +349,10 @@ func (c *Console) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/monitor", c.authed(PermView, false, func(w http.ResponseWriter, _ *http.Request, _ *caller) {
 		writeJSON(w, 200, c.o.Backend.Monitor())
+	}))
+	mux.HandleFunc("GET /api/quotes", c.authed(PermView, false, func(w http.ResponseWriter, _ *http.Request, _ *caller) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, c.o.Backend.Quotes())
 	}))
 	mux.HandleFunc("GET /api/messages", c.authed(PermView, false, c.messages))
 	mux.HandleFunc("GET /api/audit", c.authed(PermAudit, false, c.auditList))
