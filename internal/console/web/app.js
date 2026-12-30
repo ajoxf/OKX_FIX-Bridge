@@ -519,6 +519,12 @@ function pricesTable(m) {
   ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." });
 }
 
+// stat is one figure in a summary strip.
+function stat(label, value, tone, note) {
+  return el("div", { class: "stat" + (tone ? " " + tone : "") },
+    el("div", { class: "k", text: label }), el("div", { class: "v", text: value }), note ? el("div", { class: "note", text: note }) : null);
+}
+
 function monitorPanels(m, msgs) {
   const out = [];
   const ha = m.ha;
@@ -526,6 +532,7 @@ function monitorPanels(m, msgs) {
   if (kills.length) out.push(el("div", { class: "banner bad panel wide", text: "Kill switch on: " + kills.map(killName).join(", ") }));
   if (ha.role !== "active") out.push(el("div", { class: "banner warn panel wide", text: "This node is the " + ha.role + ". Orders and kill switches are handled by the active node; open its console to act." }));
 
+  const top0 = out.length;
   out.push(panel("Node", el("dl", { class: "kv" },
     el("dt", { text: "Role" }), el("dd", null, ha.role === "active" ? pill("ok", "Active") : pill("warn", "Standby")),
     el("dt", { text: "Since" }), el("dd", { text: fmtTime(ha.since) }),
@@ -539,36 +546,81 @@ function monitorPanels(m, msgs) {
       can("ha") && ha.role === "active" ? el("button", { class: "small", text: "Switch over…", onclick: demoteModal }) : null) }));
 
   out.push(panel("FIX sessions", table([
-    { label: "Role", get: (s) => s.role },
-    { label: "Counterparty", get: (s) => sessLabel(s.session_id) },
+    { label: "Session", get: (s) => sessLabel(s.session_id) },
+    { label: "Type", get: (s) => ROLE_NAME[s.role] || s.role },
     { label: "Status", get: (s) => (s.logged_on ? pill("ok", "logged on") : pill("bad", "down")) },
     { label: "Since", get: (s) => ago(s.last_change) },
-    { label: "Bad logons", num: true, get: (s) => s.logon_rejects },
-  ], (m.sessions || []).sort((a, b) => a.role.localeCompare(b.role))), { w2: true }));
+    { label: "Failed logons", num: true, title: "Logons refused since this node started (wrong password or unknown CompID).", get: (s) => s.logon_rejects },
+  ], (m.sessions || []).sort((a, b) => a.role.localeCompare(b.role)))));
 
   const feeds = Object.entries(m.feeds || {});
   const links = Object.entries(m.order_links || {});
   out.push(panel("OKX connections", el("div", null,
     table([{ label: "Price feed", get: (f) => f[0] }, { label: "Status", get: (f) => (f[1] ? pill("ok", "up") : pill("bad", "down")) }], feeds),
-    table([{ label: "Account", get: (l) => l[0] }, { label: "Order links up", num: true, get: (l) => l[1][0] + " / " + l[1][1] },
-      { label: "", get: (l) => (l[1][0] > 0 ? pill("ok", "ok") : pill("bad", "no link")) }], links))));
+    table([{ label: "Account", get: (l) => l[0] }, { label: "Order connections", num: true, get: (l) => l[1][0] + " / " + l[1][1] },
+      { label: "", get: (l) => (l[1][0] > 0 ? pill("ok", "up") : pill("bad", "down")) }], links))));
+  out.push(el("div", { class: "row3" }, ...out.splice(top0)));
 
   PRICES.box = el("div", null, pricesTable(m));
   out.push(panel("Prices from OKX", el("div", null, PRICES.box,
   el("p", { class: "muted", text: "Markets with trading enabled are always streamed from OKX, so prices and OKX latency are visible before any FIX session connects. Other markets appear when a counterparty subscribes." })), { wide: true }));
 
-  out.push(panel("Kill switches", killPanel(kills), { actions: killActions() }));
-
+  // Trading today: one strip of figures, then exceptions that need attention.
   const st = m.orders || {};
-  out.push(panel("Orders today (this node)", el("dl", { class: "kv" },
-    ...[["Received", st.Received], ["Sent to OKX", st.Sent], ["Filled", st.Filled], ["Cancelled", st.Canceled],
-      ["Rejected", st.Rejected], ["Working now", st.Open], ["Rate-limited", st.RateLimited], ["Unexplained OKX fills", st.Unexplained],
-      ["Journal errors", st.JournalErrors]].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: n(v) })]))));
+  const ft = m.fill_totals || { fills: 0, maker: 0, taker: 0, unknown: 0, fees: {} };
+  const fees = Object.entries(ft.fees || {});
+  const exceptions = [
+    ["Rejected by OKX rate limit", st.RateLimited, "Orders refused because the OKX request limit was reached."],
+    ["OKX fills not from Nexus", st.Unexplained, "Fills on the OKX account that no Nexus order explains (manual trade, liquidation). Check the OKX account."],
+    ["Journal write errors", st.JournalErrors, "Order events that could not be stored. Contact technical support."],
+  ];
+  const bad = exceptions.filter(([, v]) => v > 0);
+  out.push(panel("Trading today (UTC, this node)", el("div", null,
+    el("div", { class: "stats" },
+      stat("Orders received", n(st.Received)), stat("Sent to OKX", n(st.Sent)), stat("Filled", n(st.Filled)),
+      stat("Cancelled", n(st.Canceled)), stat("Rejected", n(st.Rejected), st.Rejected > 0 ? "warn" : ""),
+      stat("Working now", n(st.Open)), stat("Fills", n(ft.fills)),
+      stat("Maker / taker", ft.maker + " / " + ft.taker, "", ft.unknown ? ft.unknown + " not stated by OKX" : ""),
+      stat("Fees paid to OKX", fees.length ? fees.map(([c, v]) => feeText(v) + " " + c).join("\n") : "0", fees.length ? "small" : "")),
+    bad.length
+      ? el("div", { class: "banner bad" }, "Exceptions: ", ...bad.map(([k, v, why]) => el("span", { title: why }, el("b", { text: k + ": " + v }), " ")))
+      : el("p", { class: "muted small" }, pill("ok", "no exceptions"), " No rate-limit rejects, no OKX fills outside Nexus, no journal errors.")),
+  { wide: true }));
+
+  const pos = (m.positions && m.positions.by_account) || [];
+  out.push(el("div", { class: "split wide" },
+    panel("Risk controls", el("div", null,
+      killPanel(kills),
+      el("p", { class: "muted small", text: "A kill switch rejects new orders in its scope (symbol, client, account or all) and cancels its working orders at OKX. Cancel all orders cancels every working order but still accepts new ones." })),
+      { actions: killActions() }),
+    panel("Positions (base units)", table([
+      { label: "Account", get: (p) => p.Account },
+      { label: "Symbol", get: (p) => p.Symbol },
+      { label: "Position", num: true, get: (p) => p.Position },
+      { label: "Working buy", num: true, get: (p) => p.WorkingBuy },
+      { label: "Working sell", num: true, get: (p) => p.WorkingSell },
+      { label: "Updated", get: (p) => ago(p.AsOf) },
+    ], pos, { empty: "No positions." }))));
+
+  out.push(panel("Working orders at OKX", table([
+    { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },
+    { label: "Symbol", get: (o) => o.Symbol },
+    { label: "Side", get: (o) => SIDE[o.Side] || o.Side },
+    { label: "Qty", num: true, get: (o) => o.Qty },
+    { label: "Filled", num: true, get: (o) => o.CumQty },
+    { label: "Price", num: true, get: (o) => o.Price },
+    { label: "Status", get: (o) => ORDSTATUS[o.Status] || o.Status },
+    { label: "Pending request", get: (o) => o.Pending || "—" },
+    { label: "Sent", get: (o) => ago(o.Sent) },
+  ], m.open_orders || [], { click: (o) => traceInLog([o.ClOrdID, o.OKXClOrdID]), empty: "No working orders." }), { wide: true }));
 
   const tm = m.order_timings || [];
-  out.push(panel("Order speed (latest " + tm.length + " orders, ms)", el("div", null,
-    tm.length ? el("dl", { class: "kv" }, ...[["FIX → OKX, inside Nexus (ms)", "to_okx_ms"], ["OKX response (ms)", "ack_ms"], ["Order to final report (ms)", "total_ms"]]
-      .flatMap(([k, f]) => { const v = tm.map((t) => t[f]).filter((x) => x > 0); return [el("dt", { text: k }), el("dd", { text: v.length ? "avg " + fmtMs(v.reduce((a, b) => a + b, 0) / v.length) + " · max " + fmtMs(Math.max(...v)) : "—" })]; })) : null,
+  const speed = [["FIX → OKX, inside Nexus", "to_okx_ms"], ["OKX response", "ack_ms"], ["Order to final report", "total_ms"]].map(([k, f]) => {
+    const v = tm.map((t) => t[f]).filter((x) => x > 0);
+    return stat(k + " (ms)", v.length ? fmtMs(v.reduce((a, b) => a + b, 0) / v.length) : "—", "", v.length ? "average · max " + fmtMs(Math.max(...v)) : "no orders yet");
+  });
+  out.push(panel("Order speed (latest " + tm.length + " orders)", el("div", null,
+    el("div", { class: "stats" }, ...speed),
     table([
       { label: "Time (UTC)", get: (t) => fmtClock(t.at) },
       { label: "ClOrdID", get: (t) => el("span", { class: "mono", text: t.cl_ord_id }) },
@@ -580,52 +632,23 @@ function monitorPanels(m, msgs) {
       { label: "Total (ms)", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
     ], tm.slice(0, 20), { click: (t) => traceInLog([t.cl_ord_id]), empty: "No orders sent to OKX since this node started." })), { wide: true }));
 
-  const ft = m.fill_totals || { fills: 0, maker: 0, taker: 0, unknown: 0, fees: {} };
-  const fees = Object.entries(ft.fees || {});
-  out.push(panel("Fills today (UTC, this node)", el("div", null,
-    el("dl", { class: "kv" },
-      el("dt", { text: "Fills" }), el("dd", { text: String(ft.fills) }),
-      el("dt", { text: "Maker / taker" }), el("dd", { text: ft.maker + " / " + ft.taker + (ft.unknown ? " (" + ft.unknown + " not stated by OKX)" : "") }),
-      el("dt", { text: "Fees paid to OKX" }), el("dd", { text: fees.length ? fees.map(([c, v]) => feeText(v) + " " + c).join(", ") : "none" })),
-    table([
-      { label: "Time (UTC)", get: (f) => fmtClock(f.time) },
-      { label: "ClOrdID", get: (f) => el("span", { class: "mono", text: f.cl_ord_id }) },
-      { label: "Symbol", get: (f) => f.symbol },
-      { label: "Side", get: (f) => f.side },
-      { label: "Qty", num: true, get: (f) => f.qty },
-      { label: "Price", num: true, get: (f) => f.px },
-      { label: "Maker / taker", get: (f) => (f.liquidity === "maker" ? pill("ok", "maker") : f.liquidity === "taker" ? pill("dim", "taker") : "—") },
-      { label: "Fee", num: true, title: "What OKX charged for this fill (a rebate shows with +).", get: (f) => (f.fee_ccy ? feeText(f.fee) + " " + f.fee_ccy : "—") },
-      { label: "OKX trade", get: (f) => el("span", { class: "mono muted", text: f.trade_id }) },
-    ], (m.fills || []).slice(0, 20), { click: (f) => traceInLog([f.cl_ord_id]), empty: "No fills since this node started." })), { wide: true }));
-
-  out.push(panel("Working orders", table([
-    { label: "ClOrdID", get: (o) => el("span", { class: "mono", text: o.ClOrdID }) },
-    { label: "Symbol", get: (o) => o.Symbol },
-    { label: "Side", get: (o) => SIDE[o.Side] || o.Side },
-    { label: "Qty", num: true, get: (o) => o.Qty },
-    { label: "Filled", num: true, get: (o) => o.CumQty },
-    { label: "Price", num: true, get: (o) => o.Price },
-    { label: "Status", get: (o) => ORDSTATUS[o.Status] || o.Status },
-    { label: "Pending", get: (o) => o.Pending },
-    { label: "Sent", get: (o) => ago(o.Sent) },
-  ], m.open_orders || [], { click: (o) => traceInLog([o.ClOrdID, o.OKXClOrdID]), empty: "No working orders." }), { wide: true }));
-
-  const pos = (m.positions && m.positions.by_account) || [];
-  out.push(panel("Positions (base units)", table([
-    { label: "Account", get: (p) => p.Account },
-    { label: "Symbol", get: (p) => p.Symbol },
-    { label: "Position", num: true, get: (p) => p.Position },
-    { label: "Working buy", num: true, get: (p) => p.WorkingBuy },
-    { label: "Working sell", num: true, get: (p) => p.WorkingSell },
-    { label: "As of", get: (p) => ago(p.AsOf) },
-  ], pos), { w2: true }));
+  out.push(panel("Latest fills", table([
+    { label: "Time (UTC)", get: (f) => fmtClock(f.time) },
+    { label: "ClOrdID", get: (f) => el("span", { class: "mono", text: f.cl_ord_id }) },
+    { label: "Symbol", get: (f) => f.symbol },
+    { label: "Side", get: (f) => f.side },
+    { label: "Qty", num: true, get: (f) => f.qty },
+    { label: "Price", num: true, get: (f) => f.px },
+    { label: "Maker / taker", get: (f) => (f.liquidity === "maker" ? pill("ok", "maker") : f.liquidity === "taker" ? pill("dim", "taker") : "—") },
+    { label: "Fee", num: true, title: "What OKX charged for this fill (a rebate shows with +).", get: (f) => (f.fee_ccy ? feeText(f.fee) + " " + f.fee_ccy : "—") },
+    { label: "OKX trade ID", get: (f) => el("span", { class: "mono muted", text: f.trade_id }) },
+  ], (m.fills || []).slice(0, 20), { click: (f) => traceInLog([f.cl_ord_id]), empty: "No fills since this node started. Full history: Fills tab." }), { wide: true }));
 
   const dc = new Set((m.sessions || []).filter((s) => s.role === "dropcopy").map((s) => s.session_id));
   const execs = msgs.filter((e) => e.kind === "8" && !dc.has(e.channel)).slice(-15).reverse();
-  out.push(panel("Latest execution reports", table([
+  out.push(panel("Latest execution reports sent", table([
     { label: "Time (UTC)", get: (e) => fmtClock(e.time) },
-    { label: "To", get: (e) => sessLabel(e.channel) },
+    { label: "Session", get: (e) => sessLabel(e.channel) },
     { label: "Report", get: (e) => summarize(e).text },
   ], execs, { click: (e) => traceInLog([fixTag(e.text, "11")]), rowClass: (e) => (summarize(e).bad ? "reject" : ""), empty: "No execution reports in the Message Log yet." }), { wide: true }));
   return out;
