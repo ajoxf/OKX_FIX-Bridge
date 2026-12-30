@@ -247,3 +247,26 @@ func TestPositionsShowOKXFiguresAndDust(t *testing.T) {
 		t.Fatalf("eth below the minimum not dust: %+v", p)
 	}
 }
+
+// Only what is open is listed: a spot coin once, no flat or dust rows.
+func TestPositionsListOnlyOpen(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.r.Run(ctx)
+	f.r.do(func() {
+		f.r.risk.snaps["A"] = AccountSnapshot{Account: "A", Time: *f.now, FreeMargin: d("1000"),
+			Cash:      map[string]decimal.Decimal{"BTC": d("0.5"), "ETH": d("0.00001"), "USDT": d("52.29")},
+			Contracts: map[string]decimal.Decimal{"BTC-USDT-SWAP": d("0")},
+			SpotAvgPx: map[string]decimal.Decimal{"BTC": d("48548.415429002554")}}
+	})
+	got := f.r.Positions()
+	if len(got) != 1 || got[0].Symbol != "BTCUSD" || !got[0].Position.Equal(d("0.5")) || got[0].AvgPx.String() != "48548.4" {
+		t.Fatalf("positions = %+v", got)
+	}
+	// Flat everywhere: nothing listed.
+	f.r.do(func() { f.r.risk.snaps["A"].Cash["BTC"] = d("0") })
+	if got := f.r.Positions(); len(got) != 0 {
+		t.Fatalf("flat account lists %+v", got)
+	}
+}
