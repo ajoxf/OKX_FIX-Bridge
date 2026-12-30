@@ -260,7 +260,7 @@ func TestLiveKitFXCubicEndToEnd(t *testing.T) {
 
 	// 6. The live-test caps and kit settings reject, with the reason.
 	rejected(order(hubsim.Order{ClOrdID: "big", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.002", Price: "50001.1"}), "exceeds")
-	rejected(order(hubsim.Order{ClOrdID: "far", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "45000"}), "collar")
+	rejected(order(hubsim.Order{ClOrdID: "far", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "55000"}), "collar") // a buy 10% above the mid: marketable, outside the collar
 	rejected(order(hubsim.Order{ClOrdID: "gold", Symbol: "XAU-USDT-SWAP", Side: "1", OrdType: "2", TIF: "3", Qty: "0.01", Price: "2600.10"}), "trading disabled for XAU-USDT-SWAP")
 	rejected(order(hubsim.Order{ClOrdID: "m-buy", Symbol: "BTC-USDT", Side: "1", OrdType: "2", TIF: "3", Qty: "0.0001", Price: "50001.1"}), "duplicate ClOrdID")
 

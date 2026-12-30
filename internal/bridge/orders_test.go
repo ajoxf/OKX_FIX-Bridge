@@ -154,6 +154,34 @@ func TestOrderGTCRests(t *testing.T) {
 	}
 }
 
+// TestOrderWorkingFarFromMarket: a GTC buy 10% below the market (an MT5
+// pending order) passes the collar, rests at OKX and is listed as working.
+func TestOrderWorkingFarFromMarket(t *testing.T) {
+	e := tradeEnv(t)
+	if err := e.hub.SendOrder("trade", hubsim.Order{ClOrdID: "w1", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", Qty: "1", Price: "45000"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case x := <-e.hub.Execs:
+		if x.ClOrdID != "w1" || x.ExecType != "0" || x.LeavesQty != "1" {
+			t.Fatalf("got %+v", x)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no New for the working order")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		open := e.br.Orders.OpenOrders()
+		if len(open) == 1 && open[0].ClOrdID == "w1" && e.fake.OpenOrders() == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("working order not listed: %+v", open)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestOrderMarketSell(t *testing.T) {
 	e := tradeEnv(t)
 	xs := send(t, e, hubsim.Order{ClOrdID: "o6", Symbol: "BTCUSD", Side: "2", OrdType: "1", Qty: "0.5"})

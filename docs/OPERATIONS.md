@@ -323,7 +323,7 @@ net position for the increase, client rate):
 | Check | Setting | Reject text starts with |
 | --- | --- | --- |
 | Kill switch (global / symbol / client 115) | `POST /api/kill` | `kill switch` |
-| Trading on/off, max quantity, price collar vs fresh OKX mid | `instruments[]` | `trading disabled`, `order quantity`, `price … from the OKX mid` |
+| Trading on/off, max quantity, price collar vs fresh OKX mid (marketable side only) | `instruments[]` | `trading disabled`, `order quantity`, `price … from the OKX mid` |
 | Max notional per order (instrument) | `instruments[].max_order_notional` | `order notional` |
 | Max notional per order, notional per rolling minute, orders per second (client 115) | `risk.defaults`, `risk.clients` | `client limit:` |
 | OKX account data fresh (< 60 s) | — | `OKX account … unknown or stale` |

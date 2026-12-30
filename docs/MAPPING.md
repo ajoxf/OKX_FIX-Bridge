@@ -38,7 +38,7 @@ NewOrderSingle (D), Trade session only:
 | 54 Side | 1 buy, 2 sell |
 | 38 OrderQty | × `lot_multiplier` = base units; ≤ `max_order_qty`; SWAP: ÷ `ctVal` = contracts (exact) |
 | 40 / 59 / 18 | → OKX `ordType` (table above) |
-| 44 Price | On the OKX tick or rejected; within `price_collar_pct` of the fresh OKX mid |
+| 44 Price | On the OKX tick or rejected; a buy above / sell below the fresh OKX mid must be within `price_collar_pct`; a buy below / sell above rests at any distance |
 
 OKX request (private WS `order` op): `instId`, `tdMode`, `clOrdId` (bridge
 generated, prefix per node), `side`, `ordType`, `sz`, `px`, `tgtCcy`/`ccy`

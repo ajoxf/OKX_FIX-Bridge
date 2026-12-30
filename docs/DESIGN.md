@@ -241,7 +241,7 @@ No system can promise zero failures, so the standard here is: **no single failur
 ### Pre-trade risk controls (inside the bridge, before OKX)
 
 - Maximum order size and notional per symbol, and per client or book (tag 115 / 1)
-- Price collar: reject orders priced more than X% away from the current OKX mid
+- Price collar: reject marketable limit prices (a buy above the mid, a sell below it) more than X% away from the current OKX mid; passive prices rest at any distance (agreed with the business)
 - Notional-per-minute and order-rate throttles per client, below OKX’s limits
 - Net position limit per symbol on the OKX sub-account
 - Balance guard: stop accepting orders when free OKX margin falls below a floor
