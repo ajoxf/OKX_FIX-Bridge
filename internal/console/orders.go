@@ -96,8 +96,34 @@ func (c *Console) ordersList(w http.ResponseWriter, r *http.Request, _ *caller) 
 	if len(rows) > 1000 {
 		rows = rows[:1000]
 	}
-	writeJSON(w, 200, map[string]any{"rows": viewOrders(rows), "total_rows": len(h.Rows), "source": h.Source, "truncated": h.Truncated,
+	writeJSON(w, 200, map[string]any{"rows": viewOrders(rows, c.orderFees(ctx, q)), "total_rows": len(h.Rows), "source": h.Source, "truncated": h.Truncated,
 		"summary": summarizeOrders(h.Rows)})
+}
+
+// orderFees reads the fills of the period (and the day after, for orders
+// filled later) to total each order's fees. Errors leave fees out.
+func (c *Console) orderFees(ctx context.Context, q OrderQuery) map[string]*orderFee {
+	h, err := c.o.Backend.FillHistory(ctx, FillQuery{From: q.From, To: q.To.Add(24 * time.Hour), Symbol: q.Symbol})
+	if err != nil {
+		return nil
+	}
+	return feesByOrder(h.Rows)
+}
+
+// orderTypes reads the orders of the period (and the day before, for
+// orders that filled later) to give each fill its order type, by ClOrdID.
+func (c *Console) orderTypes(ctx context.Context, q FillQuery) map[string]string {
+	h, err := c.o.Backend.OrderHistory(ctx, OrderQuery{From: q.From.Add(-24 * time.Hour), To: q.To, Symbol: q.Symbol})
+	if err != nil {
+		return nil
+	}
+	m := make(map[string]string, len(h.Rows))
+	for _, o := range h.Rows {
+		if _, ok := m[o.ClOrdID]; !ok {
+			m[o.ClOrdID] = o.Type
+		}
+	}
+	return m
 }
 
 func (c *Console) ordersCSV(w http.ResponseWriter, r *http.Request, who *caller) {
@@ -123,16 +149,21 @@ func (c *Console) ordersCSV(w http.ResponseWriter, r *http.Request, who *caller)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.csv"`)
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"received_utc", "last_update_utc", "clordid", "client", "symbol", "side", "type", "qty", "price", "status",
-		"filled", "avg_price", "slippage_bps", "slippage_amount", "slippage_ccy", "reason", "okx_order_id", "replaced_clordid", "session"})
+		"filled", "avg_price", "fee", "maker_taker", "slippage_bps", "slippage_amount", "slippage_ccy", "reason", "okx_order_id", "replaced_clordid", "session"})
+	fees := c.orderFees(ctx, q)
 	for i := len(h.Rows) - 1; i >= 0; i-- {
 		o := h.Rows[i]
+		var fee, liq string
+		if x := fees[o.ClOrdID]; x != nil {
+			fee, liq = x.text()
+		}
 		var sb, sa, sc string
 		if x, ok := slipOf(o); ok {
 			sb, sa, sc = x.Bps.String(), x.Amount.Round(8).String(), x.Ccy
 		}
 		_ = cw.Write([]string{o.First.UTC().Format("2006-01-02 15:04:05.000"), o.Last.UTC().Format("2006-01-02 15:04:05.000"),
 			csvSafe(o.ClOrdID), csvSafe(o.Client), o.Symbol, o.Side, o.Type, o.Qty, o.Price, o.Status, o.Filled, o.AvgPx,
-			sb, sa, sc, csvSafe(o.Text), o.OrderID, csvSafe(o.Replaced), o.Session})
+			fee, liq, sb, sa, sc, csvSafe(o.Text), o.OrderID, csvSafe(o.Replaced), o.Session})
 	}
 	cw.Flush()
 }

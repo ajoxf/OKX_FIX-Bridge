@@ -26,6 +26,7 @@ type FillRow struct {
 	orders.FillView
 	InstID      string `json:"inst_id"`
 	Unexplained bool   `json:"unexplained,omitempty"`
+	OrdType     string `json:"ord_type,omitempty"` // the order's type (market, limit IOC, ...)
 }
 
 // FillHistory is the answer to a FillQuery. Source says where the fills
@@ -161,6 +162,11 @@ func (c *Console) fills(w http.ResponseWriter, r *http.Request, _ *caller) {
 		h.Rows = []FillRow{}
 	}
 	sum := summarize(h.Rows)
+	if types := c.orderTypes(ctx, q); types != nil {
+		for i := range h.Rows {
+			h.Rows[i].OrdType = types[h.Rows[i].ClOrdID]
+		}
+	}
 	rows := h.Rows
 	if len(rows) > 1000 {
 		rows = rows[:1000] // the page shows the newest 1,000; totals and CSV cover all
@@ -191,11 +197,12 @@ func (c *Console) fillsCSV(w http.ResponseWriter, r *http.Request, who *caller) 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.csv"`)
 	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"time_utc", "symbol", "okx_instrument", "side", "qty", "price", "maker_taker", "fee", "fee_coin",
+	_ = cw.Write([]string{"time_utc", "symbol", "okx_instrument", "side", "order_type", "qty", "price", "maker_taker", "fee", "fee_coin",
 		"clordid", "client", "okx_trade_id", "okx_account", "unexplained"})
+	types := c.orderTypes(ctx, q)
 	for i := len(h.Rows) - 1; i >= 0; i-- { // oldest first
 		f := h.Rows[i]
-		_ = cw.Write([]string{f.Time.UTC().Format("2006-01-02 15:04:05.000"), f.Symbol, f.InstID, f.Side, f.Qty, f.Px, f.Liquidity,
+		_ = cw.Write([]string{f.Time.UTC().Format("2006-01-02 15:04:05.000"), f.Symbol, f.InstID, f.Side, types[f.ClOrdID], f.Qty, f.Px, f.Liquidity,
 			f.Fee, f.FeeCcy, csvSafe(f.ClOrdID), csvSafe(f.Client), f.TradeID, f.Account, fmt.Sprint(f.Unexplained)})
 	}
 	cw.Flush()
