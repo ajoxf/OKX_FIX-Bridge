@@ -1149,7 +1149,13 @@ func (b *Bridge) PollAccount(ctx context.Context, account string) error {
 	if err != nil {
 		return err
 	}
-	snap := orders.AccountSnapshot{Account: account, Time: start, Cash: map[string]decimal.Decimal{}, Contracts: map[string]decimal.Decimal{}}
+	snap := orders.AccountSnapshot{Account: account, Time: start, Cash: map[string]decimal.Decimal{}, Contracts: map[string]decimal.Decimal{},
+		SpotAvgPx: map[string]decimal.Decimal{}, SpotUpl: map[string]decimal.Decimal{}, PosAvgPx: map[string]decimal.Decimal{}, PosUpl: map[string]decimal.Decimal{}}
+	dec := func(m map[string]decimal.Decimal, k, s string) {
+		if v, err := decimal.NewFromString(s); err == nil && s != "" {
+			m[k] = v
+		}
+	}
 	if bal.AdjEq != "" {
 		adj, err1 := decimal.NewFromString(bal.AdjEq)
 		imr, err2 := decimal.NewFromString(orZero(bal.Imr))
@@ -1166,6 +1172,8 @@ func (b *Bridge) PollAccount(ctx context.Context, account string) error {
 		if v, err := decimal.NewFromString(orZero(d.CashBal)); err == nil {
 			snap.Cash[d.Ccy] = v
 		}
+		dec(snap.SpotAvgPx, d.Ccy, d.OpenAvgPx)
+		dec(snap.SpotUpl, d.Ccy, d.SpotUpl)
 	}
 	for _, p := range pos {
 		v, err := decimal.NewFromString(orZero(p.Pos))
@@ -1176,6 +1184,8 @@ func (b *Bridge) PollAccount(ctx context.Context, account string) error {
 			return fmt.Errorf("okx position %s is %s-side: account must be in net mode", p.InstID, p.PosSide)
 		}
 		snap.Contracts[p.InstID] = snap.Contracts[p.InstID].Add(v)
+		dec(snap.PosAvgPx, p.InstID, p.AvgPx)
+		dec(snap.PosUpl, p.InstID, p.Upl)
 	}
 	b.Orders.OnAccountState(snap)
 	b.pollMu.Lock()

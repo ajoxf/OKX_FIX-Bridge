@@ -519,6 +519,12 @@ function pricesTable(m) {
   ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." });
 }
 
+// pnl shows a profit or loss with its sign and colour.
+function pnl(v) {
+  const neg = String(v).startsWith("-");
+  return el("span", { class: neg ? "neg" : "pos", text: (neg ? "" : "+") + Number(v).toFixed(2) });
+}
+
 // stat is one figure in a summary strip.
 function stat(label, value, tone, note) {
   return el("div", { class: "stat" + (tone ? " " + tone : "") },
@@ -595,19 +601,24 @@ function monitorPanels(m, msgs) {
     }
   }
   bal.sort((a, b) => (a.acct + a.ccy).localeCompare(b.acct + b.ccy));
-  out.push(el("div", { class: "row3" },
+  out.push(panel("Open positions at OKX", el("div", null, table([
+      { label: "Account", get: (p) => p.Account },
+      { label: "Symbol", get: (p) => p.Symbol },
+      { label: "Type", get: (p) => p.Type },
+      { label: "Position", num: true, title: "Net position in the coin (e.g. BTC). Spot: the coin held (negative = borrowed, a short).",
+        get: (p) => (p.Dust ? el("span", { class: "muted", title: "Smaller than OKX's minimum order size: a leftover after closing", text: "closed (" + p.Position + ")" }) : p.Position) },
+      { label: "Avg price", num: true, title: "OKX's average price of the position (spot: average cost in USD).", get: (p) => (p.AvgPx && p.AvgPx !== "0" && !p.Dust ? p.AvgPx : "—") },
+      { label: "Unrealized P&L", num: true, title: "OKX's unrealized profit or loss (USD / USDT).", get: (p) => (p.UPL && p.UPL !== "0" && !p.Dust ? pnl(p.UPL) : "—") },
+      { label: "Working buy", num: true, get: (p) => p.WorkingBuy },
+      { label: "Working sell", num: true, get: (p) => p.WorkingSell },
+      { label: "Updated", get: (p) => ago(p.AsOf) },
+    ], pos, { empty: "No open positions." }),
+    el("p", { class: "muted small", text: "Net of all MT5 clients, per OKX account, read from OKX every 5 seconds. Spot positions are the coin held on OKX (OKX lists them under Assets, with average cost); perps and futures are listed under Positions on OKX." })), { wide: true }));
+  out.push(el("div", { class: "split wide" },
     panel("Risk controls", el("div", null,
       killPanel(kills),
       el("p", { class: "muted small", text: "A kill switch rejects new orders in its scope (symbol, client, account or all) and cancels its working orders at OKX. Cancel all orders cancels every working order but still accepts new ones." })),
       { actions: killActions() }),
-    panel("Positions (base units)", table([
-      { label: "Account", get: (p) => p.Account },
-      { label: "Symbol", get: (p) => p.Symbol },
-      { label: "Position", num: true, get: (p) => p.Position },
-      { label: "Working buy", num: true, get: (p) => p.WorkingBuy },
-      { label: "Working sell", num: true, get: (p) => p.WorkingSell },
-      { label: "Updated", get: (p) => ago(p.AsOf) },
-    ], pos, { empty: "No positions." })),
     panel("OKX balances", el("div", null, table([
       { label: "Account", get: (b) => b.acct },
       { label: "Coin", get: (b) => b.ccy },

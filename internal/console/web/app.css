@@ -283,3 +283,6 @@ tr.click:hover td { background: var(--hover); }
 .modal.wide { width: min(1100px, 96vw); max-width: none; }
 pre.logtext { font-family: var(--mono); font-size: 12px; line-height: 1.5; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r);
   padding: .6rem .7rem; max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-all; tab-size: 2; margin: .5rem 0 0; user-select: text; }
+
+td span.pos { color: var(--ok); }
+td span.neg { color: var(--bad); }

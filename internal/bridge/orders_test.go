@@ -251,4 +251,19 @@ func TestSpotOrdersInMultiCurrencyAccount(t *testing.T) {
 	if x := sell[len(sell)-1]; x.OrdStatus != "2" || x.CumQty != "0.1" {
 		t.Fatalf("market sell: %+v", sell)
 	}
+
+	// A working limit order (MT5 pending at a price) rests at OKX and in
+	// Nexus until cancelled.
+	if err := e.hub.SendOrder("trade", hubsim.Order{ClOrdID: "wl", Symbol: "BTCUSD", Side: "1", OrdType: "2", TIF: "1", Qty: "0.1", Price: "49900", Account: "book1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExec(t, e.hub, "wl", "0")
+	if open := br.Orders.OpenOrders(); len(open) != 1 || open[0].ClOrdID != "wl" {
+		t.Fatalf("working orders in Nexus: %+v", open)
+	}
+	if err := e.hub.SendCancel("trade", hubsim.Cancel{ClOrdID: "wl-c", OrigClOrdID: "wl", Symbol: "BTCUSD", Side: "1", Qty: "0.1", Account: "book1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExec(t, e.hub, "wl-c", "4")
+	waitFor(t, "no working orders", func() bool { return len(br.Orders.OpenOrders()) == 0 })
 }
