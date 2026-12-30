@@ -154,3 +154,60 @@ func TestSymbolsCSV(t *testing.T) {
 		t.Fatalf("csv %d:\n%s", resp.StatusCode, out)
 	}
 }
+
+// TestLiveTestCap: an admin changes the live-test per-order value cap on
+// the Symbols tab; it is stored, shown and applied on the node at once.
+func TestLiveTestCap(t *testing.T) {
+	path := marketsConfig(t)
+	raw, _ := os.ReadFile(path)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	m["okx"].(map[string]any)["demo"] = false
+	m["live_test"] = map[string]any{"enabled": true, "max_order_notional": "100", "symbols": []string{}}
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("live-test config: %v", err)
+	}
+	e := newEnvOpts(t, func(o *Options) { o.ConfigPath = path })
+	e.be.cfgPath = path
+	_, as := e.onboard("ann", RoleAdmin)
+	_, ds := e.onboard("dan", RoleDealer)
+	admin, dealer := e.login("ann", as), e.login("dan", ds)
+
+	req := map[string]any{"max_order_notional": "5000", "reason": "gold 1 oz", "base_version": 0}
+	if st, _ := dealer.do("POST", "/api/symbols/live-test", req); st != 403 {
+		t.Fatalf("dealer changed the cap: %d", st)
+	}
+	for i, bad := range []map[string]any{
+		{"max_order_notional": "5000", "reason": ""},
+		{"max_order_notional": "0", "reason": "x"},
+		{"max_order_notional": "-1", "reason": "x"},
+	} {
+		if st, out := admin.do("POST", "/api/symbols/live-test", bad); st != 400 {
+			t.Errorf("bad %d accepted: %d %v", i, st, out)
+		}
+	}
+	st, out := admin.do("POST", "/api/symbols/live-test", req)
+	if st != 200 || out["status"] != "applied" || !strings.Contains(out["result"].(string), "5000") {
+		t.Fatalf("change: %d %v", st, out)
+	}
+	if len(e.be.reloads) != 1 || !e.be.applied.LiveTest.MaxOrderNotional.Equal(decimal.NewFromInt(5000)) {
+		t.Fatalf("not applied: %v %+v", e.be.reloads, e.be.applied.LiveTest)
+	}
+	_, v := admin.do("GET", "/api/symbols", nil)
+	if lt := v["live_test"].(map[string]any); lt["max_order_notional"] != "5000" {
+		t.Fatalf("shown: %v", lt)
+	}
+	// Market changes keep the cap (same stored settings).
+	on := map[string]any{"symbol": "SOL-USDT", "reason": "go", "base_version": 1,
+		"limits": map[string]any{"trading": true, "max_order_qty": "2", "max_net_position": "5", "price_collar_pct": "0.5"}}
+	if st, out := admin.do("POST", "/api/symbols/trading", on); st != 200 {
+		t.Fatalf("market: %d %v", st, out)
+	}
+	if !e.be.applied.LiveTest.MaxOrderNotional.Equal(decimal.NewFromInt(5000)) {
+		t.Fatalf("cap lost: %+v", e.be.applied.LiveTest)
+	}
+}

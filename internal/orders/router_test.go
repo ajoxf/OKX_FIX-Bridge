@@ -397,7 +397,7 @@ func TestLiveTestCap(t *testing.T) {
 	f := newFixture(t)
 	f.r.d.LiveTest = &LiveTestCap{MaxNotional: d("100"), Symbols: map[string]bool{"BTCUSD": true}}
 	f.submit(ioc("c1", "BTCUSD", "buy", "0.01", "50000")) // 500 > 100
-	if f.rep.last().ExecType != ExecRejected || !strings.Contains(f.rep.last().Text, "max_order_notional") {
+	if f.rep.last().ExecType != ExecRejected || !strings.Contains(f.rep.last().Text, "live-test cap of 100") {
 		t.Fatalf("got %+v", f.rep.last())
 	}
 	f.submit(ioc("c2", "BTCUSD.perp", "buy", "0.001", "50000"))
@@ -407,6 +407,16 @@ func TestLiveTestCap(t *testing.T) {
 	f.submit(ioc("c3", "BTCUSD", "buy", "0.001", "50000")) // 50 <= 100
 	if len(f.gw.sent) != 1 {
 		t.Fatalf("small live-test order was not sent: %+v", f.rep.got)
+	}
+	// The cap changed on the Symbols tab (risk reload) replaces the file's.
+	f.r.risk.cfg.LiveTestMaxNotional = d("1000")
+	f.submit(ioc("c4", "BTCUSD", "buy", "0.01", "50000")) // 500 <= 1000
+	if len(f.gw.sent) != 2 {
+		t.Fatalf("order under the raised cap was not sent: %+v", f.rep.last())
+	}
+	f.submit(ioc("c5", "BTCUSD", "buy", "0.03", "50000")) // 1500 > 1000
+	if !strings.Contains(f.rep.last().Text, "live-test cap of 1000") {
+		t.Fatalf("got %+v", f.rep.last())
 	}
 }
 

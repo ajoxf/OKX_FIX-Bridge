@@ -13,7 +13,7 @@ safety caps. Use this after the same tests pass on the OKX demo.
 | --- | --- | --- |
 | Config validation | `internal/config` | A non-production config with `okx.demo: false` will not start unless `live_test.enabled` is `true` with a per-order cap and a symbol list. `live_test` is refused in production. |
 | Typed confirmation | `cmd/nexus-fix-bridge` | A LIVE config outside production starts only with `BRIDGE_CONFIRM_LIVE_FUNDS=yes` set. |
-| Per-order value cap | order router | An order worth more than `live_test.max_order_notional` (quote currency, at the limit price or the OKX mid) is rejected before it reaches OKX. |
+| Per-order value cap | order router | An order worth more than `live_test.max_order_notional` (quote currency, at the limit price or the OKX mid) is rejected before it reaches OKX. An admin can change the cap on the console's Symbols tab (Change cap…); it applies at once, is audited and replaces the file's value. |
 | Symbol allow-list | order router | Only `live_test.symbols` may trade; anything else is rejected. |
 | Normal limits | order router | `max_order_qty`, `price_collar_pct`, fresh-price check and `trading: false` per symbol still apply. |
 | OKX key | OKX | Trade permission only, no Withdraw, bound to the test machine's IP. |

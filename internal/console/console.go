@@ -372,6 +372,7 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("GET /api/symbols", c.authed(PermView, false, c.symbols))
 	mux.HandleFunc("GET /api/symbols.csv", c.authed(PermView, false, c.symbolsCSV))
 	mux.HandleFunc("POST /api/symbols/trading", c.authed(PermApprove, false, c.marketRequest))
+	mux.HandleFunc("POST /api/symbols/live-test", c.authed(PermApprove, false, c.liveTestRequest))
 	mux.HandleFunc("GET /api/fills", c.authed(PermView, false, c.fills))
 	mux.HandleFunc("GET /api/fills.csv", c.authed(PermView, false, c.fillsCSV))
 	mux.HandleFunc("GET /api/orders", c.authed(PermView, false, c.ordersList))
@@ -981,6 +982,8 @@ func (c *Console) decide(w http.ResponseWriter, r *http.Request, who *caller, ch
 		result, err = c.applyAccount(r.Context(), ch, who.user.Username)
 	case "market":
 		result, err = c.applyMarket(r.Context(), ch, who.user.Username)
+	case "live_test":
+		result, err = c.applyLiveTest(r.Context(), ch, who.user.Username)
 	case "password":
 		result, passwords, err = c.applyPasswords(r.Context(), ch, who.user.Username)
 	default:

@@ -27,6 +27,9 @@ type RiskConfig struct {
 	// risk.markets; on a live-test node they may trade without being in
 	// live_test.symbols (the value cap still applies).
 	Markets map[string]bool
+	// LiveTestMaxNotional, when > 0, replaces the live-test per-order value
+	// cap (live_test.max_order_notional, changeable on the Symbols tab).
+	LiveTestMaxNotional decimal.Decimal
 }
 
 // InstLimits are the per-instrument limits that can change at run time.
@@ -48,6 +51,9 @@ func RiskFromConfig(c *config.Config) RiskConfig {
 	for _, in := range c.Instruments {
 		rc.Instruments[in.HubSymbol] = InstLimits{Trading: in.Trading, MaxOrderQty: in.MaxOrderQty, MaxNetPosition: in.MaxNetPosition,
 			MaxOrderNotional: in.MaxOrderNotional, PriceCollarPct: in.PriceCollarPct}
+	}
+	if c.LiveTest.Enabled {
+		rc.LiveTestMaxNotional = c.LiveTest.MaxOrderNotional
 	}
 	if c.OKXMarkets.Enabled {
 		rc.Markets = map[string]bool{}
