@@ -86,6 +86,7 @@ var errNotRunning = errors.New("Nexus is not running (setup mode): fix the probl
 func (s *SetupBackend) Problem() (string, string) { return s.err.Error(), Hint(s.err) }
 
 func (s *SetupBackend) Monitor() any                           { return nil }
+func (s *SetupBackend) Quotes() any                            { return nil }
 func (s *SetupBackend) KillSwitches() []orders.KillSwitch      { return []orders.KillSwitch{} }
 func (s *SetupBackend) SetKill(orders.KillSwitch) (int, error) { return 0, errNotRunning }
 func (s *SetupBackend) CancelAll(string) int                   { return 0 }

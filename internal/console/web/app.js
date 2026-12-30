@@ -263,7 +263,7 @@ async function totpView() {
 // ---------- shell ----------
 
 const TABS = [
-  { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live status of this node: FIX sessions, OKX connections, prices and orders. Refreshed every 2 seconds." },
+  { id: "monitor", label: "Monitor", perm: "view", view: monitorView, desc: "Live status of this node: FIX sessions, OKX connections, prices and orders. Prices refresh every 0.3 seconds, everything else every 2 seconds." },
   { id: "messages", label: "Message Log", perm: "view", view: messagesView, desc: "Every order message between the counterparties, Nexus and OKX." },
   { id: "exchanges", label: "Exchanges", perm: "view", view: exchangesView, desc: "OKX accounts, their connection and their status." },
   { id: "symbols", label: "Symbols", perm: "view", view: symbolsView, desc: "Every OKX market, listed under the name counterparties map to. Prices for all markets; trading where enabled." },
@@ -478,10 +478,21 @@ function waitForRestart() {
 const SIDE = { "1": "Buy", "2": "Sell" };
 const ORDSTATUS = { "0": "New", "1": "Partially filled", "2": "Filled", "4": "Cancelled", "5": "Replaced", "6": "Pending cancel", "8": "Rejected", "A": "Pending new", "C": "Expired", "E": "Pending replace" };
 
+const PRICES = { box: null, busy: false };
+
 function monitorView(main) {
   const box = el("div", { class: "grid" });
   main.append(box);
   if (S.node && S.node.setup) { box.append(...setupPanels(S.node)); return; }
+  // Prices refresh every 300 ms; the rest of the page every 2 seconds.
+  every(300, async () => {
+    if (!PRICES.box || PRICES.busy || document.hidden) return;
+    PRICES.busy = true;
+    try {
+      const q = await api("GET", "/api/quotes");
+      if (q && PRICES.box && PRICES.box.isConnected) PRICES.box.replaceChildren(pricesTable(q));
+    } catch (x) { /* the 2-second refresh reports errors */ } finally { PRICES.busy = false; }
+  });
   every(2000, async () => {
     let m, msgs;
     try {
@@ -489,6 +500,23 @@ function monitorView(main) {
     } catch (x) { if (x.message !== "logged out") box.replaceChildren(el("p", { class: "banner bad", text: x.message })); return; }
     box.replaceChildren(...monitorPanels(m, msgs.entries || []));
   });
+}
+
+// pricesTable renders the Monitor's price rows; refreshed every 300 ms.
+function pricesTable(m) {
+  return table([
+    { label: "Symbol", get: (q) => q.symbol },
+    (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
+    { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
+    { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
+    { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
+    { label: "OKX → Nexus (ms)", num: true, title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
+    { label: "Nexus → FIX (ms)", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
+    { label: "From OKX / s", num: true, title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
+    { label: "To FIX / s", num: true, title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
+    { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
+    { label: "Subscribers", num: true, get: (q) => q.subscribers },
+  ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." });
 }
 
 function monitorPanels(m, msgs) {
@@ -525,19 +553,8 @@ function monitorPanels(m, msgs) {
     table([{ label: "Account", get: (l) => l[0] }, { label: "Order links up", num: true, get: (l) => l[1][0] + " / " + l[1][1] },
       { label: "", get: (l) => (l[1][0] > 0 ? pill("ok", "ok") : pill("bad", "no link")) }], links))));
 
-  out.push(panel("Prices from OKX", el("div", null, table([
-    { label: "Symbol", get: (q) => q.symbol },
-    (m.quotes || []).some((q) => q.inst_id !== q.symbol) ? { label: "OKX", get: (q) => el("span", { class: "mono muted", text: q.inst_id }) } : null,
-    { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
-    { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
-    { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
-    { label: "OKX → Nexus (ms)", num: true, title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
-    { label: "Nexus → FIX (ms)", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
-    { label: "From OKX / s", num: true, title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
-    { label: "To FIX / s", num: true, title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
-    { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
-    { label: "Subscribers", num: true, get: (q) => q.subscribers },
-  ].filter(Boolean), m.quotes || [], { empty: "No prices yet. Markets with trading enabled appear here as soon as OKX sends prices." }),
+  PRICES.box = el("div", null, pricesTable(m));
+  out.push(panel("Prices from OKX", el("div", null, PRICES.box,
   el("p", { class: "muted", text: "Markets with trading enabled are always streamed from OKX, so prices and OKX latency are visible before any FIX session connects. Other markets appear when a counterparty subscribes." })), { wide: true }));
 
   out.push(panel("Kill switches", killPanel(kills), { actions: killActions() }));
