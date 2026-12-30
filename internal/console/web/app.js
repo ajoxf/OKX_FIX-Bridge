@@ -531,8 +531,8 @@ function monitorPanels(m, msgs) {
     { label: "Bid", num: true, cls: "bid", get: (q) => q.bid },
     { label: "Ask", num: true, cls: "ask", get: (q) => q.ask },
     { label: "State", get: (q) => (q.state === "live" ? pill("ok", "live") : q.state === "stale" ? pill("bad", "stale (withdrawn)") : pill("dim", "waiting")) },
-    { label: "OKX → Nexus", num: true, title: "OKX's book time to Nexus receiving it (network). Last update, then the average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
-    { label: "Nexus → FIX", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
+    { label: "OKX → Nexus (ms)", num: true, title: "Milliseconds from OKX timestamping the price to Nexus receiving it (network). Latest update / average.", get: (q) => msPair(q.okx_to_nexus_ms, q.okx_to_nexus_avg_ms) },
+    { label: "Nexus → FIX (ms)", num: true, title: "Nexus receiving the price to sending it to the counterparty. Includes the wait of up to " + (m.throttle_ms || 100) + " ms that groups fast updates.", get: (q) => msPair(q.nexus_to_fix_ms, q.nexus_to_fix_avg_ms) },
     { label: "From OKX / s", num: true, title: "Price updates received from OKX per second.", get: (q) => (q.okx_updates_per_sec ? q.okx_updates_per_sec.toFixed(1) : "0") },
     { label: "To FIX / s", num: true, title: "Price updates sent to counterparties per second.", get: (q) => (q.updates_per_sec ? q.updates_per_sec.toFixed(1) : "0") },
     { label: "Last sent", get: (q) => (q.last_sent && !q.last_sent.startsWith("0001") ? fmtClock(q.last_sent) : "—") },
@@ -550,7 +550,7 @@ function monitorPanels(m, msgs) {
 
   const tm = m.order_timings || [];
   out.push(panel("Order speed (latest " + tm.length + " orders, ms)", el("div", null,
-    tm.length ? el("dl", { class: "kv" }, ...[["FIX → OKX (inside Nexus)", "to_okx_ms"], ["OKX response", "ack_ms"], ["Order to final report", "total_ms"]]
+    tm.length ? el("dl", { class: "kv" }, ...[["FIX → OKX, inside Nexus (ms)", "to_okx_ms"], ["OKX response (ms)", "ack_ms"], ["Order to final report (ms)", "total_ms"]]
       .flatMap(([k, f]) => { const v = tm.map((t) => t[f]).filter((x) => x > 0); return [el("dt", { text: k }), el("dd", { text: v.length ? "avg " + fmtMs(v.reduce((a, b) => a + b, 0) / v.length) + " · max " + fmtMs(Math.max(...v)) : "—" })]; })) : null,
     table([
       { label: "Time (UTC)", get: (t) => fmtClock(t.at) },
@@ -558,9 +558,9 @@ function monitorPanels(m, msgs) {
       { label: "Symbol", get: (t) => t.symbol },
       { label: "Side", get: (t) => t.side },
       { label: "Status", get: (t) => t.status },
-      { label: "FIX → OKX", num: true, title: "FIX order received to the order written to OKX: time inside Nexus.", get: (t) => fmtMs(t.to_okx_ms) },
-      { label: "OKX response", num: true, title: "Order written to OKX to OKX's first response: network and OKX.", get: (t) => fmtMs(t.ack_ms) },
-      { label: "Total", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
+      { label: "FIX → OKX (ms)", num: true, title: "FIX order received to the order written to OKX: time inside Nexus.", get: (t) => fmtMs(t.to_okx_ms) },
+      { label: "OKX response (ms)", num: true, title: "Order written to OKX to OKX's first response: network and OKX.", get: (t) => fmtMs(t.ack_ms) },
+      { label: "Total (ms)", num: true, title: "FIX order received to its final state (filled, cancelled or rejected).", get: (t) => fmtMs(t.total_ms) },
     ], tm.slice(0, 20), { click: (t) => traceInLog([t.cl_ord_id]), empty: "No orders sent to OKX since this node started." })), { wide: true }));
 
   const ft = m.fill_totals || { fills: 0, maker: 0, taker: 0, unknown: 0, fees: {} };
